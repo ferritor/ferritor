@@ -2478,5 +2478,50 @@ async fn a_compliance_report_from_the_audit_log() {
     );
     assert!(text.contains("## KEKs and namespaces (2)"), "{text}");
     assert!(text.contains("billing/db version 2"), "{text}");
+
+    // A server that can't be reached is a gap: refused, and with --partial
+    // the verified history all the same.
+    let unreachable = [
+        "report",
+        "--since",
+        &since,
+        "--until",
+        &until,
+        "--audit-log",
+        &log,
+        "--public-key",
+        &public,
+    ];
+    let nobody = "http://127.0.0.1:1";
+    let refused = run_ferritor(nobody, &unreachable, &[]).await.unwrap();
+    assert!(!refused.success && refused.out().is_empty());
+    assert!(refused.stderr.contains("the server:"), "{}", refused.stderr);
+    let mut partial = unreachable.to_vec();
+    partial.push("--partial");
+    let history = run_ferritor(nobody, &partial, &[]).await.unwrap();
+    assert!(history.success, "{}", history.stderr);
+    let history = history.out();
+    assert!(
+        history.contains("\nINCOMPLETE:\n- the server:"),
+        "{history}"
+    );
+    assert!(history.contains("## KEKs and namespaces (2)"), "{history}");
+    assert!(history.contains("overdue: unknown"), "{history}");
+    partial.extend(["--format", "json"]);
+    let json = run_ferritor(nobody, &partial, &[]).await.unwrap();
+    let json: serde_json::Value = serde_json::from_str(&json.out()).unwrap();
+    // Nothing the server didn't say: unknown, not sealed and empty.
+    assert_eq!(
+        (
+            &json["ages"]["sealed"],
+            &json["ages"]["namespaces"],
+            &json["complete"]
+        ),
+        (
+            &serde_json::Value::Null,
+            &serde_json::Value::Null,
+            &serde_json::json!(false)
+        )
+    );
     server.stop().await.unwrap();
 }

@@ -302,8 +302,10 @@ the server:
 mv /var/log/ferritor/audit.log /var/log/ferritor/audit.log.0
 kill -HUP "$(pidof ferritor-server)"
 ferritor report --since 2026-10-01 --until 2026-11-01 \
-  --audit-log audit.log.2 --audit-log audit.log.1 --audit-log audit.log.0 \
-  --public-key audit.pub.pem --format json > report-2026-10.json
+  --audit-log /var/log/ferritor/audit.log.2 \
+  --audit-log /var/log/ferritor/audit.log.1 \
+  --audit-log /var/log/ferritor/audit.log.0 \
+  --public-key /etc/ferritor/audit.pub.pem --format json > report-2026-10.json
 ```
 
 - **The logs**, verified exactly as `audit verify` does, each file with its
@@ -321,7 +323,8 @@ ferritor report --since 2026-10-01 --until 2026-11-01 \
   `ferritor.rotation=true` now.
 - **The ages now**, from the server: the root key's and each namespace's
   active KEK's (since, due), and every flagged secret's live version, the
-  overdue ones marked: from one listing, each version against the server's
+  overdue ones marked (or, if the server's maximum age can't be read,
+  marked unknown, `null` in JSON, never "not overdue"): from one listing, each version against the server's
   `rotation_max_age_days`, as of the listing's start by the clock of the
   machine running the report (keep it in time).
 - Text for reading, `--format json` for keeping; never a value (the log
@@ -333,7 +336,8 @@ ferritor report --since 2026-10-01 --until 2026-11-01 \
   than `--since` (and with `--until`, a signed entry at or after it: a
   `chain_end`'s own time is no signature's), the server unsealed and
   answering (a permission missing, or a sealed server, is a gap, so
-  `--partial` still gives the history).
+  `--partial` still gives the history, a server that can't be reached
+  too).
   Otherwise it's refused, or with `--partial` output with its gaps first.
   The file a server is writing ends in an open chain (unproven), SIGHUP or
   not (a reopen starts a new chain in it): report on closed files only,

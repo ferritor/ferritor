@@ -305,28 +305,58 @@ fn read_log(
     Ok(log)
 }
 
+/// The status reply's totals, for every caller.
+#[derive(Clone, Copy)]
+struct StatusNow {
+    sealed: bool,
+    /// Live namespaces the server has, and how many of their active KEKs
+    /// are past their maximum age.
+    namespaces: u32,
+    keks_overdue: u32,
+}
+
 /// What the server says now: the ages, and the flagged secrets.
 struct Now {
-    sealed: bool,
+    /// What the status reply said; `None` without one (never taken for
+    /// sealed and empty).
+    status: Option<StatusNow>,
     root_key: Option<pb::RotationDue>,
     keks: Vec<pb::ActiveKekRotation>,
     /// Every secret flagged for rotation, its live version.
     flagged: Vec<pb::SecretMetadata>,
     /// The flagged ones past the server's maximum age, by path and
-    /// version: a version written since isn't the overdue one.
-    overdue: std::collections::BTreeSet<(String, u32)>,
-    /// Live namespaces the server has, and how many of their active KEKs
-    /// are past their maximum age: totals, for every caller.
-    namespaces: u32,
-    keks_overdue: u32,
+    /// version (a version written since isn't the overdue one); `None` when
+    /// that's not known, never taken for "none".
+    overdue: Option<std::collections::BTreeSet<(String, u32)>>,
     /// What it couldn't say, and why: the report's gaps.
     problems: Vec<String>,
 }
 
 impl Now {
-    fn overdue(&self, secret: &pb::SecretMetadata) -> bool {
+    /// Nothing known yet.
+    fn empty() -> Self {
+        Self {
+            status: None,
+            root_key: None,
+            keks: Vec::new(),
+            flagged: Vec::new(),
+            overdue: None,
+            problems: Vec::new(),
+        }
+    }
+
+    /// Nothing known, for `why`: the server couldn't be asked.
+    fn unknown(why: String) -> Self {
+        let mut now = Self::empty();
+        now.problems.push(why);
+        now
+    }
+
+    /// Whether `secret`'s version is overdue; `None` if that isn't known.
+    fn overdue(&self, secret: &pb::SecretMetadata) -> Option<bool> {
         self.overdue
-            .contains(&(secret.path.clone(), secret.version))
+            .as_ref()
+            .map(|overdue| overdue.contains(&(secret.path.clone(), secret.version)))
     }
 }
 
@@ -359,40 +389,35 @@ async fn secrets_listed(
 /// (sealed, a permission missing) is a problem, so a `--partial` report
 /// still has its history.
 async fn now(system: &mut SystemClient, secrets: &mut SecretsClient) -> Now {
-    let mut now = Now {
-        sealed: true,
-        root_key: None,
-        keks: Vec::new(),
-        flagged: Vec::new(),
-        overdue: Default::default(),
-        namespaces: 0,
-        keks_overdue: 0,
-        problems: Vec::new(),
-    };
-    match answer(system.status(pb::StatusRequest {}).await) {
+    let mut now = Now::empty();
+    let status = match answer(system.status(pb::StatusRequest {}).await) {
         Ok(reply) => {
-            now.sealed = reply.status.as_ref().is_none_or(|s| s.sealed);
+            let status = StatusNow {
+                sealed: reply.status.as_ref().is_none_or(|s| s.sealed),
+                namespaces: reply.namespaces,
+                keks_overdue: reply.keks_rotation_overdue,
+            };
+            now.status = Some(status);
             now.root_key = reply.root_key_rotation;
             now.keks = reply.active_keks;
-            now.namespaces = reply.namespaces;
-            now.keks_overdue = reply.keks_rotation_overdue;
+            status
         }
         Err(e) => {
             now.problems.push(format!("the server's status: {e}"));
             return now;
         }
-    }
-    if now.keks.len() < now.namespaces as usize {
+    };
+    if now.keks.len() < status.namespaces as usize {
         // Without the namespace permission the KEKs come as totals only.
         now.problems.push(format!(
             "{} namespaces, but {} KEKs listed: the `namespace` permission shows them by name \
              ({} overdue)",
-            now.namespaces,
+            status.namespaces,
             now.keks.len(),
-            now.keks_overdue
+            status.keks_overdue
         ));
     }
-    if now.sealed {
+    if status.sealed {
         now.problems
             .push("the server is sealed: no secret ages".to_owned());
         return now;
@@ -400,7 +425,7 @@ async fn now(system: &mut SystemClient, secrets: &mut SecretsClient) -> Now {
     match flagged_and_overdue(secrets).await {
         Ok((flagged, Some(overdue))) => {
             now.flagged = flagged;
-            now.overdue = overdue;
+            now.overdue = Some(overdue);
         }
         Ok((flagged, None)) => {
             now.flagged = flagged;
@@ -487,9 +512,10 @@ const LIMITATIONS: &[&str] = &[
 ];
 
 /// Builds the report and writes it in `request.format`.
+/// `clients` is the connection's outcome: a server that can't be reached is
+/// a gap, like one that won't answer, so `--partial` still has the history.
 pub async fn report(
-    mut system: SystemClient,
-    mut secrets: SecretsClient,
+    clients: anyhow::Result<(SystemClient, SecretsClient)>,
     request: &Request<'_>,
     out: &mut impl Write,
 ) -> anyhow::Result<()> {
@@ -520,7 +546,10 @@ pub async fn report(
             "the audit logs hold no entries, so they give the period no end: pass --until"
         ),
     };
-    let now = now(&mut system, &mut secrets).await;
+    let now = match clients {
+        Ok((mut system, mut secrets)) => now(&mut system, &mut secrets).await,
+        Err(e) => Now::unknown(format!("the server: {e:#}")),
+    };
 
     let mut gaps = Vec::new();
     for log in &logs {
@@ -644,9 +673,9 @@ fn due_json(due: &pb::RotationDue) -> Value {
 
 fn ages_json(now: &Now) -> Value {
     json!({
-        "sealed": now.sealed,
-        "namespaces": now.namespaces,
-        "keks_overdue": now.keks_overdue,
+        "sealed": now.status.map(|s| s.sealed),
+        "namespaces": now.status.map(|s| s.namespaces),
+        "keks_overdue": now.status.map(|s| s.keks_overdue),
         "root_key": now.root_key.as_ref().map(due_json),
         "keks": now.keks.iter().map(|k| json!({
             "namespace": k.namespace,
@@ -760,17 +789,26 @@ fn write_text(out: &mut impl Write, r: &TextReport<'_>) -> io::Result<()> {
             )?;
         }
     }
-    let overdue = r.now.flagged.iter().filter(|s| r.now.overdue(s)).count();
+    let overdue = match r.now.overdue {
+        Some(_) => r
+            .now
+            .flagged
+            .iter()
+            .filter(|s| r.now.overdue(s) == Some(true))
+            .count()
+            .to_string(),
+        None => "unknown".to_owned(),
+    };
     writeln!(
         out,
         "secrets flagged for rotation: {}, overdue: {overdue}",
         r.now.flagged.len()
     )?;
     for secret in &r.now.flagged {
-        let state = if r.now.overdue(secret) {
-            "  OVERDUE"
-        } else {
-            ""
+        let state = match r.now.overdue(secret) {
+            Some(true) => "  OVERDUE",
+            Some(false) => "",
+            None => "  (overdue unknown)",
         };
         writeln!(
             out,

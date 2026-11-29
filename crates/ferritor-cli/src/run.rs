@@ -430,7 +430,17 @@ pub async fn run(cli: &Cli) -> anyhow::Result<()> {
             format,
             partial,
         } => {
-            let channel = channel(&addr().await?).await?;
+            // Not reaching the server, for whatever reason (a certificate
+            // exchange that fails, the server down, a setting wrong), is a
+            // gap in the report: refused with it, or --partial's history.
+            let clients = async { channel(&addr().await?).await }
+                .await
+                .map(|channel| {
+                    (
+                        SystemServiceClient::new(channel.clone()),
+                        SecretsServiceClient::new(channel),
+                    )
+                });
             let request = crate::report::Request {
                 since: *since,
                 until: *until,
@@ -439,13 +449,7 @@ pub async fn run(cli: &Cli) -> anyhow::Result<()> {
                 format: *format,
                 partial: *partial,
             };
-            crate::report::report(
-                SystemServiceClient::new(channel.clone()),
-                SecretsServiceClient::new(channel),
-                &request,
-                out,
-            )
-            .await
+            crate::report::report(clients, &request, out).await
         }
         Command::Audit(Audit::Verify { public_key }) => {
             verify_audit_log(public_key, io::stdin().lock(), out)
