@@ -291,6 +291,70 @@ Exit status: **0** if every entry is covered by a signature, **2** if
 something is unproven but nothing broken, **1** if broken. Scripts read the
 status, not stderr.
 
+## Compliance report
+
+The evidence for a period in one document, from the signed audit log and
+the server:
+
+```sh
+# Close the current file: rename it, then SIGHUP ends its chain there and
+# opens a new audit.log (wait for the server to log the reopen).
+mv /var/log/ferritor/audit.log /var/log/ferritor/audit.log.0
+kill -HUP "$(pidof ferritor-server)"
+ferritor report --since 2026-10-01 --until 2026-11-01 \
+  --audit-log /var/log/ferritor/audit.log.2 \
+  --audit-log /var/log/ferritor/audit.log.1 \
+  --audit-log /var/log/ferritor/audit.log.0 \
+  --public-key /etc/ferritor/audit.pub.pem --format json > report-2026-10.json
+```
+
+- **The logs**, verified exactly as `audit verify` does, each file with its
+  verdict, chains and span. Give every server's log, and every rotated file
+  of the period (decompressed; with `[audit_otlp]`, an export from the
+  collector: a record's body is the line as written).
+- **What happened in the period**, from the logs, only what a signature
+  covers (a line outside a chain, after a break or in an unsigned tail is
+  left out, even with `--partial`, and counted per file), with who
+  (`caller`) and when, whatever the result (a failed or unknown one is
+  evidence too):
+  init, unseal (by shares, and auto-unseal), seal; rekeys; KEK rotations
+  and destroys, namespaces created and deleted; issuing keys created and
+  rotated; stored policies put, deleted and applied, and the config rules
+  loaded and reloaded (with their fingerprint).
+- **Rotations of flagged secrets**: every new version (a put or a
+  generate that succeeded) in the period of each secret flagged
+  `ferritor.rotation=true` now.
+- **The ages now**, from the server: the root key's and each namespace's
+  active KEK's (since, due), and every flagged secret's live version, the
+  overdue ones marked (or, if the server's maximum age can't be read,
+  marked unknown, `null` in JSON, never "not overdue"): from one listing, each version against the server's
+  `rotation_max_age_days`, as of the listing's start by the clock of the
+  machine running the report (keep it in time).
+- Text for reading, `--format json` for keeping; never a value (the log
+  has none). Each event names its chain and sequence number: an entry
+  given twice (a file and its copy) counts once, and within a chain the
+  order is the one the log signed, even if the clock stepped back. Chains
+  are merged by time.
+- **Complete or refused**: every chain proven, the logs starting no later
+  than `--since` (and with `--until`, a signed entry at or after it: a
+  `chain_end`'s own time is no signature's), the server unsealed and
+  answering (a permission missing, or a sealed server, is a gap, so
+  `--partial` still gives the history, a server that can't be reached
+  too).
+  Otherwise it's refused, or with `--partial` output with its gaps first.
+  The file a server is writing ends in an open chain (unproven), SIGHUP or
+  not (a reopen starts a new chain in it): report on closed files only,
+  renamed before the SIGHUP as above, or rotated by size. Without
+  `--until` the period ends at the logs' last entry, which it includes.
+- **What it can't show**: a log file left out of the period, since one
+  chain names nothing of the one before it, nor a chain removed from a
+  file (see [limits](#limits)); every report lists these, the JSON under
+  `limitations`. Keep the files where an operator can't remove one, and
+  check the list given against what was shipped.
+- It needs `status`, `list` on every path, and `namespace` (without it the
+  server gives the KEKs as totals only, and the report counts that as a
+  gap); the server is asked only for the ages.
+
 ## Limits
 
 - `chain_start` isn't signed and the key fingerprint is public, so anyone
@@ -299,7 +363,8 @@ status, not stderr.
 - A genuine writer never leaves more than 256 lines unsigned, so a longer
   run counts as appended.
 - The verifier can't notice a whole chain (one server run) removed from a
-  file holding several. Ship the log off the host as it's written.
+  file holding several, nor a whole file left out of a set (nothing links
+  one chain to the next). Ship the log off the host as it's written.
 - Lines are capped at 1 MiB; a longer one is damage.
 - A write that fails ends its chain: the writer finishes any partial line
   with a newline and starts a new chain, and the verifier tolerates a

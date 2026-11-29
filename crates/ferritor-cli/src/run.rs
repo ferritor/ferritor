@@ -336,8 +336,8 @@ fn rekey_guidance(s: &pb::SealStatus) -> Option<String> {
     })
 }
 
-type SystemClient = SystemServiceClient<Transport>;
-type SecretsClient = SecretsServiceClient<Transport>;
+pub(crate) type SystemClient = SystemServiceClient<Transport>;
+pub(crate) type SecretsClient = SecretsServiceClient<Transport>;
 
 async fn system_client(addr: &Server) -> anyhow::Result<SystemClient> {
     Ok(SystemServiceClient::new(channel(addr).await?))
@@ -422,6 +422,35 @@ pub async fn run(cli: &Cli) -> anyhow::Result<()> {
             rekey_command(system_client(&addr().await?).await?, rekey, out).await
         }
         Command::Login { cert_out, key_out } => login(cli, cert_out, key_out, out).await,
+        Command::Report {
+            since,
+            until,
+            audit_logs,
+            public_key,
+            format,
+            partial,
+        } => {
+            // Not reaching the server, for whatever reason (a certificate
+            // exchange that fails, the server down, a setting wrong), is a
+            // gap in the report: refused with it, or --partial's history.
+            let clients = async { channel(&addr().await?).await }
+                .await
+                .map(|channel| {
+                    (
+                        SystemServiceClient::new(channel.clone()),
+                        SecretsServiceClient::new(channel),
+                    )
+                });
+            let request = crate::report::Request {
+                since: *since,
+                until: *until,
+                audit_logs,
+                public_keys: public_key,
+                format: *format,
+                partial: *partial,
+            };
+            crate::report::report(clients, &request, out).await
+        }
         Command::Audit(Audit::Verify { public_key }) => {
             verify_audit_log(public_key, io::stdin().lock(), out)
         }
@@ -1544,16 +1573,11 @@ pub struct Unproven;
 
 /// One line per chain on `out`, then [`Unproven`] or an error unless every
 /// chain is complete.
-pub fn verify_audit_log(
-    public_keys: &[PathBuf],
-    log: impl io::BufRead,
-    out: &mut impl Write,
-) -> anyhow::Result<()> {
+/// The audit public keys at `paths` (PEM), for verifying a log.
+pub(crate) fn audit_keys(paths: &[PathBuf]) -> anyhow::Result<Vec<ed25519_dalek::VerifyingKey>> {
     use ed25519_dalek::VerifyingKey;
     use ed25519_dalek::pkcs8::DecodePublicKey;
-    use ferritor_core::audit_chain::{ChainState, Verdict};
-
-    let keys = public_keys
+    paths
         .iter()
         .map(|path| {
             let pem = std::fs::read_to_string(path)
@@ -1566,7 +1590,17 @@ pub fn verify_audit_log(
                 )
             })
         })
-        .collect::<anyhow::Result<Vec<_>>>()?;
+        .collect()
+}
+
+pub fn verify_audit_log(
+    public_keys: &[PathBuf],
+    log: impl io::BufRead,
+    out: &mut impl Write,
+) -> anyhow::Result<()> {
+    use ferritor_core::audit_chain::{ChainState, Verdict};
+
+    let keys = audit_keys(public_keys)?;
     let report = audit_chain::verify(log, &keys).context("reading the audit log")?;
     if let Some(stray) = &report.stray {
         writeln!(

@@ -5,6 +5,7 @@
 pub mod cli;
 mod input;
 mod policy;
+mod report;
 mod run;
 
 pub use policy::{NotAllowed, read_policy_file};

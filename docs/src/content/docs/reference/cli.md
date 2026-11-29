@@ -198,4 +198,5 @@ for short-lived certificates.
 
 | Command | Options | |
 |---|---|---|
+| `ferritor report` | `--since`, `--until`, `--audit-log` (repeatable), `--public-key` (repeatable), `--format text\|json`, `--partial` | a compliance report for a period: the audit logs verified, what happened from them (who unsealed, rekeyed, rotated, changed policies; the flagged secrets' new versions), the ages now from the server; refused unless complete without `--partial` ([compliance report](/operations/audit#compliance-report)) |
 | `ferritor audit verify` | `--public-key` (repeatable) | check a log from stdin, offline: every line's link and every signature; exit status 0 if every entry is signed, 2 if something is unproven, 1 if broken ([verifying](/operations/audit#verifying)) |

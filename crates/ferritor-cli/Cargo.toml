@@ -28,7 +28,7 @@ rpassword.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
-time = { workspace = true, features = ["formatting"] }
+time = { workspace = true, features = ["formatting", "parsing", "macros"] }
 tokio.workspace = true
 toml.workspace = true
 tonic.workspace = true
