@@ -2479,6 +2479,53 @@ async fn a_compliance_report_from_the_audit_log() {
     assert!(text.contains("## KEKs and namespaces (2)"), "{text}");
     assert!(text.contains("billing/db version 2"), "{text}");
 
+    // A forged entry appended after the chain's end: the log is broken, and
+    // with --partial the forgery is left out of the history, counted.
+    // The log as saved: its last line is the chain_end.
+    let mut forged = std::fs::read_to_string(&log).unwrap();
+    assert!(
+        forged
+            .lines()
+            .last()
+            .unwrap_or_default()
+            .contains("\"chain_end\"")
+    );
+    forged.push_str(&format!(
+        "{}\n",
+        serde_json::json!({"time": until, "event": "outcome", "caller": "ops/forger",
+                            "operation": "rotate_kek", "result": "succeeded", "seq": 999})
+    ));
+    let forged = policy_file("forged.log", &forged).unwrap();
+    let forged_report = server
+        .ferritor(
+            &[
+                "report",
+                "--since",
+                &since,
+                "--audit-log",
+                &forged.arg(),
+                "--public-key",
+                &public,
+                "--format",
+                "json",
+                "--partial",
+            ],
+            &[],
+        )
+        .await
+        .unwrap();
+    assert!(forged_report.success, "{}", forged_report.stderr);
+    let forged_report: serde_json::Value = serde_json::from_str(&forged_report.out()).unwrap();
+    assert_eq!(forged_report["complete"], false);
+    assert_eq!(forged_report["audit_logs"][0]["events_left_out"], 1);
+    let callers: Vec<&str> = forged_report["events"]["keys"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|e| e["entry"]["caller"].as_str())
+        .collect();
+    assert!(!callers.contains(&"ops/forger"), "{callers:?}");
+
     // A server that can't be reached is a gap: refused, and with --partial
     // the verified history all the same.
     let unreachable = [

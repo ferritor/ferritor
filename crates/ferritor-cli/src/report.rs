@@ -173,6 +173,8 @@ struct Log {
     verdict: Verdict,
     chains: Vec<(String, String)>,
     entries: u64,
+    /// Events left out: no signature covers them.
+    left_out: u64,
     first: Option<OffsetDateTime>,
     last: Option<OffsetDateTime>,
 }
@@ -263,11 +265,31 @@ fn read_log(
             .map(|chain| (chain.chain.clone(), chain_state(&chain.state)))
             .collect(),
         entries: 0,
+        left_out: 0,
         first: None,
         last: None,
     };
+    // The lines a verified checkpoint or end covers, by position (1-based,
+    // as the verifier numbers them), never by a line's own `seq`, which an
+    // unsigned line may set to anything: a chain's lines are linked from
+    // its start, the k-th after it at seq k, so its last verified seal is at
+    // line `first_line + signed_through`, and signs every line before it.
+    // A break ends the coverage at its line, whatever came before it.
+    let covered: Vec<std::ops::Range<usize>> = verified
+        .chains
+        .iter()
+        .filter_map(|chain| {
+            let through = usize::try_from(chain.signed_through?).ok()?;
+            let mut end = chain.first_line.saturating_add(through);
+            if let ChainState::Broken(problem) = &chain.state {
+                end = end.min(problem.line);
+            }
+            Some(chain.first_line..end)
+        })
+        .collect();
+    let signed = |line: usize| covered.iter().any(|range| range.contains(&line));
     let mut chain = String::new();
-    for line in bytes.split(|b| *b == b'\n') {
+    for (index, line) in bytes.split(|b| *b == b'\n').enumerate() {
         // A damaged line is the verifier's to report; it's no event.
         let Ok(entry) = serde_json::from_slice::<Value>(line) else {
             continue;
@@ -287,6 +309,17 @@ fn read_log(
         if entry["event"] != "chain_end" {
             log.first = Some(log.first.map_or(time, |first| first.min(time)));
             log.last = Some(log.last.map_or(time, |last| last.max(time)));
+        }
+        let listed = section_of(&entry).is_some() || new_version(&entry).is_some();
+        if !listed {
+            continue;
+        }
+        // Only what a signature covers is history: never a line outside a
+        // chain, after a break or in an unsigned tail, whatever else the
+        // file proves (`--partial` lists the rest, never these).
+        if !signed(index + 1) {
+            log.left_out += 1;
+            continue;
         }
         let event = |entry| Event {
             time,
@@ -633,6 +666,7 @@ pub async fn report(
                     "verdict": verdict_name(log.verdict).to_lowercase(),
                     "chains": log.chains.iter().map(|(id, state)| json!({"chain": id, "state": state})).collect::<Vec<_>>(),
                     "entries": log.entries,
+                    "events_left_out": log.left_out,
                     "first": log.first.map(rfc3339),
                     "last": log.last.map(rfc3339),
                 })).collect::<Vec<_>>(),
@@ -730,6 +764,13 @@ fn write_text(out: &mut impl Write, r: &TextReport<'_>) -> io::Result<()> {
             log.chains.len(),
             log.entries
         )?;
+        if log.left_out > 0 {
+            writeln!(
+                out,
+                "  {} events left out: no signature covers them",
+                log.left_out
+            )?;
+        }
         for (id, state) in &log.chains {
             if state != "complete" {
                 writeln!(out, "  chain {id}: {state}")?;
@@ -925,6 +966,76 @@ mod tests {
             overdue.into_iter().collect::<Vec<_>>(),
             [("a".to_owned(), 1), ("b".to_owned(), 3)]
         );
+    }
+
+    /// Only lines a verified seal covers are history, by their position in
+    /// the file: an unsigned tail after the last checkpoint, and a forged
+    /// final line claiming `seq` 0 (damaged: no newline), are left out and
+    /// counted, never listed.
+    #[test]
+    fn only_signed_lines_are_history() {
+        use ferritor_core::audit_chain::{Chain, Seal};
+        let key = ed25519_dalek::SigningKey::from_bytes(&[9; 32]);
+        let mut chain = Chain::new(Some(key.clone())).unwrap_or_else(|e| panic!("{e}"));
+        let time = "2026-11-01T00:00:00Z";
+        let mut log = Vec::new();
+        let mut write = |chain: &mut Chain, line: Vec<u8>, seal: Option<Seal>| {
+            chain.written(&line, seal);
+            log.extend_from_slice(&line);
+        };
+        let start = chain.start(time).unwrap_or_default();
+        write(&mut chain, start, None);
+        for operation in ["create_namespace", "rotate_kek"] {
+            let entry = format!(
+                "{}\n",
+                json!({"time": time, "event": "outcome", "caller": "ops/a",
+                       "operation": operation, "result": "succeeded"})
+            );
+            let linked = chain.link(entry.as_bytes()).unwrap_or_default();
+            write(&mut chain, linked, None);
+        }
+        let checkpoint = chain
+            .seal(Seal::Checkpoint, time)
+            .unwrap_or_default()
+            .unwrap_or_default();
+        write(&mut chain, checkpoint, Some(Seal::Checkpoint));
+        let tail = format!(
+            "{}\n",
+            json!({"time": time, "event": "outcome", "caller": "ops/tail",
+                   "operation": "destroy_kek", "result": "succeeded"})
+        );
+        let tail = chain.link(tail.as_bytes()).unwrap_or_default();
+        write(&mut chain, tail, None);
+        // Forged: no newline, a seq a verified line would have.
+        log.extend_from_slice(
+            json!({"time": time, "event": "outcome", "caller": "ops/forger",
+                   "operation": "rotate_kek", "result": "succeeded", "seq": 0})
+            .to_string()
+            .as_bytes(),
+        );
+
+        let path =
+            std::env::temp_dir().join(format!("ferritor-report-test-{}.log", std::process::id()));
+        std::fs::write(&path, &log).unwrap_or_else(|e| panic!("{e}"));
+        let (mut events, mut versions) = (Vec::new(), Vec::new());
+        let read = read_log(&path, &[key.verifying_key()], &mut events, &mut versions);
+        std::fs::remove_file(&path).ok();
+        let read = read.unwrap_or_else(|e| panic!("{e:#}"));
+        let callers: Vec<(&str, &str)> = events
+            .iter()
+            .map(|e| {
+                (
+                    e.entry["caller"].as_str().unwrap_or_default(),
+                    e.entry["operation"].as_str().unwrap_or_default(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            callers,
+            [("ops/a", "create_namespace"), ("ops/a", "rotate_kek")]
+        );
+        assert_eq!(read.left_out, 2, "the tail and the forgery");
+        assert_ne!(read.verdict, Verdict::Proven);
     }
 
     /// A new version is a put or generate that succeeded, with its path and

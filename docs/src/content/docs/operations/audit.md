@@ -312,8 +312,11 @@ ferritor report --since 2026-10-01 --until 2026-11-01 \
   verdict, chains and span. Give every server's log, and every rotated file
   of the period (decompressed; with `[audit_otlp]`, an export from the
   collector: a record's body is the line as written).
-- **What happened in the period**, from the logs, with who (`caller`) and
-  when, whatever the result (a failed or unknown one is evidence too):
+- **What happened in the period**, from the logs, only what a signature
+  covers (a line outside a chain, after a break or in an unsigned tail is
+  left out, even with `--partial`, and counted per file), with who
+  (`caller`) and when, whatever the result (a failed or unknown one is
+  evidence too):
   init, unseal (by shares, and auto-unseal), seal; rekeys; KEK rotations
   and destroys, namespaces created and deleted; issuing keys created and
   rotated; stored policies put, deleted and applied, and the config rules
