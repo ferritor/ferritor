@@ -49,12 +49,20 @@ struct Server {
     gate: Arc<Gate>,
     /// The token exchange's address, if started with one.
     exchange: Option<String>,
+    /// Its signed audit log and its drain (which ends the chain), if
+    /// started with one ([`Server::start_audited`]).
+    audit: Option<(Captured, ferritor_server::audit::Drain)>,
     serving: Vec<JoinHandle<()>>,
 }
 
 impl Server {
     async fn start() -> TestResult<Self> {
-        Self::start_with(None, Arc::new(AllowAll), None).await
+        Self::start_with(None, Arc::new(AllowAll), None, None).await
+    }
+
+    /// Dev mode, its audit log signed with `key` and kept.
+    async fn start_audited(key: ed25519_dalek::SigningKey) -> TestResult<Self> {
+        Self::start_with(None, Arc::new(AllowAll), None, Some(key)).await
     }
 
     /// With TLS: a server certificate from `ca`, client certificates required.
@@ -71,7 +79,7 @@ impl Server {
             ca.cert.as_bytes(),
             None,
         )?;
-        Self::start_with(Some(tls), authz, None).await
+        Self::start_with(Some(tls), authz, None, None).await
     }
 
     /// With TLS and the token exchange: tokens from `issuer` for
@@ -103,13 +111,14 @@ impl Server {
             }],
             revoked: Vec::new(),
         };
-        Self::start_with(Some(tls), Arc::new(AllowAll), Some(identity)).await
+        Self::start_with(Some(tls), Arc::new(AllowAll), Some(identity), None).await
     }
 
     async fn start_with(
         tls_config: Option<tls::ServerTls>,
         authz: Arc<dyn Authorizer>,
         identity: Option<Identity>,
+        audit_key: Option<ed25519_dalek::SigningKey>,
     ) -> TestResult<Self> {
         let keys = TestDatabase::new(
             "KEYS_DATABASE_URL",
@@ -134,10 +143,18 @@ impl Server {
             Datastore::new(data.pool().clone()),
             Duration::ZERO,
         ));
-        let gate = Arc::new(Gate::new(
-            authz,
-            AuditLog::new(std::io::sink(), Duration::from_secs(5))?,
-        ));
+        let (log, audit) = match audit_key {
+            Some(key) => {
+                let captured = Captured::default();
+                let (log, drain) = AuditLog::signed(captured.clone(), Duration::from_secs(5), key)?;
+                (log, Some((captured, drain)))
+            }
+            None => (
+                AuditLog::new(std::io::sink(), Duration::from_secs(5))?,
+                None,
+            ),
+        };
+        let gate = Arc::new(Gate::new(authz, log));
         let secrets = Arc::new(Secrets::new(
             Arc::clone(&seal),
             Datastore::new(data.pool().clone()),
@@ -214,6 +231,7 @@ impl Server {
             namespaces,
             gate,
             exchange: exchange_addr,
+            audit,
             serving,
         })
     }
@@ -2281,5 +2299,184 @@ async fn a_token_file_stands_in_for_a_certificate() {
         "{}",
         refused.stderr
     );
+    server.stop().await.unwrap();
+}
+
+/// `ferritor report`: from a signed audit log the server wrote (its chain
+/// ended) and the server's ages, a complete report of the period: the
+/// init and unseals, the namespace and the KEK rotation, the policy write,
+/// the flagged secret's new versions (not the plain one's), the ages. A
+/// period the log doesn't cover is refused, and output with --partial.
+#[tokio::test]
+async fn a_compliance_report_from_the_audit_log() {
+    use ed25519_dalek::SigningKey;
+    use ed25519_dalek::pkcs8::EncodePublicKey;
+    use ed25519_dalek::pkcs8::spki::der::pem::LineEnding;
+    use time::format_description::well_known::Rfc3339;
+
+    let key = SigningKey::from_bytes(&[5; 32]);
+    let mut server = Server::start_audited(key.clone()).await.unwrap();
+    // A first entry, so the log starts before the period does.
+    server.ferritor(&["status"], &[]).await.unwrap();
+    let since = time::OffsetDateTime::now_utc().format(&Rfc3339).unwrap();
+    tokio::time::sleep(Duration::from_millis(20)).await;
+
+    let init = server
+        .ferritor(&["init", "--shares", "3", "--threshold", "2"], &[])
+        .await
+        .unwrap();
+    for share in &shares(&init)[..2] {
+        server.ferritor(&["unseal"], &line(share)).await.unwrap();
+    }
+    let run = |args: &'static [&'static str], stdin: &'static [u8]| {
+        let server = &server;
+        async move {
+            let ran = server.ferritor(args, stdin).await.unwrap();
+            assert!(ran.success, "{args:?}: {}", ran.stderr);
+        }
+    };
+    run(&["namespace", "create", "billing"], b"").await;
+    run(
+        &["put", "billing/db", "--label", "ferritor.rotation=true"],
+        b"one",
+    )
+    .await;
+    run(&["put", "billing/db"], b"two").await;
+    run(&["put", "billing/plain"], b"x").await;
+    run(&["rotate", "--namespace", "billing"], b"").await;
+    run(
+        &[
+            "policy",
+            "put",
+            "apps/billing-read",
+            "--identity",
+            "apps/billing",
+            "--action",
+            "read",
+            "--path",
+            "billing",
+        ],
+        b"",
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let until = time::OffsetDateTime::now_utc().format(&Rfc3339).unwrap();
+    // A signed entry after the period: a chain_end's own time proves no
+    // coverage (no signature holds it).
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    server.ferritor(&["status"], &[]).await.unwrap();
+    let (captured, drain) = server.audit.take().unwrap();
+    assert!(drain.wait(Duration::from_secs(5)).await);
+    let log = policy_file("audit.log", &String::from_utf8(captured.raw()).unwrap()).unwrap();
+    let public = policy_file(
+        "audit.pub.pem",
+        &key.verifying_key()
+            .to_public_key_pem(LineEnding::LF)
+            .unwrap(),
+    )
+    .unwrap();
+    let (log, public) = (log.arg(), public.arg());
+
+    let report = server
+        .ferritor(
+            &[
+                "report",
+                "--since",
+                &since,
+                "--until",
+                &until,
+                "--audit-log",
+                &log,
+                "--public-key",
+                &public,
+                "--format",
+                "json",
+            ],
+            &[],
+        )
+        .await
+        .unwrap();
+    assert!(report.success, "{}", report.stderr);
+    let report: serde_json::Value = serde_json::from_str(&report.out()).unwrap();
+    assert_eq!(report["complete"], true, "{report:#}");
+    assert_eq!(report["audit_logs"][0]["verdict"], "proven");
+    let operations = |section: &str| -> Vec<String> {
+        report["events"][section]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| {
+                e["entry"]["operation"]
+                    .as_str()
+                    .or_else(|| e["entry"]["event"].as_str())
+                    .unwrap_or_default()
+                    .to_owned()
+            })
+            .collect()
+    };
+    assert_eq!(operations("seal"), ["init", "unseal", "unseal"]);
+    assert_eq!(operations("keys"), ["create_namespace", "rotate_kek"]);
+    assert_eq!(operations("policies"), ["policy_put"]);
+    let rotations: Vec<(String, u64)> = report["rotations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| {
+            (
+                r["path"].as_str().unwrap().to_owned(),
+                r["version"].as_u64().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        rotations,
+        [("billing/db".to_owned(), 1), ("billing/db".to_owned(), 2)],
+        "the flagged secret's versions, not the plain one's"
+    );
+    let ages = &report["ages"];
+    assert_eq!(ages["flagged_secrets"][0]["path"], "billing/db");
+    assert!(
+        ages["keks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|k| k["namespace"] == "billing" && k["version"] == 2),
+        "{ages}"
+    );
+    assert!(ages["root_key"]["due"].is_string());
+    let raw = report.to_string();
+    for value in ["\"one\"", "\"two\""] {
+        assert!(!raw.contains(value), "no secret value in a report");
+    }
+
+    // A period starting before the log: refused, then output with
+    // --partial, its gap first.
+    let early = [
+        "report",
+        "--since",
+        "2000-01-01",
+        "--audit-log",
+        &log,
+        "--public-key",
+        &public,
+    ];
+    let refused = server.ferritor(&early, &[]).await.unwrap();
+    assert!(!refused.success && refused.out().is_empty());
+    assert!(refused.stderr.contains("start at"), "{}", refused.stderr);
+    let mut partial = early.to_vec();
+    partial.push("--partial");
+    let text = server.ferritor(&partial, &[]).await.unwrap();
+    assert!(text.success, "{}", text.stderr);
+    let text = text.out();
+    assert!(
+        text.starts_with("Compliance report, 2000-01-01T00:00:00Z to "),
+        "{text}"
+    );
+    assert!(
+        text.contains("\nINCOMPLETE:\n- the audit logs start at "),
+        "{text}"
+    );
+    assert!(text.contains("## KEKs and namespaces (2)"), "{text}");
+    assert!(text.contains("billing/db version 2"), "{text}");
     server.stop().await.unwrap();
 }

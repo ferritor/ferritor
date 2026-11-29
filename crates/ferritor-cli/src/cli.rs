@@ -172,6 +172,41 @@ pub enum Command {
     /// Work with an audit log offline (no server involved).
     #[command(subcommand)]
     Audit(Audit),
+    /// A compliance report for a period: the audit logs verified (as `audit
+    /// verify`), what happened in it from them (unseals and seals, inits
+    /// and rekeys, KEK rotations and destroys, namespaces, issuing keys,
+    /// policy changes, new versions of secrets flagged for rotation; who
+    /// and when), and the ages now from the server (the root key, each
+    /// active KEK, the flagged secrets). Refused unless complete: every
+    /// chain verified, the logs covering the period, the server unsealed;
+    /// see --partial. Report on closed files: a running server's file ends
+    /// in an open chain, so rename it, send SIGHUP (which ends its chain
+    /// and opens a new file) and give the renamed one.
+    Report {
+        /// The period's start: `2026-10-01` (midnight UTC) or an RFC 3339
+        /// time.
+        #[arg(long, value_parser = parse_time)]
+        since: time::OffsetDateTime,
+        /// The period's end, excluded (same forms). Default: the logs' last
+        /// entry.
+        #[arg(long, value_parser = parse_time)]
+        until: Option<time::OffsetDateTime>,
+        /// An audit log file (repeatable: every server's, every rotated
+        /// file of the period; `.gz` not read, decompress first).
+        #[arg(long = "audit-log", required = true, value_name = "FILE")]
+        audit_logs: Vec<PathBuf>,
+        /// The servers' audit public key (PEM; repeatable for a key change),
+        /// as for `audit verify`.
+        #[arg(long, required = true)]
+        public_key: Vec<PathBuf>,
+        /// text (sections, for reading) or json (everything, for keeping).
+        #[arg(long, value_enum, default_value_t = ReportFormat::Text)]
+        format: ReportFormat,
+        /// Output an incomplete report too (a chain not proven, logs not
+        /// covering the period, a sealed server), its gaps stated first.
+        #[arg(long)]
+        partial: bool,
+    },
     /// Replace the root key and its shares (two phases: submit, then verify).
     #[command(subcommand)]
     Rekey(Rekey),
@@ -482,6 +517,25 @@ pub enum PolicyCommand {
         #[arg(long)]
         path: Option<String>,
     },
+}
+
+/// `ferritor report`'s output.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub enum ReportFormat {
+    Text,
+    Json,
+}
+
+/// `2026-10-01` (midnight UTC) or an RFC 3339 time.
+fn parse_time(arg: &str) -> Result<time::OffsetDateTime, String> {
+    use time::format_description::well_known::Rfc3339;
+    if let Ok(at) = time::OffsetDateTime::parse(arg, &Rfc3339) {
+        return Ok(at);
+    }
+    let format = time::macros::format_description!("[year]-[month]-[day]");
+    time::Date::parse(arg, &format)
+        .map(|day| day.midnight().assume_utc())
+        .map_err(|_| format!("`{arg}` is neither a date (2026-10-01) nor an RFC 3339 time"))
 }
 
 /// `ferritor policy review`'s output.

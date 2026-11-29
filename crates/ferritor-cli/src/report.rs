@@ -1,0 +1,908 @@
+//! `ferritor report`: a compliance report for a period. What happened comes
+//! from the audit logs, verified as `ferritor audit verify` verifies them
+//! (the signed record is the evidence; nothing else keeps it); the ages now
+//! come from the server. Refused unless complete (every chain proven, the
+//! logs covering the period, the server unsealed) without `--partial`.
+//!
+//! The logs can't show a file left out of the period (one chain names
+//! nothing of the one before it), nor a whole chain removed from a file:
+//! every report says so ([`LIMITATIONS`]).
+
+use std::fs::File;
+use std::io::{self, Read, Write};
+use std::path::PathBuf;
+
+use anyhow::Context;
+use ferritor_core::audit_chain::{self, ChainState, Verdict};
+use ferritor_core::proto::v1 as pb;
+use serde_json::{Value, json};
+use time::OffsetDateTime;
+use time::format_description::well_known::Rfc3339;
+
+use crate::cli::ReportFormat;
+use crate::run::{SecretsClient, SystemClient, answer, utc};
+
+/// What `ferritor report` was asked for.
+pub struct Request<'a> {
+    pub since: OffsetDateTime,
+    pub until: Option<OffsetDateTime>,
+    pub audit_logs: &'a [PathBuf],
+    pub public_keys: &'a [PathBuf],
+    pub format: ReportFormat,
+    pub partial: bool,
+}
+
+/// The sections events are sorted into, in the report's order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Section {
+    Seal,
+    Rekey,
+    Keys,
+    Identity,
+    Policies,
+}
+
+impl Section {
+    const ALL: [Self; 5] = [
+        Self::Seal,
+        Self::Rekey,
+        Self::Keys,
+        Self::Identity,
+        Self::Policies,
+    ];
+
+    fn title(self) -> &'static str {
+        match self {
+            Self::Seal => "Init, unseal and seal",
+            Self::Rekey => "Rekeys (the root key and its shares)",
+            Self::Keys => "KEKs and namespaces",
+            Self::Identity => "Workload-identity issuing keys",
+            Self::Policies => "Policies (stored ones written, config rules loaded)",
+        }
+    }
+
+    fn key(self) -> &'static str {
+        match self {
+            Self::Seal => "seal",
+            Self::Rekey => "rekey",
+            Self::Keys => "keys",
+            Self::Identity => "identity",
+            Self::Policies => "policies",
+        }
+    }
+}
+
+/// The section an audit entry belongs to, if any: the admin changes the
+/// report is about. A put or generate is a candidate rotation instead.
+fn section_of(entry: &Value) -> Option<Section> {
+    let event = entry["event"].as_str()?;
+    match event {
+        "outcome" => match entry["operation"].as_str()? {
+            "init" | "unseal" | "seal" => Some(Section::Seal),
+            "rekey_start" | "rekey_submit" | "rekey_verify" | "rekey_cancel" => {
+                Some(Section::Rekey)
+            }
+            "rotate_kek" | "destroy_kek" | "create_namespace" | "delete_namespace" => {
+                Some(Section::Keys)
+            }
+            "identity_init" | "identity_rotate" => Some(Section::Identity),
+            "policy_put" | "policy_delete" | "policy_apply" => Some(Section::Policies),
+            _ => None,
+        },
+        "auto_unseal" => Some(Section::Seal),
+        // The config rules at startup, and each time they're reloaded: a
+        // change. A server loading the stored set (`database`) or dropping
+        // it at a seal isn't one: their writes are listed themselves.
+        "policy_loaded" => Some(Section::Policies),
+        "policy_reload" if entry["source"] == "config" => Some(Section::Policies),
+        _ => None,
+    }
+}
+
+/// A new version of a secret, by a put or a generate that succeeded: a
+/// rotation, if the secret is flagged.
+fn new_version(entry: &Value) -> Option<(&str, u64)> {
+    if entry["event"] != "outcome" || entry["result"] != "succeeded" {
+        return None;
+    }
+    if !matches!(entry["operation"].as_str(), Some("put" | "generate")) {
+        return None;
+    }
+    let path = entry["target"]["path"].as_str()?;
+    let version = entry["details"]["version"].as_u64()?;
+    Some((path, version))
+}
+
+/// One entry the report lists, and where in which chain: an entry is its
+/// chain and sequence number, however many files hold a copy.
+struct Event {
+    time: OffsetDateTime,
+    log: String,
+    chain: String,
+    seq: u64,
+    entry: Value,
+}
+
+impl Event {
+    fn json(&self) -> Value {
+        let mut entry = self.entry.clone();
+        if let Some(fields) = entry.as_object_mut() {
+            // The link to the line before: the log's, not the event's.
+            fields.remove("prev");
+        }
+        json!({"log": self.log, "chain": self.chain, "seq": self.seq, "entry": entry})
+    }
+
+    /// One line: time, caller, what, result, and the rest compact.
+    fn line(&self) -> String {
+        let e = &self.entry;
+        let caller = e["caller"].as_str().unwrap_or("-");
+        let what = e["operation"]
+            .as_str()
+            .or_else(|| e["event"].as_str())
+            .unwrap_or("?");
+        let result = e["result"].as_str().unwrap_or("");
+        let mut rest = serde_json::Map::new();
+        for key in [
+            "target",
+            "details",
+            "error",
+            "fingerprint",
+            "rules",
+            "reason",
+            "provider",
+        ] {
+            if let Some(value) = e.get(key).filter(|v| !v.is_null()) {
+                rest.insert(key.to_owned(), value.clone());
+            }
+        }
+        let rest = if rest.is_empty() {
+            String::new()
+        } else {
+            Value::Object(rest).to_string()
+        };
+        let chain = self.chain.get(..8).unwrap_or(&self.chain);
+        let line = format!("{}  {caller}  {what}  {result}  {rest}", rfc3339(self.time));
+        format!("{}  [{chain}#{}]", line.trim_end(), self.seq)
+    }
+}
+
+/// One log file: how it verified, and the span of its entries.
+struct Log {
+    path: String,
+    verdict: Verdict,
+    chains: Vec<(String, String)>,
+    entries: u64,
+    first: Option<OffsetDateTime>,
+    last: Option<OffsetDateTime>,
+}
+
+fn rfc3339(at: OffsetDateTime) -> String {
+    at.format(&Rfc3339).unwrap_or_else(|_| at.to_string())
+}
+
+fn verdict_name(verdict: Verdict) -> &'static str {
+    match verdict {
+        Verdict::Proven => "proven",
+        Verdict::Unproven => "UNPROVEN",
+        Verdict::Broken => "BROKEN",
+    }
+}
+
+fn chain_state(state: &ChainState) -> String {
+    match state {
+        ChainState::Complete => "complete".to_owned(),
+        ChainState::Open => "open (no chain_end yet: rotate the log first)".to_owned(),
+        ChainState::Unterminated => "unterminated".to_owned(),
+        ChainState::Unverifiable(why) => format!("unverifiable: {why}"),
+        ChainState::Broken(problem) => format!("broken at line {}: {}", problem.line, problem.what),
+    }
+}
+
+fn entry_seq(entry: &Value) -> u64 {
+    entry["seq"].as_u64().unwrap_or_default()
+}
+
+/// `events` once each (an entry is its chain and sequence number: a file
+/// given twice, or a copy, counts once), each chain's in the order it
+/// signed them, the chains merged by time: within a chain, a clock that
+/// stepped back can't reorder what happened.
+fn in_order(events: Vec<Event>) -> Vec<Event> {
+    use std::collections::{BTreeMap, HashSet, VecDeque};
+    let mut seen = HashSet::new();
+    let mut chains: BTreeMap<String, VecDeque<Event>> = BTreeMap::new();
+    for event in events {
+        if seen.insert((event.chain.clone(), event.seq)) {
+            chains
+                .entry(event.chain.clone())
+                .or_default()
+                .push_back(event);
+        }
+    }
+    for queue in chains.values_mut() {
+        queue.make_contiguous().sort_by_key(|e| e.seq);
+    }
+    let mut merged = Vec::new();
+    loop {
+        let next = chains
+            .iter()
+            .filter_map(|(id, queue)| queue.front().map(|e| (e.time, id.clone())))
+            .min();
+        let Some((_, id)) = next else {
+            return merged;
+        };
+        if let Some(event) = chains.get_mut(&id).and_then(VecDeque::pop_front) {
+            merged.push(event);
+        }
+    }
+}
+
+/// Reads one log: verifies it, then collects every entry the report may
+/// list (filtered by period later, once the period's end is known).
+fn read_log(
+    path: &PathBuf,
+    keys: &[ed25519_dalek::VerifyingKey],
+    events: &mut Vec<Event>,
+    versions: &mut Vec<(String, u64, Event)>,
+) -> anyhow::Result<Log> {
+    let shown = path.display().to_string();
+    // Read once: the verifier and the events see the same bytes, never a
+    // file changed (or a path rotated) between two reads.
+    let mut bytes = Vec::new();
+    File::open(path)
+        .and_then(|mut file| file.read_to_end(&mut bytes))
+        .with_context(|| format!("reading {shown}"))?;
+    let verified =
+        audit_chain::verify(&bytes[..], keys).with_context(|| format!("reading {shown}"))?;
+    let mut log = Log {
+        path: shown.clone(),
+        verdict: verified.verdict(),
+        chains: verified
+            .chains
+            .iter()
+            .map(|chain| (chain.chain.clone(), chain_state(&chain.state)))
+            .collect(),
+        entries: 0,
+        first: None,
+        last: None,
+    };
+    let mut chain = String::new();
+    for line in bytes.split(|b| *b == b'\n') {
+        // A damaged line is the verifier's to report; it's no event.
+        let Ok(entry) = serde_json::from_slice::<Value>(line) else {
+            continue;
+        };
+        if entry["event"] == "chain_start" {
+            chain = entry["chain"].as_str().unwrap_or_default().to_owned();
+        }
+        let Some(time) = entry["time"]
+            .as_str()
+            .and_then(|t| OffsetDateTime::parse(t, &Rfc3339).ok())
+        else {
+            continue;
+        };
+        log.entries += 1;
+        // A chain_end's own time is no signature's (it signs the chain
+        // through the line before it): it proves no coverage.
+        if entry["event"] != "chain_end" {
+            log.first = Some(log.first.map_or(time, |first| first.min(time)));
+            log.last = Some(log.last.map_or(time, |last| last.max(time)));
+        }
+        let event = |entry| Event {
+            time,
+            log: shown.clone(),
+            chain: chain.clone(),
+            seq: entry_seq(&entry),
+            entry,
+        };
+        if section_of(&entry).is_some() {
+            events.push(event(entry));
+        } else if let Some((path, version)) = new_version(&entry) {
+            let path = path.to_owned();
+            versions.push((path, version, event(entry)));
+        }
+    }
+    Ok(log)
+}
+
+/// What the server says now: the ages, and the flagged secrets.
+struct Now {
+    sealed: bool,
+    root_key: Option<pb::RotationDue>,
+    keks: Vec<pb::ActiveKekRotation>,
+    /// Every secret flagged for rotation, its live version.
+    flagged: Vec<pb::SecretMetadata>,
+    /// The flagged ones past the server's maximum age, by path and
+    /// version: a version written since isn't the overdue one.
+    overdue: std::collections::BTreeSet<(String, u32)>,
+    /// Live namespaces the server has, and how many of their active KEKs
+    /// are past their maximum age: totals, for every caller.
+    namespaces: u32,
+    keks_overdue: u32,
+    /// What it couldn't say, and why: the report's gaps.
+    problems: Vec<String>,
+}
+
+impl Now {
+    fn overdue(&self, secret: &pb::SecretMetadata) -> bool {
+        self.overdue
+            .contains(&(secret.path.clone(), secret.version))
+    }
+}
+
+async fn secrets_listed(
+    client: &mut SecretsClient,
+    overdue: bool,
+) -> anyhow::Result<Vec<pb::SecretMetadata>> {
+    let mut found = Vec::new();
+    let mut token = String::new();
+    loop {
+        let reply = answer(
+            client
+                .list_secrets(pb::ListSecretsRequest {
+                    labels: [("ferritor.rotation".to_owned(), "true".to_owned())].into(),
+                    overdue,
+                    page_token: token,
+                    ..Default::default()
+                })
+                .await,
+        )?;
+        found.extend(reply.secrets);
+        if reply.next_page_token.is_empty() {
+            return Ok(found);
+        }
+        token = reply.next_page_token;
+    }
+}
+
+/// The ages, as far as the server will tell this caller: what it won't
+/// (sealed, a permission missing) is a problem, so a `--partial` report
+/// still has its history.
+async fn now(system: &mut SystemClient, secrets: &mut SecretsClient) -> Now {
+    let mut now = Now {
+        sealed: true,
+        root_key: None,
+        keks: Vec::new(),
+        flagged: Vec::new(),
+        overdue: Default::default(),
+        namespaces: 0,
+        keks_overdue: 0,
+        problems: Vec::new(),
+    };
+    match answer(system.status(pb::StatusRequest {}).await) {
+        Ok(reply) => {
+            now.sealed = reply.status.as_ref().is_none_or(|s| s.sealed);
+            now.root_key = reply.root_key_rotation;
+            now.keks = reply.active_keks;
+            now.namespaces = reply.namespaces;
+            now.keks_overdue = reply.keks_rotation_overdue;
+        }
+        Err(e) => {
+            now.problems.push(format!("the server's status: {e}"));
+            return now;
+        }
+    }
+    if now.keks.len() < now.namespaces as usize {
+        // Without the namespace permission the KEKs come as totals only.
+        now.problems.push(format!(
+            "{} namespaces, but {} KEKs listed: the `namespace` permission shows them by name \
+             ({} overdue)",
+            now.namespaces,
+            now.keks.len(),
+            now.keks_overdue
+        ));
+    }
+    if now.sealed {
+        now.problems
+            .push("the server is sealed: no secret ages".to_owned());
+        return now;
+    }
+    match flagged_and_overdue(secrets).await {
+        Ok((flagged, Some(overdue))) => {
+            now.flagged = flagged;
+            now.overdue = overdue;
+        }
+        Ok((flagged, None)) => {
+            now.flagged = flagged;
+            now.problems.push(
+                "the server's maximum age for flagged secrets couldn't be read: which are \
+                 overdue isn't known"
+                    .to_owned(),
+            );
+        }
+        Err(e) => now
+            .problems
+            .push(format!("the secrets flagged for rotation: {e:#}")),
+    }
+    now
+}
+
+/// The flagged secrets from one listing, and which of those versions are
+/// overdue: each version's creation against the server's maximum age
+/// (`rotation_max_age_days`, read from one secret's metadata: its due date
+/// less its creation), at the time the listing began, by this machine's
+/// clock (the server doesn't give its own). Separate listings of the
+/// overdue ones would be separate observations, which writes in between
+/// can split. `None` for the overdue state if the maximum age couldn't be
+/// read: the listing stands, its history with it.
+async fn flagged_and_overdue(secrets: &mut SecretsClient) -> anyhow::Result<FlaggedAndOverdue> {
+    let at = OffsetDateTime::now_utc().unix_timestamp();
+    let flagged = secrets_listed(secrets, false).await?;
+    let mut max_age = None;
+    // Any flagged one will do; one changed meanwhile (unflagged, deleted)
+    // gives no due date, so try a few.
+    for secret in flagged.iter().take(LISTING_ATTEMPTS as usize) {
+        let reply = answer(
+            secrets
+                .get_metadata(pb::GetMetadataRequest {
+                    path: secret.path.clone(),
+                })
+                .await,
+        );
+        if let Ok(reply) = reply
+            && let Some(m) = reply.metadata
+            && let (Some(due), Some(created)) = (m.rotation_due_unix, m.current_created_at_unix)
+        {
+            max_age = Some(due - created);
+            break;
+        }
+    }
+    let overdue = match max_age {
+        Some(max_age) => Some(overdue_at(&flagged, max_age, at)),
+        None if flagged.is_empty() => Some(Default::default()),
+        None => None,
+    };
+    Ok((flagged, overdue))
+}
+
+type FlaggedAndOverdue = (
+    Vec<pb::SecretMetadata>,
+    Option<std::collections::BTreeSet<(String, u32)>>,
+);
+
+/// How many flagged secrets [`flagged_and_overdue`] asks for the maximum
+/// age before giving up (each one changed meanwhile).
+const LISTING_ATTEMPTS: u32 = 3;
+
+/// The versions of `flagged` past `max_age` seconds at `at`: as the server's
+/// overdue listing decides (created at or before the cutoff).
+fn overdue_at(
+    flagged: &[pb::SecretMetadata],
+    max_age: i64,
+    at: i64,
+) -> std::collections::BTreeSet<(String, u32)> {
+    flagged
+        .iter()
+        .filter(|s| s.created_at_unix.saturating_add(max_age) <= at)
+        .map(|s| (s.path.clone(), s.version))
+        .collect()
+}
+
+/// What no report can show, whatever its logs: in every one, so it's never
+/// read as complete about it.
+const LIMITATIONS: &[&str] = &[
+    "a log file left out of the period goes unnoticed: one chain names nothing of the one \
+     before it",
+    "a whole chain removed from a file holding several goes unnoticed",
+];
+
+/// Builds the report and writes it in `request.format`.
+pub async fn report(
+    mut system: SystemClient,
+    mut secrets: SecretsClient,
+    request: &Request<'_>,
+    out: &mut impl Write,
+) -> anyhow::Result<()> {
+    let keys = crate::run::audit_keys(request.public_keys)?;
+    let mut events = Vec::new();
+    let mut versions = Vec::new();
+    let mut logs = Vec::new();
+    for path in request.audit_logs {
+        logs.push(read_log(path, &keys, &mut events, &mut versions)?);
+    }
+    let first = logs.iter().filter_map(|l| l.first).min();
+    let last = logs.iter().filter_map(|l| l.last).max();
+    let since = request.since;
+    let until = match (request.until, last) {
+        (Some(until), _) => {
+            anyhow::ensure!(until > since, "--until must be after --since");
+            until
+        }
+        (None, Some(last)) => {
+            anyhow::ensure!(
+                last > since,
+                "the audit logs end at {}, before --since: give the logs of the period",
+                rfc3339(last)
+            );
+            last
+        }
+        (None, None) => anyhow::bail!(
+            "the audit logs hold no entries, so they give the period no end: pass --until"
+        ),
+    };
+    let now = now(&mut system, &mut secrets).await;
+
+    let mut gaps = Vec::new();
+    for log in &logs {
+        if log.verdict != Verdict::Proven {
+            gaps.push(format!(
+                "{} is {} (`ferritor audit verify` says why)",
+                log.path,
+                verdict_name(log.verdict)
+            ));
+        }
+    }
+    match first {
+        None => gaps.push("the audit logs hold no entries".to_owned()),
+        Some(first) if first > since => gaps.push(format!(
+            "the audit logs start at {}, after the period's start",
+            rfc3339(first)
+        )),
+        Some(_) => {}
+    }
+    if let (Some(last), Some(_)) = (last, request.until)
+        && last < until
+    {
+        gaps.push(format!(
+            "the audit logs end at {}, before the period's end",
+            rfc3339(last)
+        ));
+    }
+    gaps.extend(now.problems.iter().cloned());
+    if !gaps.is_empty() && !request.partial {
+        anyhow::bail!(
+            "the report would be incomplete: {}. Fix that, or pass --partial to output it anyway",
+            gaps.join("; ")
+        );
+    }
+
+    // An --until given is excluded; the logs' end, inferred, is included
+    // (it's their last entry).
+    let inferred = request.until.is_none();
+    let in_period =
+        |time: OffsetDateTime| time >= since && (time < until || (inferred && time == until));
+    events.retain(|e| in_period(e.time));
+    let events = in_order(events);
+    let flagged: std::collections::BTreeSet<&str> =
+        now.flagged.iter().map(|s| s.path.as_str()).collect();
+    let candidates = versions
+        .into_iter()
+        .filter(|(path, _, event)| in_period(event.time) && flagged.contains(path.as_str()))
+        .map(|(_, _, event)| event)
+        .collect();
+    // The path and version from the entry kept, never another copy's.
+    let rotations: Vec<(String, u64, Event)> = in_order(candidates)
+        .into_iter()
+        .filter_map(|event| {
+            let (path, version) = new_version(&event.entry)?;
+            Some((path.to_owned(), version, event))
+        })
+        .collect();
+
+    let generated = OffsetDateTime::now_utc();
+    match request.format {
+        ReportFormat::Json => {
+            let sections: serde_json::Map<String, Value> = Section::ALL
+                .iter()
+                .map(|section| {
+                    let listed: Vec<Value> = events
+                        .iter()
+                        .filter(|e| section_of(&e.entry) == Some(*section))
+                        .map(Event::json)
+                        .collect();
+                    (section.key().to_owned(), Value::Array(listed))
+                })
+                .collect();
+            let report = json!({
+                "period": {"since": rfc3339(since), "until": rfc3339(until)},
+                "generated_at": rfc3339(generated),
+                "complete": gaps.is_empty(),
+                "gaps": gaps,
+                "limitations": LIMITATIONS,
+                "audit_logs": logs.iter().map(|log| json!({
+                    "file": log.path,
+                    "verdict": verdict_name(log.verdict).to_lowercase(),
+                    "chains": log.chains.iter().map(|(id, state)| json!({"chain": id, "state": state})).collect::<Vec<_>>(),
+                    "entries": log.entries,
+                    "first": log.first.map(rfc3339),
+                    "last": log.last.map(rfc3339),
+                })).collect::<Vec<_>>(),
+                "events": sections,
+                "rotations": rotations.iter().map(|(path, version, e)| {
+                    let mut listed = e.json();
+                    listed["path"] = json!(path);
+                    listed["version"] = json!(version);
+                    listed
+                }).collect::<Vec<_>>(),
+                "ages": ages_json(&now),
+            });
+            serde_json::to_writer_pretty(&mut *out, &report)?;
+            writeln!(out)?;
+        }
+        ReportFormat::Text => {
+            write_text(
+                out,
+                &TextReport {
+                    since,
+                    until,
+                    generated,
+                    gaps: &gaps,
+                    logs: &logs,
+                    events: &events,
+                    rotations: &rotations,
+                    now: &now,
+                },
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn due_json(due: &pb::RotationDue) -> Value {
+    json!({"since": utc(due.since_unix), "due": utc(due.due_unix)})
+}
+
+fn ages_json(now: &Now) -> Value {
+    json!({
+        "sealed": now.sealed,
+        "namespaces": now.namespaces,
+        "keks_overdue": now.keks_overdue,
+        "root_key": now.root_key.as_ref().map(due_json),
+        "keks": now.keks.iter().map(|k| json!({
+            "namespace": k.namespace,
+            "version": k.version,
+            "rotation": k.rotation.as_ref().map(due_json),
+        })).collect::<Vec<_>>(),
+        "flagged_secrets": now.flagged.iter().map(|s| json!({
+            "path": s.path,
+            "version": s.version,
+            "created": utc(s.created_at_unix),
+            "overdue": now.overdue(s),
+        })).collect::<Vec<_>>(),
+    })
+}
+
+struct TextReport<'a> {
+    since: OffsetDateTime,
+    until: OffsetDateTime,
+    generated: OffsetDateTime,
+    gaps: &'a [String],
+    logs: &'a [Log],
+    events: &'a [Event],
+    rotations: &'a [(String, u64, Event)],
+    now: &'a Now,
+}
+
+fn write_text(out: &mut impl Write, r: &TextReport<'_>) -> io::Result<()> {
+    writeln!(
+        out,
+        "Compliance report, {} to {} (generated {})",
+        rfc3339(r.since),
+        rfc3339(r.until),
+        rfc3339(r.generated)
+    )?;
+    if !r.gaps.is_empty() {
+        writeln!(out, "\nINCOMPLETE:")?;
+        for gap in r.gaps {
+            writeln!(out, "- {gap}")?;
+        }
+    }
+    writeln!(out, "\n## Audit logs")?;
+    for log in r.logs {
+        let span = match (log.first, log.last) {
+            (Some(first), Some(last)) => format!(", {} to {}", rfc3339(first), rfc3339(last)),
+            _ => String::new(),
+        };
+        writeln!(
+            out,
+            "{}: {}, {} chains, {} entries{span}",
+            log.path,
+            verdict_name(log.verdict),
+            log.chains.len(),
+            log.entries
+        )?;
+        for (id, state) in &log.chains {
+            if state != "complete" {
+                writeln!(out, "  chain {id}: {state}")?;
+            }
+        }
+    }
+    writeln!(out, "What no report can show:")?;
+    for limitation in LIMITATIONS {
+        writeln!(out, "- {limitation}")?;
+    }
+    for section in Section::ALL {
+        let listed: Vec<&Event> = r
+            .events
+            .iter()
+            .filter(|e| section_of(&e.entry) == Some(section))
+            .collect();
+        writeln!(out, "\n## {} ({})", section.title(), listed.len())?;
+        for event in listed {
+            writeln!(out, "{}", event.line())?;
+        }
+    }
+    writeln!(
+        out,
+        "\n## New versions of secrets flagged for rotation ({})",
+        r.rotations.len()
+    )?;
+    for (path, version, event) in r.rotations {
+        let caller = event.entry["caller"].as_str().unwrap_or("-");
+        let how = event.entry["operation"].as_str().unwrap_or("?");
+        writeln!(
+            out,
+            "{}  {caller}  {how}  {path} version {version}",
+            rfc3339(event.time)
+        )?;
+    }
+    writeln!(out, "\n## Ages now")?;
+    for problem in &r.now.problems {
+        writeln!(out, "not known: {problem}")?;
+    }
+    if let Some(root) = &r.now.root_key {
+        writeln!(
+            out,
+            "root key: since {}, due {}",
+            utc(root.since_unix),
+            utc(root.due_unix)
+        )?;
+    }
+    for kek in &r.now.keks {
+        if let Some(due) = &kek.rotation {
+            writeln!(
+                out,
+                "KEK {} v{}: since {}, due {}",
+                kek.namespace,
+                kek.version,
+                utc(due.since_unix),
+                utc(due.due_unix)
+            )?;
+        }
+    }
+    let overdue = r.now.flagged.iter().filter(|s| r.now.overdue(s)).count();
+    writeln!(
+        out,
+        "secrets flagged for rotation: {}, overdue: {overdue}",
+        r.now.flagged.len()
+    )?;
+    for secret in &r.now.flagged {
+        let state = if r.now.overdue(secret) {
+            "  OVERDUE"
+        } else {
+            ""
+        };
+        writeln!(
+            out,
+            "  {} version {}, created {}{state}",
+            secret.path,
+            secret.version,
+            utc(secret.created_at_unix)
+        )?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn outcome(operation: &str, result: &str) -> Value {
+        json!({"event": "outcome", "operation": operation, "result": result,
+               "target": {"kind": "path", "path": "billing/db"}, "details": {"version": 3}})
+    }
+
+    /// Each admin change in its section, whatever its result (a failed
+    /// rekey is evidence too); config reloads, never a server loading or
+    /// dropping the stored set; reads and decisions in none.
+    #[test]
+    fn entries_are_sorted_into_sections() {
+        let section = |entry: Value| section_of(&entry);
+        assert_eq!(section(outcome("unseal", "failed")), Some(Section::Seal));
+        assert_eq!(
+            section(outcome("rekey_verify", "succeeded")),
+            Some(Section::Rekey)
+        );
+        assert_eq!(
+            section(outcome("destroy_kek", "unknown")),
+            Some(Section::Keys)
+        );
+        assert_eq!(
+            section(outcome("identity_rotate", "succeeded")),
+            Some(Section::Identity)
+        );
+        assert_eq!(
+            section(outcome("policy_apply", "succeeded")),
+            Some(Section::Policies)
+        );
+        assert_eq!(
+            section(json!({"event": "auto_unseal", "result": "ok"})),
+            Some(Section::Seal)
+        );
+        assert_eq!(
+            section(json!({"event": "policy_reload", "source": "config"})),
+            Some(Section::Policies)
+        );
+        for source in ["database", "seal"] {
+            assert_eq!(
+                section(json!({"event": "policy_reload", "source": source})),
+                None
+            );
+        }
+        assert_eq!(section(outcome("put", "succeeded")), None);
+        assert_eq!(
+            section(json!({"event": "authorization", "decision": "allowed"})),
+            None
+        );
+    }
+
+    fn at(chain: &str, seq: u64, unix: i64) -> Event {
+        Event {
+            time: OffsetDateTime::from_unix_timestamp(unix).unwrap_or(OffsetDateTime::UNIX_EPOCH),
+            log: "audit.log".to_owned(),
+            chain: chain.to_owned(),
+            seq,
+            entry: json!({}),
+        }
+    }
+
+    /// Each entry once, however many files hold it; each chain in its own
+    /// order even when its clock stepped back; chains merged by time.
+    #[test]
+    fn events_keep_their_chains_order_once_each() {
+        let events = vec![
+            at("a", 1, 10),
+            // The clock stepped back: still after a#1, as signed.
+            at("a", 2, 5),
+            at("b", 1, 7),
+            // The same entry from a copy of the file.
+            at("a", 1, 10),
+        ];
+        let order: Vec<(String, u64)> = in_order(events)
+            .into_iter()
+            .map(|e| (e.chain, e.seq))
+            .collect();
+        assert_eq!(
+            order,
+            [
+                ("b".to_owned(), 1),
+                ("a".to_owned(), 1),
+                ("a".to_owned(), 2)
+            ]
+        );
+    }
+
+    /// Overdue once its age reaches the maximum, by version: the cutoff
+    /// itself counts, as the server's listing counts it.
+    #[test]
+    fn a_version_is_overdue_from_its_deadline() {
+        let secret = |path: &str, version: u32, created: i64| pb::SecretMetadata {
+            path: path.to_owned(),
+            version,
+            created_at_unix: created,
+        };
+        let flagged = [secret("a", 1, 0), secret("b", 3, 50), secret("c", 2, 100)];
+        let overdue = overdue_at(&flagged, 100, 150);
+        assert_eq!(
+            overdue.into_iter().collect::<Vec<_>>(),
+            [("a".to_owned(), 1), ("b".to_owned(), 3)]
+        );
+    }
+
+    /// A new version is a put or generate that succeeded, with its path and
+    /// version; a failed one, or another operation, isn't.
+    #[test]
+    fn new_versions_are_succeeded_puts_and_generates() {
+        assert_eq!(
+            new_version(&outcome("put", "succeeded")),
+            Some(("billing/db", 3))
+        );
+        assert_eq!(
+            new_version(&outcome("generate", "succeeded")),
+            Some(("billing/db", 3))
+        );
+        assert_eq!(new_version(&outcome("put", "failed")), None);
+        assert_eq!(new_version(&outcome("put", "unknown")), None);
+        assert_eq!(new_version(&outcome("restore", "succeeded")), None);
+    }
+}
