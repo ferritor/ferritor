@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.2.0](https://github.com/ferritor/ferritor/compare/ferritor-cli-v1.1.0...ferritor-cli-v1.2.0) - 2026-11-30
+
+### Added
+
+- ferritor report: compliance evidence for a period
+- ferritor policy review: an access review for auditors
+- ferritor delete --version: delete one version
+- ferritor generate: a value the server makes up
+
+### Fixed
+
+- a compliance report lists only what a signature covers
+- an unknown in a compliance report stays unknown, and an unreachable server is a gap
+- *(cli)* a stored generate never fails on its confirmation line
+
+### Other
+
+- the CLI's policy tests remove their temporary files
+
 ## [1.1.0](https://github.com/ferritor/ferritor/compare/ferritor-cli-v1.0.1...ferritor-cli-v1.1.0) - 2026-11-25
 
 ### Added

@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.2.0](https://github.com/ferritor/ferritor/compare/ferritor-datastore-v1.1.0...ferritor-datastore-v1.2.0) - 2026-11-30
+
+### Added
+
+- ferritor delete --version: delete one version
+
+### Fixed
+
+- one-version calls name their version, and one past the column's range is not found
+
 ## [1.1.0](https://github.com/ferritor/ferritor/compare/ferritor-datastore-v1.0.1...ferritor-datastore-v1.1.0) - 2026-11-25
 
 ### Added
