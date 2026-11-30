@@ -7,6 +7,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.2.0](https://github.com/ferritor/ferritor/compare/v1.1.0...v1.2.0) - 2026-11-30
+
+### Added
+
+- ferritor policy review: an access review for auditors
+- ferritor delete --version: delete one version
+- ferritor generate: a value the server makes up
+- generate profiles in the config
+- ferritor report: compliance evidence for a period
+
+### Fixed
+
+- an access review is one state, and its largest page fits a client
+- one-version calls name their version, and one past the column's range is not found
+- a compliance report lists only what a signature covers
+- an unknown in a compliance report stays unknown, and an unreachable server is a gap
+- *(cli)* a stored generate never fails on its confirmation line
+
+### Other
+
+- the docs download and verify 1.2.0
+- the CLI's policy tests remove their temporary files
+- generated secrets
+- update Cargo.lock dependencies
+
+### Security
+
+- curve25519-dalek 5.1.0 (RUSTSEC-2026-0620)
+
 ## [1.1.0](https://github.com/ferritor/ferritor/compare/v1.0.1...v1.1.0) - 2026-11-25
 
 ### Added
