@@ -14,8 +14,13 @@
 //!   a path missing from its listing): someone decided. That secret backs
 //!   off on its own, from the full interval at the first refusal, doubling
 //!   up to ten intervals, never back to 1 s: replicas sharing an identity
-//!   share its denial budget, and retries are what it counts. Its file
-//!   follows `on_revoked`.
+//!   share its denial budget, and retries are what it counts. Its files
+//!   follow their `on_revoked`.
+//!
+//! The state is kept per read, apart from the files: a read is one path
+//! (pinned to a version or not, found by `get` or `list`) in one output,
+//! read once however many files there use it, and each file knows which of
+//! its read's values it holds.
 
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -102,18 +107,55 @@ struct Refused {
     next_try: Instant,
 }
 
-struct SecretState {
-    config: Secret,
+/// One read of the server, shared by every file of its output that uses
+/// it: its value, its refusal and its backoff.
+struct ReadState {
+    path: SecretPath,
+    /// Pinned to this version (never refreshed), if given.
+    version: Option<u32>,
+    detect: Detect,
     delivered: Option<Delivered>,
     refused: Option<Refused>,
-    /// `delivered` is what its file holds: set by a successful write,
-    /// cleared when a new value comes in or the value goes.
-    in_file: bool,
+    /// Moves on whenever `delivered` changes, so a file can tell whether
+    /// it holds the value as it is now.
+    generation: u64,
+    /// Every file using it says `on_revoked = "remove"`: a refusal drops
+    /// the value, so it's read again once readable. With a file that
+    /// keeps it, the value stays for that one.
+    removes: bool,
+    /// Some file using it says `on_revoked = "remove"`: a refusal ends only
+    /// with the value read again, never by a listing alone (listing needs
+    /// `list`, not `read`), or that file would come back from the value
+    /// another file kept.
+    removes_any: bool,
 }
 
-impl SecretState {
+impl ReadState {
+    fn new(secret: &Secret) -> Self {
+        Self {
+            path: secret.path.clone(),
+            version: secret.version,
+            detect: secret.detect,
+            delivered: None,
+            refused: None,
+            generation: 0,
+            removes: true,
+            removes_any: false,
+        }
+    }
+
+    /// Whether `secret` is this read.
+    fn serves(&self, secret: &Secret) -> bool {
+        self.path == secret.path && self.version == secret.version && self.detect == secret.detect
+    }
+
+    fn set_delivered(&mut self, delivered: Option<Delivered>) {
+        self.delivered = delivered;
+        self.generation += 1;
+    }
+
     fn due(&self, now: Instant) -> bool {
-        if self.config.version.is_some() && self.delivered.is_some() {
+        if self.version.is_some() && self.delivered.is_some() {
             // Pinned and delivered: never asked again.
             return false;
         }
@@ -123,29 +165,102 @@ impl SecretState {
     }
 }
 
-struct OutputState {
-    config: Output,
-    writer: Writer,
-    secrets: Vec<SecretState>,
-    /// Whether a set was ever written (the first render is done).
-    written: bool,
-    /// Something changed since the last write.
-    dirty: bool,
+/// One `[[output.secret]]`: its read, and what its file holds.
+struct FileState {
+    config: Secret,
+    /// Its read, in its output's `reads`.
+    read: usize,
+    /// The read's generation the file holds, if the file is there.
+    in_file: Option<u64>,
 }
 
-impl OutputState {
-    /// Every required secret has a value: the first set can be written.
-    fn complete(&self) -> bool {
-        self.secrets
-            .iter()
-            .all(|s| !s.config.required || s.delivered.is_some())
+impl FileState {
+    /// What the file should hold now: its read's value, but nothing while
+    /// it's refused if the file says `on_revoked = "remove"`.
+    fn shown<'a>(&self, read: &'a ReadState) -> Option<&'a Delivered> {
+        if self.config.on_revoked == OnRevoked::Remove && read.refused.is_some() {
+            return None;
+        }
+        read.delivered.as_ref()
+    }
+
+    /// [`FileState::shown`] as a generation, to compare with `in_file`.
+    fn wanted(&self, read: &ReadState) -> Option<u64> {
+        self.shown(read).map(|_| read.generation)
     }
 }
 
-/// The configured secrets by state ([`Agent::secret_counts`]).
+struct OutputState {
+    config: Output,
+    writer: Writer,
+    reads: Vec<ReadState>,
+    files: Vec<FileState>,
+    /// Whether a set was ever written (the first render is done).
+    written: bool,
+    /// A write began and didn't finish: what the directory holds is
+    /// unknown (a write can fail after its swap), so the next one writes
+    /// the whole set again whatever the files' generations say.
+    unsettled: bool,
+}
+
+impl OutputState {
+    fn new(config: Output, writer: Writer) -> Self {
+        let mut reads: Vec<ReadState> = Vec::new();
+        let mut files = Vec::with_capacity(config.secrets.len());
+        for secret in &config.secrets {
+            let read = match reads.iter().position(|r| r.serves(secret)) {
+                Some(read) => read,
+                None => {
+                    reads.push(ReadState::new(secret));
+                    reads.len() - 1
+                }
+            };
+            if let Some(state) = reads.get_mut(read) {
+                let removes = secret.on_revoked == OnRevoked::Remove;
+                state.removes &= removes;
+                state.removes_any |= removes;
+            }
+            files.push(FileState {
+                config: secret.clone(),
+                read,
+                in_file: None,
+            });
+        }
+        Self {
+            config,
+            writer,
+            reads,
+            files,
+            written: false,
+            unsettled: false,
+        }
+    }
+
+    /// The files with their reads.
+    fn files(&self) -> impl Iterator<Item = (&FileState, &ReadState)> {
+        self.files
+            .iter()
+            .filter_map(|f| self.reads.get(f.read).map(|r| (f, r)))
+    }
+
+    /// Every required file has a value: the first set can be written.
+    fn complete(&self) -> bool {
+        self.files()
+            .all(|(f, r)| !f.config.required || f.shown(r).is_some())
+    }
+
+    /// Some file doesn't hold what it should (a new value, a value gone or
+    /// back), the first set isn't written yet, or the last write failed.
+    fn changed(&self) -> bool {
+        !self.written || self.unsettled || self.files().any(|(f, r)| f.in_file != f.wanted(r))
+    }
+}
+
+/// The configured secrets by state ([`Agent::secret_counts`]): one per
+/// read, so a path two files of an output use counts once.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct SecretCounts {
-    /// Readable, and its value in its file.
+    /// Readable, and its value in every file using it.
     pub current: u64,
     /// Refused for good; its file per `on_revoked`.
     pub refused: u64,
@@ -192,24 +307,7 @@ impl Agent {
         let mut outputs = Vec::with_capacity(config.outputs.len());
         for output in config.outputs {
             let writer = Writer::open(&output.dir, output.group.as_ref(), output.allow_disk)?;
-            let secrets = output
-                .secrets
-                .iter()
-                .cloned()
-                .map(|config| SecretState {
-                    config,
-                    delivered: None,
-                    refused: None,
-                    in_file: false,
-                })
-                .collect();
-            outputs.push(OutputState {
-                config: output,
-                writer,
-                secrets,
-                written: false,
-                dirty: true,
-            });
+            outputs.push(OutputState::new(output, writer));
         }
         Ok(Self {
             interval: config.interval,
@@ -268,15 +366,23 @@ impl Agent {
         self.outputs.iter().all(|o| o.written)
     }
 
-    /// A required secret refused for good before its first delivery: what
-    /// `once` fails on at once (`run` keeps retrying it, slowly).
+    /// A required secret refused for good, a file of it left without a
+    /// value (never delivered, or taken away by `on_revoked = "remove"`):
+    /// what `once` fails on at once (`run` keeps retrying it, slowly).
     pub fn refused_required(&self) -> Vec<(SecretPath, Revoked)> {
-        self.outputs
-            .iter()
-            .flat_map(|o| &o.secrets)
-            .filter(|s| s.config.required && s.delivered.is_none())
-            .filter_map(|s| s.refused.as_ref().map(|r| (s.config.path.clone(), r.kind)))
-            .collect()
+        let mut refused = Vec::new();
+        for output in &self.outputs {
+            for (file, read) in output.files() {
+                if let Some(r) = read.refused.as_ref()
+                    && file.config.required
+                    && file.shown(read).is_none()
+                    && !refused.iter().any(|(p, _)| p == &read.path)
+                {
+                    refused.push((read.path.clone(), r.kind));
+                }
+            }
+        }
+        refused
     }
 
     /// When to call [`Agent::poll`] next: after a transient backoff if one
@@ -289,8 +395,8 @@ impl Agent {
         let regular = self.next_round.unwrap_or(now);
         self.outputs
             .iter()
-            .flat_map(|o| &o.secrets)
-            .filter_map(|s| s.refused.as_ref().map(|r| r.next_try))
+            .flat_map(|o| &o.reads)
+            .filter_map(|r| r.refused.as_ref().map(|refused| refused.next_try))
             .filter(|at| *at > now)
             .fold(regular, Instant::min)
     }
@@ -362,11 +468,21 @@ impl Agent {
     /// for a required secret, nor after a write that failed).
     pub fn secret_counts(&self) -> SecretCounts {
         let mut counts = SecretCounts::default();
-        for secret in self.outputs.iter().flat_map(|o| &o.secrets) {
-            match (&secret.refused, secret.in_file) {
-                (Some(_), _) => counts.refused += 1,
-                (None, true) => counts.current += 1,
-                (None, false) => counts.pending += 1,
+        for output in &self.outputs {
+            for (index, read) in output.reads.iter().enumerate() {
+                // A write that didn't finish may have left any file out.
+                let in_files = !output.unsettled
+                    && read.delivered.is_some()
+                    && output
+                        .files
+                        .iter()
+                        .filter(|f| f.read == index)
+                        .all(|f| f.in_file == Some(read.generation));
+                match (&read.refused, in_files) {
+                    (Some(_), _) => counts.refused += 1,
+                    (None, true) => counts.current += 1,
+                    (None, false) => counts.pending += 1,
+                }
             }
         }
         counts
@@ -380,9 +496,9 @@ impl Agent {
         let mut paths: Vec<String> = self
             .outputs
             .iter()
-            .flat_map(|o| &o.secrets)
-            .filter(|s| s.config.version.is_none() && s.refused.is_none())
-            .map(|s| s.config.path.as_str().to_owned())
+            .flat_map(|o| &o.reads)
+            .filter(|r| r.version.is_none() && r.refused.is_none())
+            .map(|r| r.path.as_str().to_owned())
             .collect();
         paths.sort();
         paths.dedup();
@@ -422,11 +538,11 @@ impl Agent {
         now: Instant,
     ) -> Round {
         let mut round = Round::default();
-        let stale = self.outputs.iter().flat_map(|o| &o.secrets).any(|s| {
-            &s.config.path == path
-                && s.config.version.is_none()
-                && s.due(now)
-                && s.delivered.as_ref().map(|d| d.version) != version
+        let stale = self.outputs.iter().flat_map(|o| &o.reads).any(|r| {
+            &r.path == path
+                && r.version.is_none()
+                && r.due(now)
+                && r.delivered.as_ref().map(|d| d.version) != version
         });
         if !stale {
             return round;
@@ -451,16 +567,16 @@ impl Agent {
         metrics::agent().call("get", call_result(reply.as_ref().map(|_| ())));
         let interval = self.interval;
         for output in &mut self.outputs {
-            for secret in output
-                .secrets
+            for read in output
+                .reads
                 .iter_mut()
-                .filter(|s| &s.config.path == path && s.config.version.is_none())
+                .filter(|r| &r.path == path && r.version.is_none())
             {
                 match &reply {
-                    Ok(reply) => accept(secret, reply.clone(), &mut output.dirty),
+                    Ok(reply) => accept(read, reply.clone()),
                     Err(e) => match classify(e) {
                         Refusal::Authoritative(kind) => {
-                            refuse(secret, kind, now, interval, &mut output.dirty);
+                            refuse(read, kind, now, interval);
                         }
                         Refusal::Transient { .. } => round.transient = true,
                     },
@@ -487,34 +603,34 @@ impl Agent {
         let interval = self.interval;
         for output in &mut self.outputs {
             let listed = list(&mut client, output, now, round).await?;
-            for secret in &mut output.secrets {
-                if !secret.due(now) {
+            for read in &mut output.reads {
+                if !read.due(now) {
                     continue;
                 }
-                let version = match (secret.config.version, secret.config.detect) {
+                let version = match (read.version, read.detect) {
                     (Some(pinned), _) => pinned,
                     (None, Detect::Get) => 0,
-                    (None, Detect::List) => match listed.get(&secret.config.path) {
+                    (None, Detect::List) => match listed.get(&read.path) {
                         // Under a prefix whose listing was refused: that
-                        // refusal is this secret's.
+                        // refusal is this read's.
                         Some(Listed::Refused(kind)) => {
-                            refuse(secret, *kind, now, interval, &mut output.dirty);
+                            refuse(read, *kind, now, interval);
                             continue;
                         }
                         Some(Listed::Version(listed)) => {
-                            if secret
+                            let unchanged = read
                                 .delivered
                                 .as_ref()
-                                .is_some_and(|d| d.version == *listed)
-                            {
-                                secret.refused = None;
+                                .is_some_and(|d| d.version == *listed);
+                            if unchanged && !(read.removes_any && read.refused.is_some()) {
+                                read.refused = None;
                                 continue;
                             }
                             *listed
                         }
                         // Not in its listing: no live version.
                         None => {
-                            refuse(secret, Revoked::NotFound, now, interval, &mut output.dirty);
+                            refuse(read, Revoked::NotFound, now, interval);
                             continue;
                         }
                     },
@@ -523,17 +639,17 @@ impl Agent {
                 let reply = answer(
                     client
                         .get_secret(pb::GetSecretRequest {
-                            path: secret.config.path.as_str().to_owned(),
+                            path: read.path.as_str().to_owned(),
                             version,
                         })
                         .await,
                 );
                 metrics::agent().call("get", call_result(reply.as_ref().map(|_| ())));
                 match reply {
-                    Ok(reply) => accept(secret, reply, &mut output.dirty),
+                    Ok(reply) => accept(read, reply),
                     Err(e) => match classify(&e) {
                         Refusal::Authoritative(kind) => {
-                            refuse(secret, kind, now, interval, &mut output.dirty);
+                            refuse(read, kind, now, interval);
                         }
                         Refusal::Transient { retry_after } => {
                             return Err(Failure {
@@ -573,11 +689,8 @@ async fn list(
 ) -> Result<HashMap<SecretPath, Listed>, Failure> {
     let mut listed = HashMap::new();
     for prefix in &output.config.list_prefixes {
-        let due = output.secrets.iter().any(|s| {
-            s.config.detect == Detect::List
-                && s.config.version.is_none()
-                && s.config.path.is_under(prefix)
-                && s.due(now)
+        let due = output.reads.iter().any(|r| {
+            r.detect == Detect::List && r.version.is_none() && r.path.is_under(prefix) && r.due(now)
         });
         if !due {
             continue;
@@ -604,9 +717,9 @@ async fn list(
                 Ok(page) => page,
                 Err(e) => match classify(&e) {
                     Refusal::Authoritative(kind) => {
-                        for secret in &output.secrets {
-                            if secret.config.path.is_under(prefix) {
-                                listed.insert(secret.config.path.clone(), Listed::Refused(kind));
+                        for read in &output.reads {
+                            if read.path.is_under(prefix) {
+                                listed.insert(read.path.clone(), Listed::Refused(kind));
                             }
                         }
                         break;
@@ -636,88 +749,80 @@ async fn list(
     Ok(listed)
 }
 
-/// A value read: delivered if new, and any refusal is over. The set is
-/// rewritten only if the file's content changes (a new version or value,
-/// or a value `on_revoked = "remove"` took away coming back), never because
-/// a refusal ended: with `keep`, the file already holds it, and a rewrite
+/// A value read: delivered if new, and any refusal is over. A set is
+/// rewritten only if a file's content changes (a new version or value, or
+/// a value `on_revoked = "remove"` took away coming back), never because a
+/// refusal ended: with `keep`, the file already holds it, and a rewrite
 /// would tell the application of a change that isn't one.
-fn accept(secret: &mut SecretState, reply: pb::GetSecretResponse, dirty: &mut bool) {
-    let Some(read) = reply.secret else { return };
-    let version = read.metadata.map_or(0, |m| m.version);
-    let value = Zeroizing::new(read.value);
-    if let Some(refused) = secret.refused.take() {
-        tracing::info!(path = %secret.config.path, was = ?refused.kind, version, "readable again");
+fn accept(read: &mut ReadState, reply: pb::GetSecretResponse) {
+    let Some(secret) = reply.secret else { return };
+    let version = secret.metadata.map_or(0, |m| m.version);
+    let value = Zeroizing::new(secret.value);
+    if let Some(refused) = read.refused.take() {
+        tracing::info!(path = %read.path, was = ?refused.kind, version, "readable again");
     }
-    let changed = secret
+    let changed = read
         .delivered
         .as_ref()
         .is_none_or(|d| d.version != version || d.value != value);
     if changed {
-        tracing::info!(path = %secret.config.path, version, "new version");
-        secret.delivered = Some(Delivered { version, value });
-        secret.in_file = false;
-        *dirty = true;
+        tracing::info!(path = %read.path, version, "new version");
+        read.set_delivered(Some(Delivered { version, value }));
     }
 }
 
-/// An authoritative refusal: the secret backs off from the full interval,
-/// doubling up to ten intervals; its file follows `on_revoked`.
-fn refuse(
-    secret: &mut SecretState,
-    kind: Revoked,
-    now: Instant,
-    interval: Duration,
-    dirty: &mut bool,
-) {
-    let backoff = match &secret.refused {
+/// An authoritative refusal: the read backs off from the full interval,
+/// doubling up to ten intervals; its files follow their `on_revoked`.
+fn refuse(read: &mut ReadState, kind: Revoked, now: Instant, interval: Duration) {
+    let backoff = match &read.refused {
         None => interval,
         Some(refused) => (refused.backoff * 2).min(interval * MAX_REFUSAL_INTERVALS),
     };
-    if secret.refused.as_ref().is_none_or(|r| r.kind != kind) {
+    if read.refused.as_ref().is_none_or(|r| r.kind != kind) {
         tracing::warn!(
-            path = %secret.config.path,
+            path = %read.path,
             refused = ?kind,
-            on_revoked = ?secret.config.on_revoked,
-            delivered = secret.delivered.is_some(),
+            removes = read.removes,
+            delivered = read.delivered.is_some(),
             "refused by the server; retrying slowly"
         );
     }
-    secret.refused = Some(Refused {
+    read.refused = Some(Refused {
         kind,
         backoff,
         next_try: now + backoff,
     });
-    if secret.config.on_revoked == OnRevoked::Remove && secret.delivered.take().is_some() {
-        secret.in_file = false;
-        *dirty = true;
+    if read.removes && read.delivered.is_some() {
+        read.set_delivered(None);
     }
 }
 
 /// Writes `output`'s set if something changed and the set can be written
-/// (the first one only once every required secret has a value); tells the
+/// (the first one only once every required file has a value); tells the
 /// application after every write but the first. Returns whether it wrote.
 fn write_if_changed(output: &mut OutputState) -> Result<bool, FilesError> {
-    if !output.dirty || !(output.written || output.complete()) {
+    if !output.changed() || !(output.written || output.complete()) {
         return Ok(false);
     }
     let files: Vec<OutputFile> = output
-        .secrets
-        .iter()
-        .filter_map(|s| {
-            s.delivered.as_ref().map(|d| OutputFile {
-                name: s.config.file.clone(),
+        .files()
+        .filter_map(|(f, r)| {
+            f.shown(r).map(|d| OutputFile {
+                name: f.config.file.clone(),
                 contents: d.value.clone(),
-                mode: s.config.mode,
+                mode: f.config.mode,
             })
         })
         .collect();
+    output.unsettled = true;
     output.writer.write(&files)?;
-    for secret in &mut output.secrets {
-        secret.in_file = secret.delivered.is_some();
+    output.unsettled = false;
+    let reads = &output.reads;
+    for file in &mut output.files {
+        file.in_file = reads.get(file.read).and_then(|r| file.wanted(r));
     }
     let first = !output.written;
     output.written = true;
-    output.dirty = false;
     tracing::info!(dir = %output.config.dir.display(), files = files.len(), "files written");
     if !first {
         notify::changed(&output.config.notify);
@@ -753,13 +858,12 @@ fn write_status(
         last_error,
         rendered: output.written,
         secrets: output
-            .secrets
-            .iter()
-            .map(|s| SecretStatus {
-                path: s.config.path.as_str(),
-                file: &s.config.file,
-                version: s.delivered.as_ref().map(|d| d.version),
-                refused: s.refused.as_ref().map(|r| r.kind),
+            .files()
+            .map(|(f, r)| SecretStatus {
+                path: f.config.path.as_str(),
+                file: &f.config.file,
+                version: f.shown(r).map(|d| d.version),
+                refused: r.refused.as_ref().map(|refused| refused.kind),
             })
             .collect(),
     };
