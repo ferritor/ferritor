@@ -121,8 +121,10 @@ Top level:
 | `detect` | the top level's | per secret, e.g. `get` for one path under `list` |
 
 One path may be several files of an output (under other names, with other
-modes or `on_revoked`): it's read once a round, refused and backed off once,
-each file following its own `on_revoked`.
+modes or `on_revoked`): files with the same `path`, `version` and `detect`
+share one read, read once a round, refused and backed off once, each file
+following its own `on_revoked`. A different `version` or `detect` is a read
+of its own.
 
 `[metrics]`, how metrics leave the agent ([below](#metrics)), read at
 startup:

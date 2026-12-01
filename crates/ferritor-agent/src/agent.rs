@@ -470,7 +470,9 @@ impl Agent {
         let mut counts = SecretCounts::default();
         for output in &self.outputs {
             for (index, read) in output.reads.iter().enumerate() {
-                let in_files = read.delivered.is_some()
+                // A write that didn't finish may have left any file out.
+                let in_files = !output.unsettled
+                    && read.delivered.is_some()
                     && output
                         .files
                         .iter()

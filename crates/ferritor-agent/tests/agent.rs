@@ -705,10 +705,20 @@ async fn a_failed_write_is_written_again_whatever_changed() {
     std::os::unix::fs::symlink(&generation, &data).unwrap();
     std::fs::remove_file(out.join(&generation).join("removed")).unwrap();
 
-    // Readable again, the same version: nothing new to the read, but the
-    // set is written again, `removed` with it.
+    // Readable again, but this write fails too: `removed` is still missing,
+    // so the secret isn't current.
     env.grants.allow(AGENT, Action::Read, "billing/app");
-    let again = agent.poll(t0 + 3 * INTERVAL).await;
+    std::fs::remove_file(&data).unwrap();
+    std::fs::create_dir(&data).unwrap();
+    assert_eq!(agent.poll(t0 + 3 * INTERVAL).await.written, 0);
+    let counts = agent.secret_counts();
+    assert_eq!((counts.current, counts.pending), (0, 1), "{counts:?}");
+    std::fs::remove_dir_all(&data).unwrap();
+    std::os::unix::fs::symlink(&generation, &data).unwrap();
+
+    // The same version again: nothing new to the read, but the set is
+    // written again, `removed` with it.
+    let again = agent.poll(t0 + 4 * INTERVAL).await;
     assert_eq!(again.written, 1, "{again:?}");
     assert_eq!(read(&out, "removed").as_deref(), Some("v1"));
     assert_eq!(agent.secret_counts().current, 1);
