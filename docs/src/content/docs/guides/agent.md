@@ -120,6 +120,10 @@ Top level:
 | `on_revoked` | the output's | `keep` or `remove` (below) |
 | `detect` | the top level's | per secret, e.g. `get` for one path under `list` |
 
+One path may be several files of an output (under other names, with other
+modes or `on_revoked`): it's read once a round, refused and backed off once,
+each file following its own `on_revoked`.
+
 `[metrics]`, how metrics leave the agent ([below](#metrics)), read at
 startup:
 

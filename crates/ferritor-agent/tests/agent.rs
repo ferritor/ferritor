@@ -666,6 +666,55 @@ async fn a_secret_is_current_once_in_its_file() {
     env.destroy().await.unwrap();
 }
 
+/// A write that failed leaves the directory unknown (it can fail after
+/// its swap): the next round writes the whole set again even when no
+/// value changed meanwhile, here a removed file's value coming back as it
+/// was, the same version, while the directory had lost it.
+#[tokio::test]
+async fn a_failed_write_is_written_again_whatever_changed() {
+    let env = Env::new().await.unwrap();
+    env.grants.allow(AGENT, Action::Read, "billing/app");
+    env.put("billing/app/db", "v1").await.unwrap();
+    let out = env.out("app");
+    let mut agent = env
+        .agent(
+            "",
+            &output(
+                &out,
+                "",
+                &[
+                    "path = \"billing/app/db\"\nfile = \"kept\"",
+                    "path = \"billing/app/db\"\nfile = \"removed\"\non_revoked = \"remove\"",
+                ],
+            ),
+        )
+        .unwrap();
+    let t0 = Instant::now();
+    agent.poll(t0).await;
+
+    // Refused, and the write taking `removed` away fails.
+    let data = out.join("..data");
+    let generation = std::fs::read_link(&data).unwrap();
+    std::fs::remove_file(&data).unwrap();
+    std::fs::create_dir(&data).unwrap();
+    env.grants.revoke(AGENT, Action::Read, "billing/app");
+    assert_eq!(agent.poll(t0 + INTERVAL).await.written, 0);
+
+    // As if the swap had happened: a generation without `removed`.
+    std::fs::remove_dir_all(&data).unwrap();
+    std::os::unix::fs::symlink(&generation, &data).unwrap();
+    std::fs::remove_file(out.join(&generation).join("removed")).unwrap();
+
+    // Readable again, the same version: nothing new to the read, but the
+    // set is written again, `removed` with it.
+    env.grants.allow(AGENT, Action::Read, "billing/app");
+    let again = agent.poll(t0 + 3 * INTERVAL).await;
+    assert_eq!(again.written, 1, "{again:?}");
+    assert_eq!(read(&out, "removed").as_deref(), Some("v1"));
+    assert_eq!(agent.secret_counts().current, 1);
+    env.destroy().await.unwrap();
+}
+
 /// Revoked access: `keep` keeps the last value in its file (the
 /// application still has it), `remove` takes the file away; both come back
 /// once access is granted again.
@@ -705,6 +754,116 @@ async fn revoked_secrets_follow_on_revoked() {
     agent.poll(t0 + 2 * INTERVAL).await;
     assert_eq!(read(&out, "removed").as_deref(), Some("r"));
     assert!(status(&out).unwrap()["secrets"][0]["refused"].is_null());
+    env.destroy().await.unwrap();
+}
+
+/// Two files of one output naming the same path are one read: one call a
+/// round, one backoff when refused, the gauge counting it once. Each file
+/// follows its own `on_revoked`: the kept one stays, the removed one goes,
+/// and comes back with the access.
+#[tokio::test]
+async fn files_sharing_a_path_share_one_read() {
+    let env = Env::new().await.unwrap();
+    env.grants.allow(AGENT, Action::Read, "billing/app");
+    env.put("billing/app/db", "v1").await.unwrap();
+    let out = env.out("app");
+    let mut agent = env
+        .agent(
+            "",
+            &output(
+                &out,
+                "",
+                &[
+                    "path = \"billing/app/db\"\nfile = \"kept\"",
+                    "path = \"billing/app/db\"\nfile = \"removed\"\non_revoked = \"remove\"",
+                ],
+            ),
+        )
+        .unwrap();
+    let t0 = Instant::now();
+    let first = agent.poll(t0).await;
+    assert_eq!((first.calls, first.written), (1, 1));
+    assert_eq!(read(&out, "kept").as_deref(), Some("v1"));
+    assert_eq!(read(&out, "removed").as_deref(), Some("v1"));
+    assert_eq!(
+        agent.secret_counts(),
+        SecretCounts {
+            current: 1,
+            refused: 0,
+            pending: 0
+        }
+    );
+
+    env.grants.revoke(AGENT, Action::Read, "billing/app");
+    let revoked = agent.poll(t0 + INTERVAL).await;
+    assert_eq!((revoked.calls, revoked.written), (1, 1));
+    assert_eq!(read(&out, "kept").as_deref(), Some("v1"));
+    assert!(read(&out, "removed").is_none());
+    assert_eq!(agent.secret_counts().refused, 1);
+    // The removed file is a required one left without a value.
+    assert_eq!(
+        agent.refused_required(),
+        vec![(
+            SecretPath::parse("billing/app/db").unwrap(),
+            Revoked::PermissionDenied
+        )]
+    );
+    // One backoff for both: nothing asked again before it ends.
+    assert_eq!(agent.poll(t0 + INTERVAL + INTERVAL / 2).await.calls, 0);
+
+    env.grants.allow(AGENT, Action::Read, "billing/app");
+    let back = agent.poll(t0 + 3 * INTERVAL).await;
+    assert_eq!((back.calls, back.written), (1, 1));
+    assert_eq!(read(&out, "removed").as_deref(), Some("v1"));
+    assert_eq!(agent.secret_counts().current, 1);
+    env.destroy().await.unwrap();
+}
+
+/// With `list`, a listing alone never ends a refusal when a file of the
+/// read says `remove`: listing needs `list`, not `read`, so the removed
+/// file comes back only once a read succeeds, never from the value the
+/// kept file still holds.
+#[tokio::test]
+async fn a_listing_alone_never_brings_back_a_removed_file() {
+    let env = Env::new().await.unwrap();
+    env.grants.allow(AGENT, Action::Read, "billing/app");
+    env.grants.allow(AGENT, Action::List, "billing/app");
+    env.put("billing/app/db", "v1").await.unwrap();
+    let out = env.out("app");
+    let mut agent = env
+        .agent(
+            "detect = \"list\"",
+            &output(
+                &out,
+                "",
+                &[
+                    "path = \"billing/app/db\"\nfile = \"kept\"",
+                    "path = \"billing/app/db\"\nfile = \"removed\"\non_revoked = \"remove\"",
+                ],
+            ),
+        )
+        .unwrap();
+    let t0 = Instant::now();
+    agent.poll(t0).await;
+    assert_eq!(read(&out, "removed").as_deref(), Some("v1"));
+
+    env.grants.revoke(AGENT, Action::Read, "billing/app");
+    env.grants.revoke(AGENT, Action::List, "billing/app");
+    agent.poll(t0 + INTERVAL).await;
+    assert!(read(&out, "removed").is_none());
+
+    // Listing back, reading not: the listing shows the same version, but
+    // the read is asked, and refused again.
+    env.grants.allow(AGENT, Action::List, "billing/app");
+    let listed = agent.poll(t0 + 3 * INTERVAL).await;
+    assert_eq!(listed.calls, 2);
+    assert!(read(&out, "removed").is_none());
+    assert_eq!(read(&out, "kept").as_deref(), Some("v1"));
+    assert_eq!(agent.secret_counts().refused, 1);
+
+    env.grants.allow(AGENT, Action::Read, "billing/app");
+    agent.poll(t0 + 6 * INTERVAL).await;
+    assert_eq!(read(&out, "removed").as_deref(), Some("v1"));
     env.destroy().await.unwrap();
 }
 
