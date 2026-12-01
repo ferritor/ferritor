@@ -469,8 +469,9 @@ impl Agent {
     /// nothing. Every output is checked first (a new `dir` opened as at
     /// startup, a changed `group` or `allow_disk` checked again); one
     /// refused, the error is returned and nothing has changed. Then the
-    /// state carries over ([`OutputState::carry_over`]: never a backoff
-    /// reset), outputs no longer in the config are left as they are, and
+    /// state carries over by read (output, path, version, `detect`), and a
+    /// `PERMISSION_DENIED` backoff to any read of its path: never a backoff
+    /// reset. Outputs no longer in the config are left as they are, and
     /// the next round reads what's new and writes what changed. `[metrics]`
     /// takes a restart.
     pub fn reload(&mut self, config: Config, now: Instant) -> Result<Reloaded, FilesError> {
