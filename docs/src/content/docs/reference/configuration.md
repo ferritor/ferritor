@@ -191,14 +191,19 @@ within 5 seconds, its own retry (after 200 ms) included.
 <a id="generated-secrets"></a>`[[generate_profile]]`: how `ferritor generate`
 makes a value ([generated secrets](/guides/secrets#generated-secrets)). Any
 number; reloaded on SIGHUP. Without one named `default`, a built-in
-`default`: 32 characters of all 94 printable ASCII characters, at least one
-lowercase, uppercase, digit and symbol.
+`default`: 32 characters of letters, digits and `-_.`, at least one
+lowercase, uppercase, digit and one of `-_.`, the first a letter or a digit
+(about 193 bits). Those are the characters that need no quoting in a
+shell, YAML, a `.env` file or a URL, and no escaping inside a JSON or TOML
+string, so a value pasted somewhere unencoded still works, and a leading `-` never reads as an
+option. For every printable character, replace it (below).
 
 | Key | | |
 |---|---|---|
 | `name` | required | Lowercase letters, digits, `-` and `_`, 1 to 63 characters; each name once. What `--profile` names. |
 | `length` | required | The value's characters, 1 to 100. |
 | `charsets` | required | 1 to 16 sets, each `{ chars = "…", min = N }`: its characters (printable ASCII 33 to 126, no space, each once in its set) and the fewest of them a value holds (default 0). A character in two sets is no likelier for it, and counts toward both minimums. |
+| `first` | (every charset's) | The characters the first one is drawn from, each also in a charset, each once: a value starting with `-` reads as an option on a command line, and some systems want a password to start with a letter. Uniform over `first`, the rest over every charset. |
 
 ```toml
 [[generate_profile]]
@@ -217,11 +222,24 @@ charsets = [
   { chars = "0123456789", min = 1 },
   { chars = '!"#$%&*+-=?@^_', min = 2 },     # a literal string: " and \ need no escape
 ]
+first = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+
+[[generate_profile]]       # the earlier built-in default: all 94 printable characters
+name = "default"
+length = 32
+charsets = [
+  { chars = "abcdefghijklmnopqrstuvwxyz", min = 1 },
+  { chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZ", min = 1 },
+  { chars = "0123456789", min = 1 },
+  { chars = '''!"#$%&'()*+,-./:;<=>?@[\]^_`{|}~''', min = 1 },
+]
 ```
 
 Refused at load, so a bad profile stops the server starting (or its
-reload), never a generate later: minimums adding up past the length; fewer
-than 80 bits (`length × log2` of the distinct characters: 20 of 70 is about
+reload), never a generate later: minimums adding up past the length; a
+`first` empty, holding a character twice or one no charset has; fewer
+than 80 bits (`length × log2` of the distinct characters, the first
+character counted by `first`'s: 20 of 70 is about
 122, 16 letters and digits about 95, 8 digits about 27, refused); and
 minimums so rare that fewer than one value in a hundred meets them (a test
 batch, the same at every load), since a value missing one is drawn again

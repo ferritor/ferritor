@@ -250,10 +250,11 @@ data_database_url = "postgres://ferritor:ferritor@localhost:5434/ferritor_data"
 # no likelier, and counts toward both. Refused at load: minimums past the
 # length, under 80 bits (length x log2 of the distinct characters), or
 # minimums met by fewer than one value in a hundred. Each server has its
-# own: keep them alike on every server. Without one named "default", a
-# built-in one: 32 characters of all 94, at least one lowercase, uppercase,
-# digit and symbol. Use literal strings ('...' or '''...''') for sets
-# holding " or \. Reloaded on SIGHUP.
+# own: keep them alike on every server. `first`, optional: the characters
+# the first one is drawn from (each also in a charset). Without one named
+# "default", a built-in one: 32 characters of letters, digits and -_., at
+# least one of each kind, starting with a letter or a digit. Use literal
+# strings ('...' or '''...''') for sets holding " or \. Reloaded on SIGHUP.
 #[[generate_profile]]
 #name = "example"
 #length = 20
@@ -263,6 +264,7 @@ data_database_url = "postgres://ferritor:ferritor@localhost:5434/ferritor_data"
 #{ chars = "0123456789", min = 1 },
 #{ chars = '!@#$%^&*', min = 2 },
 #]
+#first = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
 
 # How the root key is opened at start (https://ferritor.dev/operations/key-management).
 # Without this section (or with provider = "shamir"), the operators' shares

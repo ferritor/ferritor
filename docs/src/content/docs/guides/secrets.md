@@ -157,9 +157,10 @@ stored (never written, or every version purged) is `NOT_FOUND`.
 ferritor can make up a value itself and store it as an ordinary secret,
 from a **profile** in the server's config: how long, and from which
 characters ([`[[generate_profile]]`](/reference/configuration#generated-secrets);
-`default`, built in, is 32 characters of all 94 printable ASCII
-characters, at least one lowercase, uppercase, digit and symbol). No one
-types it, pastes it or sees it on the way in.
+`default`, built in, is 32 characters of letters, digits and `-_.`, at
+least one of each kind, starting with a letter or a digit: nothing a shell,
+YAML, a `.env` file or a URL needs quoted). No one types it, pastes it or
+sees it on the way in.
 
 ```sh
 ferritor generate billing/cookie-key                        # from `default`

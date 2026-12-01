@@ -2180,6 +2180,7 @@ async fn a_generated_secret_follows_its_profile() {
             chars: "0123456789".to_owned(),
             min: 0,
         }],
+        first: None,
     };
     let profiles = ferritor_server::generate::profiles(&[pin]).unwrap();
     let secrets = Secrets::new(
@@ -2196,7 +2197,14 @@ async fn a_generated_secret_follows_its_profile() {
         .unwrap();
     let value = secrets.get(&ANON, "app/key", None).await.unwrap().value;
     assert_eq!(value.len(), 32);
-    assert!(value.iter().all(|c| (33..=126).contains(c)));
+    // The built-in default: letters, digits and `-_.`, never a symbol
+    // first.
+    assert!(
+        value
+            .iter()
+            .all(|c| c.is_ascii_alphanumeric() || b"-_.".contains(c))
+    );
+    assert!(value[0].is_ascii_alphanumeric());
     // Create-only: an existing value is never replaced.
     assert!(matches!(
         secrets

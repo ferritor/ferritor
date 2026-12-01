@@ -13,6 +13,8 @@
 //! many sets hold it), by rejection sampling over `getrandom`'s bytes, and a
 //! value missing a minimum is drawn again whole, up to [`MAX_DRAWS`] times.
 //! Never "place the required characters, fill, shuffle", which is biased.
+//! A profile's `first`, if given, is the set the first character is drawn
+//! from instead (uniformly too); the rest are drawn from the alphabet.
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, PoisonError, RwLock};
@@ -48,6 +50,10 @@ pub struct ProfileSettings {
     pub name: String,
     pub length: u32,
     pub charsets: Vec<CharsetSettings>,
+    /// The characters the first one is drawn from (every one also in a
+    /// charset); unset, from the whole alphabet.
+    #[serde(default)]
+    pub first: Option<String>,
 }
 
 /// One character set of a profile: its characters, and how many of a
@@ -70,6 +76,9 @@ pub struct Profile {
     alphabet: Vec<u8>,
     /// Per set: a flag per alphabet character, and the set's minimum.
     sets: Vec<(Vec<bool>, usize)>,
+    /// What the first character is drawn from (in byte order), if not the
+    /// alphabet.
+    first: Option<Vec<u8>>,
 }
 
 /// Why a value couldn't be made.
@@ -88,8 +97,11 @@ impl Profile {
     /// (at most [`MAX_NAME_LEN`]); a length from 1 to [`MAX_LENGTH`]; from
     /// 1 to [`MAX_CHARSETS`] sets, none empty, each character printable
     /// ASCII but space (33 to 126) and in its set once; minimums adding up
-    /// to no more than the length; at least [`MIN_BITS`]; and minimums
-    /// that a value meets often enough (one in a hundred, by a test batch).
+    /// to no more than the length; a `first` that isn't empty, holds each
+    /// character once and only characters of the charsets; at least
+    /// [`MIN_BITS`] (`first` counted for the first character); and
+    /// minimums that a value meets often enough (one in a hundred, by a
+    /// test batch, drawn with `first`).
     pub fn new(settings: &ProfileSettings) -> Result<Self, String> {
         let name = &settings.name;
         if name.is_empty()
@@ -155,7 +167,36 @@ impl Profile {
                 "the minimums add up to {minimums}, past the length ({length})"
             )));
         }
-        let bits = length as f64 * (alphabet.len() as f64).log2();
+        let first = match &settings.first {
+            None => None,
+            Some(chars) if chars.is_empty() => {
+                return Err(at(
+                    "first is empty: leave it out to draw from every charset".into(),
+                ));
+            }
+            Some(chars) => {
+                let mut first = Vec::with_capacity(chars.len());
+                for c in chars.chars() {
+                    let Some(b) = u8::try_from(c)
+                        .ok()
+                        .filter(|b| alphabet.binary_search(b).is_ok())
+                    else {
+                        return Err(at(format!("first holds {c:?}, which no charset has")));
+                    };
+                    if first.contains(&b) {
+                        return Err(at(format!("first holds {c:?} twice")));
+                    }
+                    first.push(b);
+                }
+                first.sort_unstable();
+                Some(first)
+            }
+        };
+        let per_char = (alphabet.len() as f64).log2();
+        let bits = match &first {
+            None => length as f64 * per_char,
+            Some(first) => (first.len() as f64).log2() + (length - 1) as f64 * per_char,
+        };
         if bits < MIN_BITS {
             return Err(at(format!(
                 "{length} characters of {} carry {bits:.0} bits, under {MIN_BITS:.0}: make it \
@@ -168,6 +209,7 @@ impl Profile {
             length,
             alphabet,
             sets,
+            first,
         };
         // Deterministic: the same profile is accepted or refused at every
         // load, on every server.
@@ -189,13 +231,15 @@ impl Profile {
     }
 
     /// The built-in `default`: 32 characters of lowercase, uppercase,
-    /// digits and the 32 ASCII symbols (33 to 126 together), at least one
-    /// of each.
+    /// digits and `-_.`, at least one of each, starting with a letter or a
+    /// digit. Only characters that need no quoting in a shell, YAML, a
+    /// `.env` file or a URL, and no escaping inside a JSON or TOML string,
+    /// so a value survives being pasted where no one encodes it; and never a leading `-`, which a
+    /// command line reads as an option. About 193 bits.
     pub fn default_settings() -> ProfileSettings {
-        let symbols: String = (33u8..=126)
-            .filter(|b| !b.is_ascii_alphanumeric())
-            .map(char::from)
-            .collect();
+        const LOWER: &str = "abcdefghijklmnopqrstuvwxyz";
+        const UPPER: &str = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+        const DIGITS: &str = "0123456789";
         let set = |chars: &str| CharsetSettings {
             chars: chars.to_owned(),
             min: 1,
@@ -203,12 +247,8 @@ impl Profile {
         ProfileSettings {
             name: DEFAULT_PROFILE.to_owned(),
             length: 32,
-            charsets: vec![
-                set("abcdefghijklmnopqrstuvwxyz"),
-                set("ABCDEFGHIJKLMNOPQRSTUVWXYZ"),
-                set("0123456789"),
-                set(&symbols),
-            ],
+            charsets: vec![set(LOWER), set(UPPER), set(DIGITS), set("-_.")],
+            first: Some(format!("{LOWER}{UPPER}{DIGITS}")),
         }
     }
 
@@ -231,21 +271,16 @@ impl Profile {
         Err(GenerateError::TooRare(self.name.clone()))
     }
 
-    /// `length` characters, each uniform over the alphabet.
+    /// `length` characters, each uniform over the alphabet (the first over
+    /// `first`, if the profile has one).
     fn draw(&self, bytes: &mut impl Bytes) -> Result<Zeroizing<Vec<u8>>, getrandom::Error> {
-        let n = self.alphabet.len();
-        // The largest multiple of n a byte can be below: a byte at or past
-        // it is drawn again, so every character is equally likely (never
-        // `byte % n` alone).
-        let limit = 256 - 256 % n;
         let mut value = Zeroizing::new(Vec::with_capacity(self.length));
         while value.len() < self.length {
-            let b = usize::from(bytes.next()?);
-            if b < limit
-                && let Some(&c) = self.alphabet.get(b % n)
-            {
-                value.push(c);
-            }
+            let from = match &self.first {
+                Some(first) if value.is_empty() => first,
+                _ => &self.alphabet,
+            };
+            value.push(pick(from, bytes)?);
         }
         Ok(value)
     }
@@ -267,6 +302,23 @@ impl Profile {
                 .count()
                 >= *min
         })
+    }
+}
+
+/// One of `chars` (never empty), uniformly.
+fn pick(chars: &[u8], bytes: &mut impl Bytes) -> Result<u8, getrandom::Error> {
+    let n = chars.len().max(1);
+    // The largest multiple of n a byte can be below: a byte at or past it
+    // is drawn again, so every character is equally likely (never
+    // `byte % n` alone).
+    let limit = 256 - 256 % n;
+    loop {
+        let b = usize::from(bytes.next()?);
+        if b < limit
+            && let Some(&c) = chars.get(b % n)
+        {
+            return Ok(c);
+        }
     }
 }
 
@@ -385,6 +437,7 @@ mod tests {
                     min: *min,
                 })
                 .collect(),
+            first: None,
         }
     }
 
@@ -392,18 +445,79 @@ mod tests {
     const UPPER: &str = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
     const DIGITS: &str = "0123456789";
 
+    /// The built-in `default`: 32 of letters, digits and `-_.`, one of
+    /// each kind, never starting with a symbol, nothing a shell, YAML, a
+    /// `.env` file or a URL would need quoted.
     #[test]
-    fn the_default_is_32_of_every_printable_character() -> TestResult {
+    fn the_default_is_32_characters_safe_unquoted() -> TestResult {
         let profiles = profiles(&[])?;
         let default = profiles.get(DEFAULT_PROFILE).ok_or("no default")?;
-        assert_eq!(default.alphabet, (33u8..=126).collect::<Vec<_>>());
-        let value = default.generate()?;
-        assert_eq!(value.len(), 32);
-        assert!(value.iter().any(u8::is_ascii_lowercase));
-        assert!(value.iter().any(u8::is_ascii_uppercase));
-        assert!(value.iter().any(u8::is_ascii_digit));
-        assert!(value.iter().any(u8::is_ascii_punctuation));
+        let mut expected: Vec<u8> = format!("{LOWER}{UPPER}{DIGITS}-_.").into_bytes();
+        expected.sort_unstable();
+        assert_eq!(default.alphabet, expected);
+        assert_eq!(default.alphabet.len(), 65);
+        let mut source = SplitMix(3);
+        for _ in 0..1_000 {
+            let value = default.generate_from(&mut source)?;
+            assert_eq!(value.len(), 32);
+            assert!(value.first().is_some_and(u8::is_ascii_alphanumeric));
+            assert!(value.iter().any(u8::is_ascii_lowercase));
+            assert!(value.iter().any(u8::is_ascii_uppercase));
+            assert!(value.iter().any(u8::is_ascii_digit));
+            assert!(value.iter().any(|c| b"-_.".contains(c)));
+        }
+        assert!(
+            default
+                .generate()?
+                .first()
+                .is_some_and(u8::is_ascii_alphanumeric)
+        );
         Ok(())
+    }
+
+    /// `first` is drawn from its own set, uniformly, the rest from the
+    /// whole alphabet; checked at load, and counted in the bits.
+    #[test]
+    fn first_draws_the_first_character() -> TestResult {
+        let mut s = settings(20, &[(LOWER, 0), ("0123", 0)]);
+        s.first = Some("0123".to_owned());
+        let profile = Profile::new(&s)?;
+        let mut firsts = BTreeMap::<u8, u32>::new();
+        let mut rest_digits = 0u32;
+        let mut source = SplitMix(5);
+        for _ in 0..4_000 {
+            let value = profile.generate_from(&mut source)?;
+            let (&head, tail) = value.split_first().ok_or("empty")?;
+            *firsts.entry(head).or_default() += 1;
+            rest_digits += u32::try_from(tail.iter().filter(|c| c.is_ascii_digit()).count())?;
+        }
+        assert_eq!(firsts.keys().copied().collect::<Vec<_>>(), b"0123".to_vec());
+        for (c, n) in firsts {
+            let off = (f64::from(n) - 1_000.0).abs() / 1_000.0;
+            assert!(off < 0.1, "{:?} first {n} times", char::from(c));
+        }
+        // The rest stays the alphabet's: 4 of 30 characters are digits.
+        let expected = 4_000.0 * 19.0 * 4.0 / 30.0;
+        assert!((f64::from(rest_digits) - expected).abs() / expected < 0.05);
+        Ok(())
+    }
+
+    #[test]
+    fn a_bad_first_is_refused_at_load() {
+        let with_first = |first: &str| {
+            let mut s = settings(20, &[(LOWER, 0)]);
+            s.first = Some(first.to_owned());
+            Profile::new(&s).err().unwrap_or_default()
+        };
+        assert!(with_first("").contains("first is empty"));
+        assert!(with_first("abA").contains("first holds 'A', which no charset has"));
+        assert!(with_first("aba").contains("first holds 'a' twice"));
+        // 16 of 36 ≈ 82.7 bits; a first of one character takes ≈ 5.2 off.
+        let mut s = settings(16, &[(LOWER, 0), (DIGITS, 0)]);
+        assert!(Profile::new(&s).is_ok());
+        s.first = Some("a".to_owned());
+        let error = Profile::new(&s).err().unwrap_or_default();
+        assert!(error.contains("78 bits"), "{error}");
     }
 
     #[test]
