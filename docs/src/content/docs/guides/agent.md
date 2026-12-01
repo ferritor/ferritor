@@ -45,10 +45,11 @@ ferritor-agent run  --config /etc/ferritor-agent/app.toml   # render, then keep 
 | Mode | Does | Exits |
 |---|---|---|
 | `once` | renders every output once | 0 when every required secret is written; 1 at once if the server refuses a required one for good (permission denied, not found), or after `--wait-secs` (default 60) of transient failures (unreachable, sealed, rate-limited) |
-| `run` | renders, then polls every interval (and watches, below) and rewrites what changed. On Windows also a service's command line, and `--log-file` sends the logs to a file ([Windows](/guides/agent-windows)) | 0 on SIGTERM or SIGINT (Windows: Ctrl+C, Ctrl+Break, the console closing, a shutdown, the service's stop), at once, also in the middle of a round against a server that doesn't answer; the files stay as they are |
+| `run` | renders, then polls every interval (and watches, below) and rewrites what changed. On Windows also a service's command line, and `--log-file` sends the logs to a file ([Windows](/guides/agent-windows)) | 0 on SIGTERM or SIGINT (Windows: Ctrl+C, Ctrl+Break, the console closing, a shutdown, the service's stop), at once, also in the middle of a round against a server that doesn't answer; the files stay as they are. SIGHUP [reloads the config](#reloading-the-config) |
 
 `--config` can also come from `FERRITOR_AGENT_CONFIG`. A configuration
-mistake refuses to start, saying what and where. Logs go to stderr
+mistake refuses to start, saying what and where (`run` reloads an edited
+config, below). Logs go to stderr
 (`FERRITOR_AGENT_LOG`, an `EnvFilter`, default `info`), never a value: paths,
 versions and refusals only. Like the server, the agent marks itself
 undumpable before reading anything, so the application next to it can't
@@ -144,6 +145,44 @@ it's valid, retried every 30 s; with none valid, the round fails as
 transient, and the next try waits at least as long as the server said (an
 exchange rate-limited because many replicas of one identity started
 together: see [workload identity](/guides/workload-identity#the-exchange)).
+
+## Reloading the config
+
+`run` applies an edited config without a restart: it looks at the file
+every 5 seconds (its modification time and size, through a symlink, so a
+ConfigMap's update counts), and on Linux reloads at SIGHUP too. `once`
+reads it once.
+
+- **All or nothing.** The new config is checked whole, as at startup, and
+  every output it adds or changes is opened as at startup. Anything wrong,
+  and the running config stays as it was, the file and the reason logged,
+  counted by `ferritor_agent_config_reloads_total{result="failed"}`; the
+  next edit tries again.
+- **What a secret knew carries over**: its value, and a refusal with its
+  backoff. A reload never makes the agent ask sooner for a path it was
+  refused: that would cost a denial from the identity's budget (see
+  [failures](#failures)). A `PERMISSION_DENIED` backoff carries over even to
+  the path with another `version` or `detect`, or in another output.
+- **Added, removed or changed secrets, files, modes, `on_revoked`,
+  `required`, `detect`, `on_change`, `group`, `allow_disk`,
+  `interval_secs`, `watch`**: a round follows at once, reads what's new,
+  and writes the set again if a file's value, name or mode changes (telling
+  the application, as after any write); nothing is written when nothing
+  would differ. A file no longer in the config has its link removed with
+  that write.
+- **Outputs** are matched by `dir`: another `dir` is one output removed and
+  one added. An output removed is no longer updated and left as it is,
+  its files included: the agent never deletes a directory the config no
+  longer names.
+- **The server, `ca`, `cert`, `key`, `token_file` or `exchange` changed**:
+  the agent connects again (exchanging its token again).
+- **`[metrics]` takes a restart**: a change is logged and the rest
+  applied.
+
+Whoever can write the config file chooses what the agent writes where,
+from which secrets, and what it runs on a change, without needing to
+restart it: make it writable by the agent's administrators only, as the
+key is.
 
 ## The directory
 
@@ -370,6 +409,9 @@ spec:
   "/var/run/ferritor-identity/token"` and `exchange`, not `cert` and `key`
   ([workload identity](/guides/workload-identity); the identity is the service account's,
   through the issuer's mapping).
+- **An edited ConfigMap reaches the agent** within the kubelet's sync
+  (a minute or so) and is [reloaded](#reloading-the-config), unless it's
+  mounted with `subPath`, which never updates.
 - **Or a certificate from files** (cert-manager, say): mount its Secret at
   the same place, into the agent only, and set `cert` and `key`. Renewed in
   place, it's picked up at the next round.

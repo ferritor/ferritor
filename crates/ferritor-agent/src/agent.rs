@@ -37,8 +37,8 @@ use zeroize::Zeroizing;
 
 use crate::config::{Config, Detect, OnRevoked, Output, Secret, ServerSettings};
 use crate::connection::Connection;
-use crate::files::{FilesError, OutputFile, Writer};
-use crate::metrics::{self, call_result};
+use crate::files::{FilesError, OutputFile, Writer, WriterSettings};
+use crate::metrics::{self, MetricsConfig, call_result};
 use crate::notify;
 
 /// The most a listing page holds (the server's maximum).
@@ -101,6 +101,7 @@ struct Delivered {
 }
 
 /// A secret's authoritative refusal, while it lasts.
+#[derive(Clone, Copy)]
 struct Refused {
     kind: Revoked,
     backoff: Duration,
@@ -146,7 +147,11 @@ impl ReadState {
 
     /// Whether `secret` is this read.
     fn serves(&self, secret: &Secret) -> bool {
-        self.path == secret.path && self.version == secret.version && self.detect == secret.detect
+        self.same_as(&secret.path, secret.version, secret.detect)
+    }
+
+    fn same_as(&self, path: &SecretPath, version: Option<u32>, detect: Detect) -> bool {
+        &self.path == path && self.version == version && self.detect == detect
     }
 
     fn set_delivered(&mut self, delivered: Option<Delivered>) {
@@ -254,6 +259,140 @@ impl OutputState {
     fn changed(&self) -> bool {
         !self.written || self.unsettled || self.files().any(|(f, r)| f.in_file != f.wanted(r))
     }
+
+    /// The files' names and modes, sorted: what a reload compares to tell
+    /// whether the set must be written again though no value changed.
+    fn layout(&self) -> Vec<(String, u32)> {
+        let mut layout: Vec<(String, u32)> = self
+            .config
+            .secrets
+            .iter()
+            .map(|s| (s.file.clone(), s.mode))
+            .collect();
+        layout.sort_unstable();
+        layout
+    }
+
+    /// Its writer, and what a reload carries over from the rest.
+    fn split(self) -> (Writer, Before) {
+        let layout = self.layout();
+        let Self {
+            writer,
+            reads,
+            files,
+            written,
+            unsettled,
+            ..
+        } = self;
+        (
+            writer,
+            Before {
+                reads,
+                files,
+                layout,
+                written,
+                unsettled,
+            },
+        )
+    }
+
+    /// After a reload, takes over what `previous` (the same `dir` before
+    /// it) knew: each read's value, refusal and backoff where the read is
+    /// the same (path, version, `detect`), each file's generation where the
+    /// file has the same name and read, and whether a set was written. A
+    /// read that isn't the same keeps a `PERMISSION_DENIED` backoff of the
+    /// path's from anywhere (`denied`): that's what the identity's denial
+    /// budget counts. The set is written again if its files' names or modes
+    /// changed, or its group (`regroup`).
+    fn carry_over(
+        &mut self,
+        mut previous: Before,
+        denied: &[(SecretPath, Refused)],
+        regroup: bool,
+    ) {
+        for read in &mut self.reads {
+            match previous
+                .reads
+                .iter_mut()
+                .find(|p| p.same_as(&read.path, read.version, read.detect))
+            {
+                Some(old) => {
+                    read.delivered = old.delivered.take();
+                    read.refused = old.refused.take();
+                    read.generation = old.generation;
+                }
+                None => read.refused = denied_for(denied, &read.path),
+            }
+        }
+        for index in 0..self.files.len() {
+            let Some(file) = self.files.get(index) else {
+                continue;
+            };
+            let Some(read) = self.reads.get(file.read) else {
+                continue;
+            };
+            let in_file = previous.files.iter().find_map(|old| {
+                let old_read = previous.reads.get(old.read)?;
+                (old.config.file == file.config.file
+                    && old_read.same_as(&read.path, read.version, read.detect))
+                .then_some(old.in_file)
+                .flatten()
+            });
+            if let Some(file) = self.files.get_mut(index) {
+                file.in_file = in_file;
+            }
+        }
+        self.written = previous.written;
+        self.unsettled = previous.unsettled || regroup || self.layout() != previous.layout;
+    }
+
+    /// A new output after a reload: only the paths' `PERMISSION_DENIED`
+    /// backoffs carry over (see [`OutputState::carry_over`]).
+    fn carry_denied(&mut self, denied: &[(SecretPath, Refused)]) {
+        for read in &mut self.reads {
+            read.refused = denied_for(denied, &read.path);
+        }
+    }
+}
+
+/// An output as it was before a reload, its writer aside.
+struct Before {
+    reads: Vec<ReadState>,
+    files: Vec<FileState>,
+    layout: Vec<(String, u32)>,
+    written: bool,
+    unsettled: bool,
+}
+
+/// `path`'s `PERMISSION_DENIED` refusal before a reload, if any.
+fn denied_for(denied: &[(SecretPath, Refused)], path: &SecretPath) -> Option<Refused> {
+    denied
+        .iter()
+        .filter(|(p, _)| p == path)
+        .map(|(_, refused)| *refused)
+        .max_by_key(|refused| refused.next_try)
+}
+
+/// How a reload treats an output of the new config.
+enum Prepared {
+    /// As it was (`dir`, `group`, `allow_disk`): the old one's index.
+    Same(usize),
+    /// The same `dir`, another `group` or `allow_disk`, checked.
+    Changed(usize, WriterSettings),
+    /// A new `dir`, opened.
+    New(Writer),
+}
+
+/// What a reload changed, for `run`.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Reloaded {
+    /// The server or its credentials' files changed: a new connection, so
+    /// a watch stream on the old one goes.
+    pub reconnected: bool,
+    /// Outputs (by `dir`) the new config added.
+    pub added: usize,
+    /// Outputs it no longer has: left as they are, no longer updated.
+    pub removed: usize,
 }
 
 /// The configured secrets by state ([`Agent::secret_counts`]): one per
@@ -298,6 +437,8 @@ pub struct Agent {
     last_success: Option<OffsetDateTime>,
     last_error: Option<String>,
     jitter: Jitter,
+    /// `[metrics]` as the agent started: a reload can't change it.
+    metrics: MetricsConfig,
 }
 
 impl Agent {
@@ -320,7 +461,129 @@ impl Agent {
             last_success: None,
             last_error: None,
             jitter: Jitter::new(),
+            metrics: config.metrics,
         })
+    }
+
+    /// Replaces the config with `config`, checked whole at load: all or
+    /// nothing. Every output is checked first (a new `dir` opened as at
+    /// startup, a changed `group` or `allow_disk` checked again); one
+    /// refused, the error is returned and nothing has changed. Then the
+    /// state carries over ([`OutputState::carry_over`]: never a backoff
+    /// reset), outputs no longer in the config are left as they are, and
+    /// the next round reads what's new and writes what changed. `[metrics]`
+    /// takes a restart.
+    pub fn reload(&mut self, config: Config, now: Instant) -> Result<Reloaded, FilesError> {
+        let mut prepared = Vec::with_capacity(config.outputs.len());
+        for output in &config.outputs {
+            let old = self.outputs.iter().position(|o| o.config.dir == output.dir);
+            prepared.push(
+                match old.and_then(|i| self.outputs.get(i).map(|o| (i, o))) {
+                    Some((i, old))
+                        if old.config.group == output.group
+                            && old.config.allow_disk == output.allow_disk =>
+                    {
+                        Prepared::Same(i)
+                    }
+                    Some((i, old)) => Prepared::Changed(
+                        i,
+                        old.writer.check(output.group.as_ref(), output.allow_disk)?,
+                    ),
+                    None => Prepared::New(Writer::open(
+                        &output.dir,
+                        output.group.as_ref(),
+                        output.allow_disk,
+                    )?),
+                },
+            );
+        }
+
+        // Nothing can fail from here on.
+        let mut reloaded = Reloaded::default();
+        let denied: Vec<(SecretPath, Refused)> = self
+            .outputs
+            .iter()
+            .flat_map(|o| &o.reads)
+            .filter_map(|r| {
+                r.refused
+                    .filter(|refused| refused.kind == Revoked::PermissionDenied)
+                    .map(|refused| (r.path.clone(), refused))
+            })
+            .collect();
+        let mut old: Vec<Option<OutputState>> = std::mem::take(&mut self.outputs)
+            .into_iter()
+            .map(Some)
+            .collect();
+        for (output, prepared) in config.outputs.into_iter().zip(prepared) {
+            let (previous, writer, regroup) = match prepared {
+                Prepared::Same(i) => match old.get_mut(i).and_then(Option::take) {
+                    Some(previous) => {
+                        let (writer, before) = previous.split();
+                        (Some(before), writer, false)
+                    }
+                    None => continue,
+                },
+                Prepared::Changed(i, settings) => match old.get_mut(i).and_then(Option::take) {
+                    Some(previous) => {
+                        let (mut writer, before) = previous.split();
+                        writer.apply(settings);
+                        (Some(before), writer, true)
+                    }
+                    None => continue,
+                },
+                Prepared::New(writer) => (None, writer, false),
+            };
+            let mut state = OutputState::new(output, writer);
+            match previous {
+                Some(previous) => state.carry_over(previous, &denied, regroup),
+                None => {
+                    tracing::info!(dir = %state.config.dir.display(), "a new output");
+                    reloaded.added += 1;
+                    state.carry_denied(&denied);
+                }
+            }
+            self.outputs.push(state);
+        }
+        for gone in old.into_iter().flatten() {
+            tracing::warn!(
+                dir = %gone.config.dir.display(),
+                "no longer in the config: its files are left as they are, and no longer updated"
+            );
+            reloaded.removed += 1;
+        }
+
+        if &config.server != self.connection.settings() {
+            tracing::info!(
+                server = config.server.addr(),
+                "the server settings changed; connecting again"
+            );
+            self.connection = Connection::new(config.server);
+            // A transient backoff was the old server's.
+            self.retry = None;
+            reloaded.reconnected = true;
+        }
+        if config.interval != self.interval {
+            self.interval = config.interval;
+            let soon = now + self.jitter.spread(self.round_interval());
+            self.next_round = Some(self.next_round.map_or(soon, |at| at.min(soon)));
+        }
+        self.watch = config.watch;
+        if !self.watch {
+            self.set_watched(false, now);
+        }
+        if config.metrics != self.metrics {
+            tracing::warn!(
+                "[metrics] changed: that takes a restart; the rest of the config is applied"
+            );
+        }
+        tracing::info!(
+            outputs = self.outputs.len(),
+            added = reloaded.added,
+            removed = reloaded.removed,
+            "config reloaded"
+        );
+        self.count_secrets();
+        Ok(reloaded)
     }
 
     /// Whether `run` keeps a watch stream open (`watch` in the config).

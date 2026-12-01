@@ -5,14 +5,18 @@
 //! go on beside it, further apart while it's ready
 //! ([`Agent::round_interval`]) and back to the interval when it ends, so a
 //! stream that can't be opened, or ends, costs latency, never a change.
+//! `run` also reloads the config when its file changes, or at SIGHUP
+//! ([`Reloading`]).
 
-use std::time::{Duration, Instant};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant, SystemTime};
 
 use ferritor_core::path::SecretPath;
 use ferritor_core::proto::v1 as pb;
 use ferritor_core::proto::v1::watch_secrets_response::Event;
 
-use crate::agent::{Agent, Revoked};
+use crate::agent::{Agent, Revoked, error_chain};
+use crate::config::Config;
 
 /// Why `once` didn't finish.
 #[derive(Debug, thiserror::Error)]
@@ -53,6 +57,155 @@ pub async fn once(agent: &mut Agent, wait: Duration) -> Result<(), OnceError> {
             return Err(OnceError::TimedOut(wait));
         }
         tokio::time::sleep_until(wake.into()).await;
+    }
+}
+
+/// How often `run` looks at the config file: an edit takes effect within
+/// this, however far apart the rounds are.
+pub const RELOAD_CHECK: Duration = Duration::from_secs(5);
+
+/// What tells the config file changed: its modification time and length,
+/// and on Unix its inode, following symlinks (a ConfigMap's `..data` swap
+/// counts). `None`: it can't be read now.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Stamp {
+    modified: Option<SystemTime>,
+    len: u64,
+    #[cfg(unix)]
+    inode: u64,
+}
+
+fn stamp(path: &Path) -> Option<Stamp> {
+    let metadata = std::fs::metadata(path).ok()?;
+    Some(Stamp {
+        modified: metadata.modified().ok(),
+        len: metadata.len(),
+        #[cfg(unix)]
+        inode: std::os::unix::fs::MetadataExt::ino(&metadata),
+    })
+}
+
+/// When `run` reloads the config: its file changed (looked at every
+/// [`RELOAD_CHECK`]), or, on Unix, at SIGHUP ([`Reloading::on_hangup`]).
+pub struct Reloading {
+    path: PathBuf,
+    stamp: Option<Stamp>,
+    every: Duration,
+    /// Kept across waits (a wait is dropped whenever something else
+    /// happens first), so a busy watch stream can't keep putting it off.
+    ticks: Option<tokio::time::Interval>,
+    #[cfg(unix)]
+    hangup: Option<tokio::signal::unix::Signal>,
+}
+
+impl Reloading {
+    /// Watches the config file at `path`, as it is now: taken before the
+    /// config is loaded from it, so an edit in between is a change.
+    pub fn new(path: &Path) -> Self {
+        Self {
+            path: path.to_owned(),
+            stamp: stamp(path),
+            every: RELOAD_CHECK,
+            ticks: None,
+            #[cfg(unix)]
+            hangup: None,
+        }
+    }
+
+    /// Looks at the file this often instead (the tests).
+    #[must_use]
+    pub fn every(mut self, every: Duration) -> Self {
+        self.every = every;
+        self
+    }
+
+    /// Reloads at SIGHUP too. Once caught, SIGHUP no longer ends the
+    /// process.
+    #[cfg(unix)]
+    pub fn on_hangup(&mut self) -> std::io::Result<()> {
+        self.hangup = Some(tokio::signal::unix::signal(
+            tokio::signal::unix::SignalKind::hangup(),
+        )?);
+        Ok(())
+    }
+
+    /// Resolves when a reload is asked for. The stamp is taken before the
+    /// file is read, so an edit while it's read is another change.
+    async fn asked(&mut self) {
+        let every = self.every;
+        let ticks = self.ticks.get_or_insert_with(|| {
+            let mut ticks = tokio::time::interval_at(tokio::time::Instant::now() + every, every);
+            ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            ticks
+        });
+        loop {
+            #[cfg(unix)]
+            let hangup = async {
+                match &mut self.hangup {
+                    Some(signal) => {
+                        signal.recv().await;
+                    }
+                    None => std::future::pending().await,
+                }
+            };
+            #[cfg(not(unix))]
+            let hangup = std::future::pending::<()>();
+            tokio::select! {
+                _ = ticks.tick() => {
+                    let now = stamp(&self.path);
+                    if now != self.stamp {
+                        self.stamp = now;
+                        return;
+                    }
+                }
+                () = hangup => {
+                    tracing::info!("SIGHUP: reloading the config");
+                    self.stamp = stamp(&self.path);
+                    return;
+                }
+            }
+        }
+    }
+
+    /// Loads the config and applies it, all or nothing: a config that
+    /// doesn't load, or an output it can't open, leaves the running one in
+    /// force (logged, counted); the next change tries again.
+    fn reload(&self, agent: &mut Agent, watching: &mut Watching) {
+        let applied = match Config::load(&self.path) {
+            Err(e) => {
+                tracing::error!(
+                    path = %self.path.display(),
+                    error = %error_chain(&e),
+                    "the config changed but doesn't load; still running the previous one"
+                );
+                false
+            }
+            Ok(config) => match agent.reload(config, Instant::now()) {
+                Ok(reloaded) => {
+                    if reloaded.reconnected || !agent.watches() {
+                        watching.close(agent);
+                    }
+                    true
+                }
+                Err(e) => {
+                    tracing::error!(
+                        path = %self.path.display(),
+                        error = %error_chain(&e),
+                        "the new config can't be applied; still running the previous one"
+                    );
+                    false
+                }
+            },
+        };
+        crate::metrics::agent().config_reload(applied);
+    }
+}
+
+/// [`Reloading::asked`], or never without one.
+async fn reload_asked(reloading: &mut Option<Reloading>) {
+    match reloading {
+        Some(reloading) => reloading.asked().await,
+        None => std::future::pending().await,
     }
 }
 
@@ -104,6 +257,16 @@ impl Watching {
         }
     }
 
+    /// Closed (the connection it was on is gone, or watching was turned
+    /// off): a new one is opened at once if watching.
+    fn close(&mut self, agent: &mut Agent) {
+        if self.stream.take().is_some() {
+            agent.set_watched(false, Instant::now());
+        }
+        self.retry_at = Instant::now();
+        self.backoff = FIRST_WATCH_RETRY;
+    }
+
     /// Couldn't be opened.
     fn failed(&mut self, error: &str, interval: Duration) {
         crate::metrics::agent().watch_event("failed");
@@ -137,8 +300,13 @@ impl Watching {
 /// after it (a round against an unreachable server waits for the client's
 /// timeouts): their awaits are the server's calls, and the files are
 /// written only after them, without an await, so a step dropped there
-/// leaves the files as the last write left them.
-pub async fn run(agent: &mut Agent, stop: impl std::future::Future<Output = ()>) {
+/// leaves the files as the last write left them. With `reloading`, a
+/// changed config is applied between rounds, and a round follows at once.
+pub async fn run(
+    agent: &mut Agent,
+    mut reloading: Option<Reloading>,
+    stop: impl std::future::Future<Output = ()>,
+) {
     tokio::pin!(stop);
     let mut watching = Watching::new();
     loop {
@@ -167,6 +335,12 @@ pub async fn run(agent: &mut Agent, stop: impl std::future::Future<Output = ()>)
                     }
                 }
                 () = &mut stop => return,
+                () = reload_asked(&mut reloading) => {
+                    if let Some(reloading) = &reloading {
+                        reloading.reload(agent, &mut watching);
+                    }
+                    break;
+                }
                 message = watching.next() => match message {
                     // Subscribed: what changed before it is read by a round,
                     // and the rounds stretch while it lasts.

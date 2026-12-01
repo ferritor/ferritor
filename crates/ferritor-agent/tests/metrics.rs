@@ -139,6 +139,7 @@ async fn a_scrape_holds_every_documented_metric_and_no_name() {
     let agent_metrics = metrics::agent();
     agent_metrics.notification("command", "ok");
     agent_metrics.watch_event("ready");
+    agent_metrics.config_reload(true);
     metrics::provider().watch_event("ready");
 
     let (status, body) = get(addr, "127.0.0.1").await.unwrap();

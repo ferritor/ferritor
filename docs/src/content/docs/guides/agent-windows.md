@@ -57,6 +57,7 @@ on each use), leave `on_change` unset.
 | Its memory | undumpable (`PR_SET_DUMPABLE`) | its process's access list, and each of its threads', lets its own account only wait for it, end it and query it, never read its memory, take over a thread or change a list; SYSTEM and administrators with `SeDebugPrivilege` still can. The token's default access list says the same, so a thread started later gets it. An `on_change` command starts with the default list the token had before, like any other process of the account |
 | Telling the application | a signal or a command | a command, an `.exe` found as the path given, else in the system directory, the Windows directory or `PATH` (never the current directory). Not a batch file (refused: run it through `"cmd.exe", "/c"`). Its output goes to the agent's console if it has one, nowhere as a service |
 | Stopping | SIGTERM, SIGINT | Ctrl+C, Ctrl+Break, the console closing, a shutdown; as a service, the service control manager's stop |
+| [Reloading the config](/guides/agent#reloading-the-config) | the file edited, or SIGHUP | the file edited (looked at every 5 seconds): there's no SIGHUP. Keep the config writable by SYSTEM and Administrators only (below): whoever can write it chooses what the agent writes where, and the command it runs |
 
 Reading a consistent set works as on Linux: resolve `..data` once, then
 read the files under it.

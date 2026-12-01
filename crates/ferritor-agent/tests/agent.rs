@@ -12,8 +12,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use ferritor_agent::agent::{Agent, Revoked, Round, SecretCounts};
+use ferritor_agent::agent::{Agent, Reloaded, Revoked, Round, SecretCounts};
 use ferritor_agent::config::Config;
+use ferritor_agent::run::Reloading;
 use ferritor_core::crypto::ShareParams;
 use ferritor_core::labels::Labels;
 use ferritor_core::path::SecretPath;
@@ -289,13 +290,17 @@ impl Env {
 
     /// The agent's config: this server, its files, `outputs` (TOML).
     fn config(&self, top: &str, outputs: &str) -> TestResult<Config> {
-        let text = format!(
+        Ok(Config::parse(&self.config_text(top, outputs))?)
+    }
+
+    /// [`Env::config`]'s text, for a config file.
+    fn config_text(&self, top: &str, outputs: &str) -> String {
+        format!(
             "server = \"https://localhost:{port}\"\nca = \"{dir}/ca.pem\"\n\
              cert = \"{dir}/cert.pem\"\nkey = \"{dir}/key.pem\"\n{top}\n{outputs}",
             port = self.addr.port(),
             dir = self.dir.display(),
-        );
-        Ok(Config::parse(&text)?)
+        )
     }
 
     fn agent(&self, top: &str, outputs: &str) -> TestResult<Agent> {
@@ -1161,7 +1166,7 @@ async fn run_hears_of_a_change_at_once() {
         .unwrap();
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
     let running = tokio::spawn(async move {
-        ferritor_agent::run::run(&mut agent, async {
+        ferritor_agent::run::run(&mut agent, None, async {
             stopped.await.ok();
         })
         .await;
@@ -1232,7 +1237,7 @@ async fn run_stops_in_the_middle_of_a_round() {
     let mut agent = Agent::new(Config::parse(&text).unwrap()).unwrap();
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
     let running = tokio::spawn(async move {
-        ferritor_agent::run::run(&mut agent, async {
+        ferritor_agent::run::run(&mut agent, None, async {
             stopped.await.ok();
         })
         .await;
@@ -1297,4 +1302,279 @@ async fn rounds_stretch_while_watched() {
     slow.set_watched(true, t0);
     assert_eq!(slow.round_interval(), Duration::from_secs(3600));
     env.destroy().await.unwrap();
+}
+
+/// A reload adding a secret: the next round writes the set once, with it,
+/// and tells the application once; nothing more after.
+#[tokio::test]
+async fn a_reload_adding_a_secret_writes_it_once_and_notifies_once() {
+    let env = Env::new().await.unwrap();
+    env.grants.allow(AGENT, Action::Read, "billing/app");
+    env.put("billing/app/db", "d1").await.unwrap();
+    env.put("billing/app/api", "a1").await.unwrap();
+    let touched = env.dir.join("touched");
+    let out = env.out("app");
+    let on_change = format!(
+        "on_change = {{ command = [\"touch\", \"{}\"] }}",
+        touched.display()
+    );
+    let mut agent = env
+        .agent(
+            "",
+            &output(&out, &on_change, &["path = \"billing/app/db\""]),
+        )
+        .unwrap();
+    let t0 = Instant::now();
+    assert_eq!(agent.poll(t0).await.written, 1);
+    assert!(read(&out, "api").is_none());
+
+    let reloaded = agent
+        .reload(
+            env.config(
+                "",
+                &output(
+                    &out,
+                    &on_change,
+                    &["path = \"billing/app/db\"", "path = \"billing/app/api\""],
+                ),
+            )
+            .unwrap(),
+            t0,
+        )
+        .unwrap();
+    assert_eq!(reloaded, Reloaded::default());
+    assert_eq!(agent.poll(t0 + INTERVAL).await.written, 1);
+    assert_eq!(read(&out, "api").as_deref(), Some("a1"));
+    assert_eq!(read(&out, "db").as_deref(), Some("d1"));
+    assert!(wait_for_file(&touched).await, "not told of the new secret");
+    std::fs::remove_file(&touched).unwrap();
+
+    assert_eq!(agent.poll(t0 + 2 * INTERVAL).await.written, 0);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(!touched.exists(), "told twice");
+    env.destroy().await.unwrap();
+}
+
+/// A reload that only renames a file or changes its mode writes the set
+/// again (the value is the same), the old name gone; one that changes
+/// nothing writes nothing.
+#[tokio::test]
+async fn a_reload_renaming_a_file_writes_the_set_again() {
+    let env = Env::new().await.unwrap();
+    env.grants.allow(AGENT, Action::Read, "billing/app");
+    env.put("billing/app/db", "d1").await.unwrap();
+    let out = env.out("app");
+    let outputs = output(&out, "", &["path = \"billing/app/db\""]);
+    let mut agent = env.agent("", &outputs).unwrap();
+    let t0 = Instant::now();
+    agent.poll(t0).await;
+
+    agent.reload(env.config("", &outputs).unwrap(), t0).unwrap();
+    assert_eq!(agent.poll(t0 + INTERVAL).await.written, 0);
+
+    agent
+        .reload(
+            env.config(
+                "",
+                &output(
+                    &out,
+                    "",
+                    &["path = \"billing/app/db\"\nfile = \"database\""],
+                ),
+            )
+            .unwrap(),
+            t0,
+        )
+        .unwrap();
+    assert_eq!(agent.poll(t0 + 2 * INTERVAL).await.written, 1);
+    assert_eq!(read(&out, "database").as_deref(), Some("d1"));
+    assert!(read(&out, "db").is_none());
+
+    agent
+        .reload(
+            env.config(
+                "",
+                &output(
+                    &out,
+                    "",
+                    &["path = \"billing/app/db\"\nfile = \"database\"\nmode = 0o400"],
+                ),
+            )
+            .unwrap(),
+            t0,
+        )
+        .unwrap();
+    assert_eq!(agent.poll(t0 + 3 * INTERVAL).await.written, 1);
+    let mode = std::os::unix::fs::PermissionsExt::mode(
+        &std::fs::metadata(out.join("database"))
+            .unwrap()
+            .permissions(),
+    );
+    assert_eq!(mode & 0o777, 0o400);
+    env.destroy().await.unwrap();
+}
+
+/// A reload never resets a refused secret's backoff: not with the same
+/// read, nor with its `detect` or the files using it changed (a
+/// `PERMISSION_DENIED` is what the identity's denial budget counts), nor in
+/// another output. The server isn't asked again before the backoff ends.
+#[tokio::test]
+async fn a_reload_never_resets_a_backoff() {
+    let env = Env::new().await.unwrap();
+    env.put("billing/app/db", "d1").await.unwrap();
+    let out = env.out("app");
+    let mut agent = env
+        .agent("", &output(&out, "", &["path = \"billing/app/db\""]))
+        .unwrap();
+    let t0 = Instant::now();
+    assert_eq!(agent.poll(t0).await.calls, 1);
+    assert_eq!(env.decisions("read").len(), 1);
+
+    let reloads = [
+        output(&out, "", &["path = \"billing/app/db\"\nmode = 0o440"]),
+        output(&out, "", &["path = \"billing/app/db\"\ndetect = \"list\""]),
+        format!(
+            "{}{}",
+            output(&out, "", &["path = \"billing/app/db\"\ndetect = \"list\""]),
+            output(&env.out("other"), "", &["path = \"billing/app/db\""]),
+        ),
+    ];
+    for (step, outputs) in (1_u32..).zip(&reloads) {
+        agent.reload(env.config("", outputs).unwrap(), t0).unwrap();
+        let round = agent.poll(t0 + INTERVAL / 2 * step / 2).await;
+        assert_eq!(round.calls, 0, "{outputs}: {round:?}");
+    }
+    assert_eq!(env.decisions("read").len(), 1);
+    assert_eq!(env.decisions("list").len(), 0);
+    assert_eq!(agent.secret_counts().refused, 2);
+    env.destroy().await.unwrap();
+}
+
+/// A reload refused (a new output the agent can't open: its directory
+/// can't be made) changes nothing: the running config stays whole.
+#[tokio::test]
+async fn a_refused_reload_changes_nothing() {
+    let env = Env::new().await.unwrap();
+    env.grants.allow(AGENT, Action::Read, "billing/app");
+    env.put("billing/app/db", "d1").await.unwrap();
+    let out = env.out("app");
+    let outputs = output(&out, "", &["path = \"billing/app/db\""]);
+    let mut agent = env.agent("", &outputs).unwrap();
+    let t0 = Instant::now();
+    agent.poll(t0).await;
+
+    std::fs::write(env.dir.join("a-file"), "").unwrap();
+    let unopenable = env.dir.join("a-file").join("out");
+    let on_disk = output(&unopenable, "", &["path = \"billing/app/db\""]);
+    let renamed = output(
+        &out,
+        "",
+        &["path = \"billing/app/db\"\nfile = \"database\""],
+    );
+    assert!(
+        agent
+            .reload(env.config("", &format!("{renamed}{on_disk}")).unwrap(), t0)
+            .is_err()
+    );
+    assert_eq!(agent.poll(t0 + INTERVAL).await.written, 0);
+    assert_eq!(read(&out, "db").as_deref(), Some("d1"));
+    assert!(read(&out, "database").is_none());
+    env.destroy().await.unwrap();
+}
+
+/// An output removed by a reload is left as it is (never deleted, no
+/// longer updated); the others go on.
+#[tokio::test]
+async fn a_removed_output_is_left_alone() {
+    let env = Env::new().await.unwrap();
+    env.grants.allow(AGENT, Action::Read, "billing/app");
+    env.put("billing/app/db", "d1").await.unwrap();
+    let (kept, dropped) = (env.out("kept"), env.out("dropped"));
+    let kept_output = output(&kept, "", &["path = \"billing/app/db\""]);
+    let mut agent = env
+        .agent(
+            "",
+            &format!(
+                "{kept_output}{}",
+                output(&dropped, "", &["path = \"billing/app/db\""])
+            ),
+        )
+        .unwrap();
+    let t0 = Instant::now();
+    agent.poll(t0).await;
+
+    let reloaded = agent
+        .reload(env.config("", &kept_output).unwrap(), t0)
+        .unwrap();
+    assert_eq!(reloaded.removed, 1);
+    env.put("billing/app/db", "d2").await.unwrap();
+    agent.poll(t0 + INTERVAL).await;
+    assert_eq!(read(&kept, "db").as_deref(), Some("d2"));
+    assert_eq!(read(&dropped, "db").as_deref(), Some("d1"));
+    env.destroy().await.unwrap();
+}
+
+/// `run` reloads when its config file changes: a secret added is written
+/// within the check, though rounds are an hour apart; a file that doesn't
+/// load keeps the running config, and the next edit applies.
+#[tokio::test]
+async fn run_reloads_when_the_config_file_changes() {
+    let env = Env::new().await.unwrap();
+    env.grants.allow(AGENT, Action::Read, "billing/app");
+    env.put("billing/app/db", "d1").await.unwrap();
+    env.put("billing/app/api", "a1").await.unwrap();
+    let out = env.out("app");
+    let top = "interval_secs = 3600\nwatch = false";
+    let path = env.dir.join("agent.toml");
+    std::fs::write(
+        &path,
+        env.config_text(top, &output(&out, "", &["path = \"billing/app/db\""])),
+    )
+    .unwrap();
+    let reloading = Reloading::new(&path).every(Duration::from_millis(50));
+    let mut agent = Agent::new(Config::load(&path).unwrap()).unwrap();
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let running = tokio::spawn(async move {
+        ferritor_agent::run::run(&mut agent, Some(reloading), async {
+            stopped.await.ok();
+        })
+        .await;
+    });
+    assert!(wait_for_file(&out.join("db")).await);
+
+    std::fs::write(&path, "not = [toml").unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(read(&out, "db").as_deref(), Some("d1"));
+
+    std::fs::write(
+        &path,
+        env.config_text(
+            top,
+            &output(
+                &out,
+                "",
+                &["path = \"billing/app/db\"", "path = \"billing/app/api\""],
+            ),
+        ),
+    )
+    .unwrap();
+    assert!(
+        wait_for_file(&out.join("api")).await,
+        "the edit wasn't applied"
+    );
+    assert_eq!(read(&out, "api").as_deref(), Some("a1"));
+    stop.send(()).ok();
+    running.await.unwrap();
+    env.destroy().await.unwrap();
+}
+
+/// Waits up to 5 s for `path` to exist.
+async fn wait_for_file(path: &Path) -> bool {
+    for _ in 0..100 {
+        if path.exists() {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    false
 }

@@ -177,6 +177,11 @@ impl Access {
     }
 }
 
+/// A writer's `group` and `allow_disk`, checked ([`Writer::check`]).
+pub struct WriterSettings {
+    access: Access,
+}
+
 /// An output directory and its generations.
 pub struct Writer {
     dir: PathBuf,
@@ -246,6 +251,28 @@ impl Writer {
         writer.remove_strays()?;
         writer.remove_leftovers();
         Ok(writer)
+    }
+
+    /// Checks a new `group` and `allow_disk` for this directory as
+    /// [`Writer::open`] does (the group, on Windows its account; the
+    /// directory in memory unless `allow_disk`), changing nothing: a reload
+    /// checks every output before it applies any ([`Writer::apply`]).
+    pub fn check(
+        &self,
+        group: Option<&Group>,
+        allow_disk: bool,
+    ) -> Result<WriterSettings, FilesError> {
+        let access = Access::new(group)?;
+        if !allow_disk {
+            check_in_memory(&self.dir)?;
+        }
+        Ok(WriterSettings { access })
+    }
+
+    /// Settings [`Writer::check`] accepted, for the generations written
+    /// from now on.
+    pub fn apply(&mut self, settings: WriterSettings) {
+        self.access = settings.access;
     }
 
     /// Writes `files` as the new set: a new generation, `..data` swapped
