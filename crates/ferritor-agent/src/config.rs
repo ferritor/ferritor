@@ -12,6 +12,7 @@ use ferritor_core::path::SecretPath;
 use serde::Deserialize;
 
 use crate::metrics::{MetricsConfig, RawMetrics};
+use crate::template::Template;
 
 /// The default poll interval (`interval_secs`), and its bounds.
 pub const DEFAULT_INTERVAL: Duration = Duration::from_secs(60);
@@ -20,6 +21,9 @@ pub const MAX_INTERVAL: Duration = Duration::from_secs(86_400);
 
 /// A file's mode unless the config gives one: owner and group may read.
 pub const DEFAULT_FILE_MODE: u32 = 0o440;
+
+/// The longest template (`content`, or its `source` file).
+pub const MAX_TEMPLATE_LEN: usize = 1 << 20;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
@@ -144,6 +148,24 @@ pub struct Secret {
     pub detect: Detect,
 }
 
+/// One `[[output.template]]`: several secrets rendered into one file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TemplateFile {
+    /// The file's name in the output directory.
+    pub file: String,
+    pub mode: u32,
+    pub template: Template,
+    /// The file it was read from, if not inline (`content`): a reload
+    /// reads it again.
+    pub source: Option<PathBuf>,
+    /// Without it, the first render fails (`once` exits non-zero).
+    pub required: bool,
+    /// What happens once one of its inputs is refused for good.
+    pub on_revoked: OnRevoked,
+    /// How its inputs' changes are found.
+    pub detect: Detect,
+}
+
 /// One directory of files, swapped as a set.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Output {
@@ -158,6 +180,7 @@ pub struct Output {
     pub allow_disk: bool,
     pub notify: Notify,
     pub secrets: Vec<Secret>,
+    pub templates: Vec<TemplateFile>,
     /// What `list` detection lists, for the secrets that use it: the
     /// output's `list_prefix`, or the distinct parents of their paths.
     pub list_prefixes: Vec<SecretPath>,
@@ -206,6 +229,20 @@ struct RawOutput {
     on_change: Option<RawOnChange>,
     #[serde(default)]
     secret: Vec<RawSecret>,
+    #[serde(default)]
+    template: Vec<RawTemplate>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawTemplate {
+    file: String,
+    content: Option<String>,
+    source: Option<PathBuf>,
+    mode: Option<u32>,
+    required: Option<bool>,
+    on_revoked: Option<OnRevoked>,
+    detect: Option<Detect>,
 }
 
 #[derive(Deserialize)]
@@ -242,7 +279,14 @@ impl Config {
         Self::parse(&text)
     }
 
+    /// Parses `text`, reading its templates' `source` files.
     pub fn parse(text: &str) -> Result<Self, ConfigError> {
+        Self::parse_with(text, &read_source)
+    }
+
+    /// Parses `text`, its templates' `source` files' bytes from `read`
+    /// (a reload: the bytes it compared, so what it loads is what it saw).
+    pub fn parse_with(text: &str, read: ReadSource<'_>) -> Result<Self, ConfigError> {
         let raw: RawConfig = toml::from_str(text).map_err(ConfigError::Parse)?;
         let server = server(&raw)?;
         let interval = match raw.interval_secs {
@@ -265,7 +309,7 @@ impl Config {
         let mut dirs = HashSet::new();
         let mut outputs = Vec::with_capacity(raw.output.len());
         for (i, output) in raw.output.into_iter().enumerate() {
-            let output = self::output(output, raw.detect)
+            let output = self::output(output, raw.detect, read)
                 .map_err(|e| invalid(format!("output {}: {e}", i + 1)))?;
             if !dirs.insert(dir_key(&output.dir)) {
                 return Err(invalid(format!(
@@ -353,15 +397,15 @@ fn server(raw: &RawConfig) -> Result<ServerSettings, ConfigError> {
     }
 }
 
-fn output(raw: RawOutput, default_detect: Detect) -> Result<Output, String> {
+fn output(raw: RawOutput, default_detect: Detect, read: ReadSource<'_>) -> Result<Output, String> {
     if !raw.dir.is_absolute() {
         return Err(format!(
             "dir {} must be an absolute path",
             raw.dir.display()
         ));
     }
-    if raw.secret.is_empty() {
-        return Err("no [[output.secret]]: nothing to render".to_owned());
+    if raw.secret.is_empty() && raw.template.is_empty() {
+        return Err("no [[output.secret]] or [[output.template]]: nothing to render".to_owned());
     }
     let default_mode = match raw.mode {
         None => DEFAULT_FILE_MODE,
@@ -387,7 +431,32 @@ fn output(raw: RawOutput, default_detect: Detect) -> Result<Output, String> {
         }
         secrets.push(secret);
     }
-    let list_prefixes = list_prefixes(&secrets, list_prefix.as_ref())?;
+    let mut templates = Vec::with_capacity(raw.template.len());
+    for raw in raw.template {
+        let name = raw.file.clone();
+        let template = template(raw, read, default_mode, default_on_revoked, default_detect)
+            .map_err(|e| format!("template {name:?}: {e}"))?;
+        if !files.insert(file_key(&template.file)) {
+            return Err(format!(
+                "template {:?}: another secret's or template's file too",
+                template.file
+            ));
+        }
+        templates.push(template);
+    }
+    check_template_reads(&secrets, &templates)?;
+    let listed: Vec<&SecretPath> = secrets
+        .iter()
+        .filter(|secret| secret.detect == Detect::List && secret.version.is_none())
+        .map(|secret| &secret.path)
+        .chain(
+            templates
+                .iter()
+                .filter(|template| template.detect == Detect::List)
+                .flat_map(|template| template.template.paths()),
+        )
+        .collect();
+    let list_prefixes = list_prefixes(&listed, list_prefix.as_ref())?;
     if let Some(group) = &raw.group {
         check_group(group)?;
     }
@@ -400,8 +469,146 @@ fn output(raw: RawOutput, default_detect: Detect) -> Result<Output, String> {
         allow_disk: raw.allow_disk,
         notify,
         secrets,
+        templates,
         list_prefixes,
     })
+}
+
+fn template(
+    raw: RawTemplate,
+    read: ReadSource<'_>,
+    default_mode: u32,
+    default_on_revoked: OnRevoked,
+    default_detect: Detect,
+) -> Result<TemplateFile, String> {
+    check_file_name(&raw.file)?;
+    let mode = match raw.mode {
+        None => default_mode,
+        Some(mode) => check_mode(mode)?,
+    };
+    let text = match (raw.content, &raw.source) {
+        (Some(content), None) => content,
+        (None, Some(source)) => source_text(source, read)?,
+        _ => return Err("content or source, one of them".to_owned()),
+    };
+    if text.len() > MAX_TEMPLATE_LEN {
+        return Err(format!("longer than {MAX_TEMPLATE_LEN} bytes"));
+    }
+    let template = Template::parse(&text).map_err(|e| e.to_string())?;
+    Ok(TemplateFile {
+        file: raw.file,
+        mode,
+        template,
+        source: raw.source,
+        required: raw.required.unwrap_or(true),
+        on_revoked: raw.on_revoked.unwrap_or(default_on_revoked),
+        detect: raw.detect.unwrap_or(default_detect),
+    })
+}
+
+/// A template's `source` file's bytes, at most one past
+/// [`MAX_TEMPLATE_LEN`]: enough to tell it's too long, never a file
+/// however large it has grown read whole.
+pub fn read_source(source: &Path) -> std::io::Result<Vec<u8>> {
+    use std::io::Read as _;
+    let limit = u64::try_from(MAX_TEMPLATE_LEN)
+        .unwrap_or(u64::MAX)
+        .saturating_add(1);
+    let mut bytes = Vec::new();
+    std::fs::File::open(source)?
+        .take(limit)
+        .read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+/// How [`Config::parse_with`] gets a template source's bytes.
+pub type ReadSource<'a> = &'a dyn Fn(&Path) -> std::io::Result<Vec<u8>>;
+
+/// A template's `source`: an absolute path, UTF-8, at most
+/// [`MAX_TEMPLATE_LEN`] bytes.
+fn source_text(source: &Path, read: ReadSource<'_>) -> Result<String, String> {
+    if !source.is_absolute() {
+        return Err(format!(
+            "source {}: must be an absolute path",
+            source.display()
+        ));
+    }
+    let bytes = read(source).map_err(|e| format!("source {}: {e}", source.display()))?;
+    if bytes.len() > MAX_TEMPLATE_LEN {
+        return Err(format!(
+            "source {}: longer than {MAX_TEMPLATE_LEN} bytes",
+            source.display()
+        ));
+    }
+    String::from_utf8(bytes).map_err(|_| format!("source {}: not UTF-8", source.display()))
+}
+
+/// Every path a template uses is read one way in its output: the latest
+/// version (templates can't pin one), by one `detect`. A secret pinning it,
+/// or another `detect` for it, would be a second read of the path, and the
+/// template couldn't say which one it means.
+fn check_template_reads(secrets: &[Secret], templates: &[TemplateFile]) -> Result<(), String> {
+    for template in templates {
+        for path in template.template.paths() {
+            for secret in secrets.iter().filter(|s| &s.path == path) {
+                if let Some(version) = secret.version {
+                    return Err(format!(
+                        "template {:?} reads {path}'s latest version, and its secret file {:?} \
+                         pins version {version}: one path is read one way in an output",
+                        template.file, secret.file
+                    ));
+                }
+                if secret.detect != template.detect {
+                    return Err(format!(
+                        "template {:?} and secret file {:?} read {path} with different detect: \
+                         one path is read one way in an output",
+                        template.file, secret.file
+                    ));
+                }
+            }
+            if let Some(other) = templates.iter().find(|other| {
+                other.detect != template.detect && other.template.paths().contains(path)
+            }) {
+                return Err(format!(
+                    "templates {:?} and {:?} read {path} with different detect: one path is read \
+                     one way in an output",
+                    template.file, other.file
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The template `source` files a config's text names, for `run` to watch
+/// beside the config itself: read from the text even when the config as a
+/// whole doesn't load, so fixing a broken source is noticed too. None if
+/// the text isn't even TOML of the config's shape.
+pub fn sources(text: &str) -> Vec<PathBuf> {
+    #[derive(Deserialize)]
+    struct Sources {
+        #[serde(default)]
+        output: Vec<SourcesOutput>,
+    }
+    #[derive(Deserialize)]
+    struct SourcesOutput {
+        #[serde(default)]
+        template: Vec<SourcesTemplate>,
+    }
+    #[derive(Deserialize)]
+    struct SourcesTemplate {
+        source: Option<PathBuf>,
+    }
+    toml::from_str::<Sources>(text)
+        .map(|config| {
+            config
+                .output
+                .into_iter()
+                .flat_map(|output| output.template)
+                .filter_map(|template| template.source)
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 fn secret(
@@ -626,37 +833,30 @@ fn check_mode(mode: u32) -> Result<u32, String> {
     Ok(mode)
 }
 
-/// The prefixes `list` detection lists for the secrets that use it: the
-/// output's `list_prefix` (which must cover them), or their distinct
-/// parents. A single-segment path has no parent but everything, which
-/// would need `list` on every path: refused without a `list_prefix`.
+/// The prefixes `list` detection lists for the unpinned paths that use it
+/// (secrets' and templates' inputs): the output's `list_prefix` (which
+/// must cover them), or their distinct parents. A single-segment path has
+/// no parent but everything, which would need `list` on every path:
+/// refused without a `list_prefix`.
 fn list_prefixes(
-    secrets: &[Secret],
+    listed: &[&SecretPath],
     list_prefix: Option<&SecretPath>,
 ) -> Result<Vec<SecretPath>, String> {
-    let listed: Vec<&Secret> = secrets
-        .iter()
-        .filter(|secret| secret.detect == Detect::List && secret.version.is_none())
-        .collect();
     if listed.is_empty() {
         return Ok(Vec::new());
     }
     if let Some(prefix) = list_prefix {
-        if let Some(outside) = listed.iter().find(|secret| !secret.path.is_under(prefix)) {
-            return Err(format!(
-                "secret {}: not under list_prefix {prefix}",
-                outside.path
-            ));
+        if let Some(outside) = listed.iter().find(|path| !path.is_under(prefix)) {
+            return Err(format!("secret {outside}: not under list_prefix {prefix}"));
         }
         return Ok(vec![prefix.clone()]);
     }
     let mut parents = BTreeSet::new();
-    for secret in listed {
-        let Some((parent, _)) = secret.path.as_str().rsplit_once('/') else {
+    for path in listed {
+        let Some((parent, _)) = path.as_str().rsplit_once('/') else {
             return Err(format!(
-                "secret {}: a single-segment path has no prefix to list but everything; \
-                 set the output's list_prefix, or detect = \"get\" for this secret",
-                secret.path
+                "secret {path}: a single-segment path has no prefix to list but everything; \
+                 set the output's list_prefix, or detect = \"get\" for this secret"
             ));
         };
         parents.insert(SecretPath::parse(parent).map_err(|e| format!("{parent}: {e}"))?);
@@ -1112,5 +1312,183 @@ mod tests {
             let error = parse(&text).unwrap_err();
             assert!(error.contains(says), "{text}\n=> {error}");
         }
+    }
+
+    /// One output with `body` (its settings and any `[[output.secret]]`s or
+    /// `[[output.template]]`s), against a plain server.
+    fn with_output(body: &str) -> String {
+        format!("server = \"http://127.0.0.1:7070\"\n[[output]]\n{DIR}\n{body}\n")
+    }
+
+    #[test]
+    fn an_output_of_templates_alone_loads() {
+        let config = parse(&with_output(
+            "mode = 0o400\n[[output.template]]\nfile = \"app.env\"\n\
+             content = \"A={{ secret billing/app/a | dotenv }}\"",
+        ))
+        .unwrap();
+        let output = &config.outputs[0];
+        assert!(output.secrets.is_empty());
+        let template = &output.templates[0];
+        assert_eq!(template.file, "app.env");
+        assert_eq!(template.mode, 0o400);
+        assert!(template.required);
+        assert_eq!(template.on_revoked, OnRevoked::Keep);
+        assert_eq!(template.detect, Detect::Get);
+        assert_eq!(template.source, None);
+        assert!(
+            parse(&with_output(""))
+                .unwrap_err()
+                .contains("no [[output.secret]] or [[output.template]]")
+        );
+    }
+
+    #[test]
+    fn a_templates_mistake_names_it_and_its_line() {
+        let error = parse(&with_output(
+            "[[output.template]]\nfile = \"app.env\"\n\
+             content = \"ok\\nA={{ secret billing/app/a }}\"",
+        ))
+        .unwrap_err();
+        assert!(
+            error.contains("template \"app.env\": line 2: no filter"),
+            "{error}"
+        );
+        for (body, expected) in [
+            ("file = \"x\"", "content or source"),
+            (
+                "file = \"x\"\ncontent = \"\"\nsource = \"/t\"",
+                "content or source",
+            ),
+            ("file = \"..x\"\ncontent = \"\"", "the agent's own"),
+            (
+                "file = \"x\"\ncontent = \"\"\nmode = 0o444",
+                "no permissions for others",
+            ),
+            (
+                "file = \"x\"\nsource = \"t.tmpl\"",
+                "must be an absolute path",
+            ),
+            ("file = \"x\"\ncontent = \"\"\nversion = 1", "unknown field"),
+        ] {
+            let error = parse(&with_output(&format!("[[output.template]]\n{body}"))).unwrap_err();
+            assert!(error.contains(expected), "{body}: {error}");
+        }
+    }
+
+    #[test]
+    fn a_template_and_a_secret_never_share_a_file() {
+        let error = parse(&with_output(
+            "[[output.secret]]\npath = \"a/app.env\"\n\
+             [[output.template]]\nfile = \"app.env\"\ncontent = \"\"",
+        ))
+        .unwrap_err();
+        assert!(
+            error.contains("another secret's or template's file"),
+            "{error}"
+        );
+    }
+
+    /// A template's path is read one way in its output: not pinned by a
+    /// secret file, not with another `detect` by a secret or template.
+    #[test]
+    fn a_templates_path_is_read_one_way() {
+        let template = "[[output.template]]\nfile = \"t\"\ncontent = \"{{ secret a/b | raw }}\"";
+        assert!(
+            parse(&with_output(&format!(
+                "[[output.secret]]\npath = \"a/b\"\n{template}"
+            )))
+            .is_ok()
+        );
+        for (other, expected) in [
+            (
+                "[[output.secret]]\npath = \"a/b\"\nversion = 3",
+                "pins version 3",
+            ),
+            (
+                "[[output.secret]]\npath = \"a/b\"\ndetect = \"list\"",
+                "different detect",
+            ),
+            (
+                "[[output.template]]\nfile = \"u\"\ndetect = \"list\"\ncontent = \"{{ secret a/b | url }}\"",
+                "different detect",
+            ),
+        ] {
+            let error = parse(&with_output(&format!("{other}\n{template}"))).unwrap_err();
+            assert!(error.contains(expected), "{other}: {error}");
+        }
+    }
+
+    #[test]
+    fn a_templates_listed_inputs_join_the_prefixes() {
+        let config = parse(&with_output(
+            "[[output.secret]]\npath = \"a/x/one\"\ndetect = \"list\"\n\
+             [[output.template]]\nfile = \"t\"\ndetect = \"list\"\n\
+             content = \"{{ secret a/y/two | raw }}{{ secret a/x/three | raw }}\"",
+        ))
+        .unwrap();
+        let prefixes: Vec<&str> = config.outputs[0]
+            .list_prefixes
+            .iter()
+            .map(SecretPath::as_str)
+            .collect();
+        assert_eq!(prefixes, ["a/x", "a/y"]);
+        let error = parse(&with_output(
+            "list_prefix = \"a/x\"\n[[output.template]]\nfile = \"t\"\ndetect = \"list\"\n\
+             content = \"{{ secret a/y/two | raw }}\"",
+        ))
+        .unwrap_err();
+        assert!(error.contains("not under list_prefix"), "{error}");
+    }
+
+    #[test]
+    fn a_source_is_read_at_load_and_named_for_reloads() {
+        let dir =
+            std::env::temp_dir().join(format!("ferritor-config-source-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let source = dir.join("app.env.tmpl");
+        std::fs::write(&source, "A={{ secret a/b | shell }}\n").unwrap();
+        let text = with_output(&format!(
+            "[[output.template]]\nfile = \"app.env\"\nsource = '{}'",
+            source.display()
+        ));
+        let config = parse(&text).unwrap();
+        let template = &config.outputs[0].templates[0];
+        assert_eq!(template.source.as_deref(), Some(source.as_path()));
+        assert_eq!(
+            template.template,
+            Template::parse("A={{ secret a/b | shell }}\n").unwrap()
+        );
+        assert_eq!(sources(&text), std::slice::from_ref(&source));
+        // Named even when the config doesn't load.
+        assert_eq!(
+            sources(&text.replace("[[output.template]]", "bad = 1\n[[output.template]]")),
+            std::slice::from_ref(&source)
+        );
+        assert!(sources("not = [toml").is_empty());
+
+        std::fs::write(&source, "A={{ secret a/b | nope }}\n").unwrap();
+        assert!(parse(&text).unwrap_err().contains("unknown filter `nope`"));
+        std::fs::write(&source, vec![b'x'; MAX_TEMPLATE_LEN + 1]).unwrap();
+        assert!(parse(&text).unwrap_err().contains("longer than"));
+        // Never read whole, however large.
+        std::fs::write(&source, vec![b'x'; 3 * MAX_TEMPLATE_LEN]).unwrap();
+        assert_eq!(read_source(&source).unwrap().len(), MAX_TEMPLATE_LEN + 1);
+        assert!(parse(&text).unwrap_err().contains("longer than"));
+        // A reload parses the bytes it compared, not the file as it is now.
+        let config =
+            Config::parse_with(&text, &|_| Ok(b"B={{ secret a/c | raw }}".to_vec())).unwrap();
+        assert_eq!(
+            config.outputs[0].templates[0].template,
+            Template::parse("B={{ secret a/c | raw }}").unwrap()
+        );
+        assert!(
+            Config::parse_with(&text, &|_| Ok(vec![0xff]))
+                .map_err(|e| e.to_string())
+                .unwrap_err()
+                .contains("not UTF-8")
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(parse(&text).unwrap_err().contains("source"));
     }
 }

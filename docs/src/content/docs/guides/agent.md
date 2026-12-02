@@ -127,6 +127,21 @@ share one read, read once a round, refused and backed off once, each file
 following its own `on_revoked`. A different `version` or `detect` is a read
 of its own.
 
+`[[output.template]]`, several secrets rendered into one file
+([templates](#templates)):
+
+| Key | Default | |
+|---|---|---|
+| `file` | (required) | the file's name, by the rules of a secret's `file`; never another secret's or template's in the output |
+| `content` | | the template, inline (a TOML multi-line string, `'''`, takes it as written) |
+| `source` | | or an absolute path to read it from, at startup and at every reload (an edit to it reloads, as one to the config does) |
+| `mode` | the output's | |
+| `required` | true | the first set isn't written without it, and `once` fails without it |
+| `on_revoked` | the output's | `keep` or `remove`, when one of its inputs is refused for good |
+| `detect` | the top level's | for its inputs |
+
+One of `content` and `source`, at most 1 MiB.
+
 `[metrics]`, how metrics leave the agent ([below](#metrics)), read at
 startup:
 
@@ -146,12 +161,71 @@ transient, and the next try waits at least as long as the server said (an
 exchange rate-limited because many replicas of one identity started
 together: see [workload identity](/guides/workload-identity#the-exchange)).
 
+## Templates
+
+A template renders several secrets into one file (a config file, a `.env`,
+a connection URL): literal text, and a placeholder for each value:
+
+```toml
+[[output.template]]
+file = "app.env"
+mode = 0o400
+content = '''
+DB_USER=app
+DB_PASSWORD={{ secret billing/app/db-password | dotenv }}
+DB_URL=postgres://app:{{ secret billing/app/db-password | url }}@db.internal/app
+'''
+```
+
+**The syntax is that, and only that**: `{{ secret <path> | <filter> }}`,
+spaces and tabs free inside the braces, on one line. No loops, conditions,
+includes or functions. A literal `{{` is written `{{ "{{" }}`; `}}` alone is
+plain text. A mistake (an unknown filter, a bad path, a `{{` not closed on
+its line) refuses the config, naming the template and the line.
+
+**Every placeholder names its encoding**, with no default: a generated
+password with `&`, `#`, `"` or `\` breaks a file that pastes it as it is,
+so the template says once how its file reads a value:
+
+| Filter | Writes | Refuses |
+|---|---|---|
+| `raw` | the bytes as they are, newlines included (a PEM certificate or key inside a config file). The template's author vouches for the context | NUL |
+| `line` | as `raw`, one line | NUL, a newline, a carriage return |
+| `dotenv` | a double-quoted value as [dotenvy](https://crates.io/crates/dotenvy) reads it: `"`, `\` and `$` escaped with `\`, a newline as `\n`. Other dotenv readers differ in quotes, escapes and `$`: check yours reads it back | not UTF-8, NUL, a carriage return |
+| `shell` | a POSIX single-quoted word (`'` as `'\''`), read the same by every POSIX shell: for a file a shell sources, `export`s or `exec`s | not UTF-8, NUL |
+| `url` | percent-encoded but for `A-Z a-z 0-9 - . _ ~`: a URL's user, password or query value | nothing |
+| `json` | a JSON string, quotes included | not UTF-8 |
+| `base64` | standard base64, padded | nothing |
+
+A value its filter refuses leaves that template's file out of the set
+(logged, without the value), the rest written; a required one holds the
+first set back, and `once` fails on it. A new value renders it again.
+
+**Read once either way**: a template's paths are read with the output's
+other secrets, once a round however many files and templates use them, and
+are watched, listed (with `detect = "list"`, their parents join the
+listing) and backed off like any secret. A path a template uses is read one
+way in its output: the latest version, by one `detect`; a secret file of it
+pinning a `version`, or reading it with another `detect`, is refused at
+load.
+
+**Never half rendered**: a template's file is written once every input has
+a value, in the same generation as the other files (a reader resolving
+`..data` once sees one consistent set), and written again only when an
+input's value or version changes, or the template itself. An input refused
+for good: with `on_revoked = "keep"` (the default) the file keeps that
+input's last value, as a secret's file would, while the other inputs still
+update it (a rotated password the identity can still read arrives); with
+`remove` the file goes until every input is readable again.
+A template without placeholders is a static file: written with the set,
+never a read.
+
 ## Reloading the config
 
 `run` applies an edited config without a restart: it reads the file every
 5 seconds and reloads when its contents change (through a symlink, so a
-ConfigMap's update counts), and on Linux reloads at SIGHUP too. `once`
-reads it once.
+ConfigMap's update counts), and every template `source` it names, and on
+Linux reloads at SIGHUP too. `once` reads them once.
 
 - **All or nothing.** The new config is checked whole, as at startup, and
   every output it adds or changes is opened as at startup. Anything wrong,
@@ -167,7 +241,8 @@ reads it once.
   back while it lasts. A `not_found` or `invalid` refusal doesn't: with
   another `version` or `detect` the path is asked for at once, so fixing a
   wrong version applies without waiting.
-- **Added, removed or changed secrets, files, modes, `on_revoked`,
+- **Added, removed or changed secrets, templates (or their `source`),
+  files, modes, `on_revoked`,
   `required`, `detect`, `on_change`, `group`, `allow_disk`,
   `interval_secs`, `watch`**: a round follows at once, reads what's new,
   and writes the set again if a file's value, name or mode changes, or the
@@ -192,8 +267,10 @@ reads it once.
 
 Whoever can write the config file chooses what the agent writes where,
 from which secrets, and what it runs on a change, without needing to
-restart it: make it writable by the agent's administrators only, as the
-key is.
+restart it. Whoever can write a template's `source` chooses less, but
+still enough: what its file holds, from any secret the agent may read, and
+when the application is told of a change. Make both writable by the
+agent's administrators only, as the key is.
 
 ## The directory
 
@@ -256,7 +333,9 @@ the files' readers share:
 
 `refused` is `permission_denied`, `not_found` or `invalid` while the
 server refuses that secret for good; `version` is the version in its file,
-if any.
+if any. With templates, a `templates` list follows: each one's `file`,
+whether it's `rendered` in the set, and its `inputs` (`path`, the
+`version` rendered, `refused`), never the rendered content.
 
 ## Telling the application
 
@@ -498,8 +577,6 @@ place of the Unix ones: [Agent on Windows Server](/guides/agent-windows).
 
 ## Not yet
 
-- **Templating**: several secrets in one file (a config file, a combined
-  certificate and key), which would also make matching files one read.
 - **Environment variables** (`exec`: start the application with its
   secrets in its environment): values fixed for the process's life, so it
   needs a freshness story of its own.

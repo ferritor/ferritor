@@ -1773,3 +1773,362 @@ async fn a_denied_path_removed_and_added_back_keeps_its_backoff() {
     assert_eq!(denied(), 2);
     env.destroy().await.unwrap();
 }
+
+/// `[[output.template]]`s after `secrets` in `output`'s text.
+fn with_templates(output: String, templates: &[&str]) -> String {
+    let mut text = output;
+    for template in templates {
+        text.push_str("[[output.template]]\n");
+        text.push_str(template);
+        text.push('\n');
+    }
+    text
+}
+
+/// A template renders its inputs into one file, each encoded by its filter;
+/// a path a secret file uses too is read once; the status lists the inputs
+/// and their versions; a new version of one input renders it again, and
+/// nothing else does.
+#[tokio::test]
+async fn a_template_renders_its_inputs_into_one_file() {
+    let env = Env::new().await.unwrap();
+    env.grants.allow(AGENT, Action::Read, "billing/app");
+    env.put("billing/app/user", "app").await.unwrap();
+    env.put("billing/app/db", "p@ss \"w$rd\"").await.unwrap();
+    let out = env.out("app");
+    let outputs = with_templates(
+        output(&out, "", &["path = \"billing/app/db\""]),
+        &["file = \"app.env\"\nmode = 0o400\ncontent = '''\n\
+           DB_USER={{ secret billing/app/user | line }}\n\
+           DB_PASSWORD={{ secret billing/app/db | dotenv }}\n\
+           DB_URL=postgres://app:{{ secret billing/app/db | url }}@db/app\n'''"],
+    );
+    let mut agent = env.agent("", &outputs).unwrap();
+    let t0 = Instant::now();
+    let round = agent.poll(t0).await;
+    assert_eq!(round.calls, 2, "one read per path");
+    assert_eq!(round.written, 1);
+    assert_eq!(
+        read(&out, "app.env").as_deref(),
+        Some(
+            "DB_USER=app\nDB_PASSWORD=\"p@ss \\\"w\\$rd\\\"\"\n\
+             DB_URL=postgres://app:p%40ss%20%22w%24rd%22@db/app\n"
+        )
+    );
+    assert_eq!(read(&out, "db").as_deref(), Some("p@ss \"w$rd\""));
+    let mode = std::os::unix::fs::PermissionsExt::mode(
+        &std::fs::metadata(out.join("app.env"))
+            .unwrap()
+            .permissions(),
+    );
+    assert_eq!(mode & 0o777, 0o400);
+    let status = status(&out).unwrap();
+    assert_eq!(
+        status["templates"],
+        serde_json::json!([{
+            "file": "app.env",
+            "rendered": true,
+            "inputs": [
+                { "path": "billing/app/db", "version": 1, "refused": null },
+                { "path": "billing/app/user", "version": 1, "refused": null },
+            ],
+        }])
+    );
+    assert!(
+        !status.to_string().contains("w$rd"),
+        "a value in the status"
+    );
+
+    assert_eq!(agent.poll(t0 + INTERVAL).await.written, 0);
+    env.put("billing/app/user", "app2").await.unwrap();
+    assert_eq!(agent.poll(t0 + 2 * INTERVAL).await.written, 1);
+    assert!(read(&out, "app.env").unwrap().starts_with("DB_USER=app2\n"));
+    env.destroy().await.unwrap();
+}
+
+/// A template without placeholders is a static file: written with the
+/// set, never a read.
+#[tokio::test]
+async fn a_template_without_placeholders_reads_nothing() {
+    let env = Env::new().await.unwrap();
+    let out = env.out("app");
+    let outputs = with_templates(
+        output(&out, "", &[]),
+        &["file = \"static.conf\"\ncontent = \"mode = fast\\n{{ \\\"{{\\\" }}x}}\\n\""],
+    );
+    let mut agent = env.agent("", &outputs).unwrap();
+    let round = agent.poll(Instant::now()).await;
+    assert_eq!((round.calls, round.written), (0, 1));
+    assert_eq!(
+        read(&out, "static.conf").as_deref(),
+        Some("mode = fast\n{{x}}\n")
+    );
+    env.destroy().await.unwrap();
+}
+
+/// A required template holds the first set back until every input has a
+/// value, and an input refused for good is what `once` fails on; one with
+/// `required = false` lets the set go without it and arrives once its
+/// inputs do. Never half rendered.
+#[tokio::test]
+async fn a_template_waits_for_every_input() {
+    let env = Env::new().await.unwrap();
+    env.grants.allow(AGENT, Action::Read, "billing/app");
+    env.put("billing/app/db", "d1").await.unwrap();
+    let out = env.out("app");
+    let template = "file = \"app.env\"\ncontent = \"{{ secret billing/app/db | raw }}:{{ secret billing/app/later | raw }}\"";
+    let mut agent = env
+        .agent(
+            "",
+            &with_templates(
+                output(&out, "", &["path = \"billing/app/db\""]),
+                &[template],
+            ),
+        )
+        .unwrap();
+    let t0 = Instant::now();
+    assert_eq!(agent.poll(t0).await.written, 0);
+    assert!(read(&out, "db").is_none());
+    assert_eq!(
+        agent.refused_required(),
+        [(
+            SecretPath::parse("billing/app/later").unwrap(),
+            Revoked::NotFound
+        )]
+    );
+
+    let out = env.out("optional");
+    let mut agent = env
+        .agent(
+            "",
+            &with_templates(
+                output(&out, "", &["path = \"billing/app/db\""]),
+                &[&format!("{template}\nrequired = false")],
+            ),
+        )
+        .unwrap();
+    assert_eq!(agent.poll(t0).await.written, 1);
+    assert_eq!(read(&out, "db").as_deref(), Some("d1"));
+    assert!(read(&out, "app.env").is_none());
+    assert!(agent.refused_required().is_empty());
+    env.put("billing/app/later", "l1").await.unwrap();
+    // Backed off as any refused path: asked again an interval later.
+    assert_eq!(agent.poll(t0 + INTERVAL).await.written, 1);
+    assert_eq!(read(&out, "app.env").as_deref(), Some("d1:l1"));
+    env.destroy().await.unwrap();
+}
+
+/// An input refused for good: with `on_revoked = "keep"` (the default) the
+/// template's file stays as last rendered, with `remove` it goes.
+#[tokio::test]
+async fn a_refused_input_keeps_or_removes_the_template() {
+    let env = Env::new().await.unwrap();
+    env.grants.allow(AGENT, Action::Read, "billing/app");
+    env.grants.allow(AGENT, Action::Read, "billing/shared");
+    env.put("billing/app/db", "d1").await.unwrap();
+    env.put("billing/shared/key", "k1").await.unwrap();
+    let out = env.out("app");
+    let content =
+        "content = \"{{ secret billing/app/db | raw }}/{{ secret billing/shared/key | raw }}\"";
+    let outputs = with_templates(
+        output(&out, "", &[]),
+        &[
+            &format!("file = \"kept\"\n{content}"),
+            &format!("file = \"removed\"\non_revoked = \"remove\"\n{content}"),
+        ],
+    );
+    let mut agent = env.agent("", &outputs).unwrap();
+    let t0 = Instant::now();
+    agent.poll(t0).await;
+    assert_eq!(read(&out, "kept").as_deref(), Some("d1/k1"));
+    assert_eq!(read(&out, "removed").as_deref(), Some("d1/k1"));
+
+    env.grants.revoke(AGENT, Action::Read, "billing/shared");
+    assert_eq!(agent.poll(t0 + INTERVAL).await.written, 1);
+    assert_eq!(read(&out, "kept").as_deref(), Some("d1/k1"));
+    assert!(read(&out, "removed").is_none());
+    let status = status(&out).unwrap();
+    assert_eq!(
+        status["templates"][0]["inputs"][1]["refused"],
+        "permission_denied"
+    );
+    assert_eq!(status["templates"][1]["rendered"], false);
+
+    env.grants.allow(AGENT, Action::Read, "billing/shared");
+    // The backoff first: one interval from the refusal.
+    agent.poll(t0 + 2 * INTERVAL).await;
+    assert_eq!(read(&out, "removed").as_deref(), Some("d1/k1"));
+    env.destroy().await.unwrap();
+}
+
+/// A value a filter refuses (a newline for `line`) leaves that template
+/// out, logged, and the rest of the set is written; a required one is
+/// what `once` fails on. A new value renders it.
+#[tokio::test]
+async fn a_template_a_filter_refuses_is_left_out() {
+    let env = Env::new().await.unwrap();
+    env.grants.allow(AGENT, Action::Read, "billing/app");
+    env.put("billing/app/db", "two\nlines").await.unwrap();
+    let out = env.out("app");
+    let template = "file = \"app.env\"\ncontent = \"DB={{ secret billing/app/db | line }}\"";
+    let mut agent = env
+        .agent(
+            "",
+            &with_templates(
+                output(&out, "", &["path = \"billing/app/db\""]),
+                &[template],
+            ),
+        )
+        .unwrap();
+    let t0 = Instant::now();
+    assert_eq!(agent.poll(t0).await.written, 0);
+    assert_eq!(agent.unrendered_required(), ["app.env"]);
+    assert!(agent.refused_required().is_empty());
+    // `once` fails on it at once, never waiting out its time.
+    let started = Instant::now();
+    let error = ferritor_agent::run::once(&mut agent, Duration::from_secs(30))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, ferritor_agent::run::OnceError::Unrendered(ref files) if files == &["app.env"])
+    );
+    assert!(started.elapsed() < Duration::from_secs(5));
+
+    let out = env.out("optional");
+    let mut agent = env
+        .agent(
+            "",
+            &with_templates(
+                output(&out, "", &["path = \"billing/app/db\""]),
+                &[&format!("{template}\nrequired = false")],
+            ),
+        )
+        .unwrap();
+    assert_eq!(agent.poll(t0).await.written, 1);
+    assert_eq!(read(&out, "db").as_deref(), Some("two\nlines"));
+    assert!(read(&out, "app.env").is_none());
+    assert_eq!(
+        agent.poll(t0 + INTERVAL).await.written,
+        0,
+        "rewritten for nothing"
+    );
+    assert_eq!(status(&out).unwrap()["templates"][0]["rendered"], false);
+    // A reload changing nothing leaves it as it is: still left out, and
+    // said so.
+    let config = env
+        .config(
+            "",
+            &with_templates(
+                output(&out, "", &["path = \"billing/app/db\""]),
+                &[&format!("{template}\nrequired = false")],
+            ),
+        )
+        .unwrap();
+    agent.reload(config, t0 + INTERVAL).unwrap();
+    assert_eq!(agent.poll(t0 + INTERVAL).await.written, 0);
+    assert_eq!(status(&out).unwrap()["templates"][0]["rendered"], false);
+    assert_eq!(agent.secret_counts().current, 0);
+
+    env.put("billing/app/db", "one line").await.unwrap();
+    assert_eq!(agent.poll(t0 + 2 * INTERVAL).await.written, 1);
+    assert_eq!(read(&out, "app.env").as_deref(), Some("DB=one line"));
+    env.destroy().await.unwrap();
+}
+
+/// An edited template renders again at the reload's next round; a reload
+/// that leaves it as it was writes nothing.
+#[tokio::test]
+async fn an_edited_template_renders_again() {
+    let env = Env::new().await.unwrap();
+    env.grants.allow(AGENT, Action::Read, "billing/app");
+    env.put("billing/app/db", "d1").await.unwrap();
+    let out = env.out("app");
+    let outputs = |content: &str| {
+        with_templates(
+            output(&out, "", &[]),
+            &[&format!("file = \"app.env\"\ncontent = \"{content}\"")],
+        )
+    };
+    let mut agent = env
+        .agent("", &outputs("A={{ secret billing/app/db | raw }}"))
+        .unwrap();
+    let t0 = Instant::now();
+    agent.poll(t0).await;
+    assert_eq!(read(&out, "app.env").as_deref(), Some("A=d1"));
+
+    agent
+        .reload(
+            env.config("", &outputs("A={{ secret billing/app/db | raw }}"))
+                .unwrap(),
+            t0,
+        )
+        .unwrap();
+    assert_eq!(agent.poll(t0 + INTERVAL).await.written, 0);
+
+    agent
+        .reload(
+            env.config("", &outputs("B={{ secret billing/app/db | json }}"))
+                .unwrap(),
+            t0,
+        )
+        .unwrap();
+    assert_eq!(agent.poll(t0 + 2 * INTERVAL).await.written, 1);
+    assert_eq!(read(&out, "app.env").as_deref(), Some("B=\"d1\""));
+    env.destroy().await.unwrap();
+}
+
+/// `run` reloads when a template's `source` file changes, as it does for
+/// the config file.
+#[tokio::test]
+async fn run_reloads_when_a_template_source_changes() {
+    let env = Env::new().await.unwrap();
+    env.grants.allow(AGENT, Action::Read, "billing/app");
+    env.put("billing/app/db", "d1").await.unwrap();
+    let out = env.out("app");
+    let source = env.dir.join("app.env.tmpl");
+    std::fs::write(&source, "A={{ secret billing/app/db | raw }}").unwrap();
+    let path = env.dir.join("agent.toml");
+    std::fs::write(
+        &path,
+        env.config_text(
+            "interval_secs = 3600\nwatch = false",
+            &with_templates(
+                output(&out, "", &[]),
+                &[&format!(
+                    "file = \"app.env\"\nsource = \"{}\"",
+                    source.display()
+                )],
+            ),
+        ),
+    )
+    .unwrap();
+    let reloading = Reloading::new(&path).every(Duration::from_millis(50));
+    let mut agent = Agent::new(Config::load(&path).unwrap()).unwrap();
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let running = tokio::spawn(async move {
+        ferritor_agent::run::run(&mut agent, Some(reloading), async {
+            stopped.await.ok();
+        })
+        .await;
+    });
+    assert!(wait_for_file(&out.join("app.env")).await);
+    assert_eq!(read(&out, "app.env").as_deref(), Some("A=d1"));
+
+    std::fs::write(&source, "B={{ secret billing/app/db | raw }}").unwrap();
+    let mut seen = None;
+    for _ in 0..100 {
+        seen = read(&out, "app.env");
+        if seen.as_deref() == Some("B=d1") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(
+        seen.as_deref(),
+        Some("B=d1"),
+        "the source's edit wasn't applied"
+    );
+    stop.send(()).ok();
+    running.await.unwrap();
+    env.destroy().await.unwrap();
+}

@@ -35,11 +35,12 @@ use time::format_description::well_known::Rfc3339;
 use tonic::Code;
 use zeroize::Zeroizing;
 
-use crate::config::{Config, Detect, OnRevoked, Output, Secret, ServerSettings};
+use crate::config::{Config, Detect, OnRevoked, Output, ServerSettings};
 use crate::connection::Connection;
 use crate::files::{FilesError, OutputFile, Writer, WriterSettings};
 use crate::metrics::{self, MetricsConfig, call_result};
 use crate::notify;
+use crate::template::{RenderError, Template};
 
 /// The most a listing page holds (the server's maximum).
 const PAGE_SIZE: u32 = 1000;
@@ -135,11 +136,11 @@ struct ReadState {
 }
 
 impl ReadState {
-    fn new(secret: &Secret) -> Self {
+    fn new(path: SecretPath, version: Option<u32>, detect: Detect) -> Self {
         Self {
-            path: secret.path.clone(),
-            version: secret.version,
-            detect: secret.detect,
+            path,
+            version,
+            detect,
             delivered: None,
             refused: None,
             generation: 0,
@@ -147,11 +148,6 @@ impl ReadState {
             removes_any: false,
             unconfirmed: false,
         }
-    }
-
-    /// Whether `secret` is this read.
-    fn serves(&self, secret: &Secret) -> bool {
-        self.same_as(&secret.path, secret.version, secret.detect)
     }
 
     fn same_as(&self, path: &SecretPath, version: Option<u32>, detect: Detect) -> bool {
@@ -174,28 +170,89 @@ impl ReadState {
     }
 }
 
-/// One `[[output.secret]]`: its read, and what its file holds.
+/// What a file holds.
+#[derive(Clone, PartialEq, Eq)]
+enum Content {
+    /// Its one read's value (`[[output.secret]]`).
+    Secret,
+    /// Its reads' values rendered (`[[output.template]]`).
+    Template(Template),
+}
+
+/// One file of an output: its reads, and what it holds.
 struct FileState {
-    config: Secret,
-    /// Its read, in its output's `reads`.
-    read: usize,
-    /// The read's generation the file holds, if the file is there.
-    in_file: Option<u64>,
+    file: String,
+    mode: u32,
+    required: bool,
+    on_revoked: OnRevoked,
+    content: Content,
+    /// Its reads, in its output's `reads`: a secret's one, a template's one
+    /// per path it uses (in [`Template::paths`]' order).
+    reads: Vec<usize>,
+    /// The reads' generations the file holds (it's there, or, for a
+    /// template that couldn't be rendered, known not to be), if any.
+    in_file: Option<Vec<u64>>,
+    /// The generations a render of the template was refused at: logged
+    /// once, and the file left out until an input changes.
+    unrendered: Option<Vec<u64>>,
 }
 
 impl FileState {
-    /// What the file should hold now: its read's value, but nothing while
-    /// it's refused if the file says `on_revoked = "remove"`.
+    /// A read's value as this file should show it now: nothing while it's
+    /// refused if the file says `on_revoked = "remove"`.
     fn shown<'a>(&self, read: &'a ReadState) -> Option<&'a Delivered> {
-        if self.config.on_revoked == OnRevoked::Remove && read.refused.is_some() {
+        if self.on_revoked == OnRevoked::Remove && read.refused.is_some() {
             return None;
         }
         read.delivered.as_ref()
     }
 
-    /// [`FileState::shown`] as a generation, to compare with `in_file`.
-    fn wanted(&self, read: &ReadState) -> Option<u64> {
-        self.shown(read).map(|_| read.generation)
+    /// The generations the file should hold: every read's shown value, or
+    /// none at all (a template is never rendered half done).
+    fn wanted(&self, reads: &[ReadState]) -> Option<Vec<u64>> {
+        self.reads
+            .iter()
+            .map(|&i| {
+                let read = reads.get(i)?;
+                self.shown(read).map(|_| read.generation)
+            })
+            .collect()
+    }
+
+    /// The file's contents now: `None` while it has none to show, an error
+    /// for a template a filter refused to render.
+    fn contents(&self, reads: &[ReadState]) -> Option<Result<Zeroizing<Vec<u8>>, RenderError>> {
+        self.wanted(reads)?;
+        match &self.content {
+            Content::Secret => {
+                let read = reads.get(*self.reads.first()?)?;
+                Some(Ok(self.shown(read)?.value.clone()))
+            }
+            Content::Template(template) => Some(template.render(|path| {
+                self.reads
+                    .iter()
+                    .filter_map(|&i| reads.get(i))
+                    .find(|read| &read.path == path)
+                    .and_then(|read| self.shown(read))
+                    .map(|delivered| delivered.value.as_slice())
+            })),
+        }
+    }
+
+    /// Whether `other` is this file with the same content from the same
+    /// reads, so what it held carries over a reload.
+    fn same_as(&self, reads: &[ReadState], other: &FileState, other_reads: &[ReadState]) -> bool {
+        let identity = |file: &FileState,
+                        reads: &[ReadState]|
+         -> Option<Vec<(SecretPath, Option<u32>, Detect)>> {
+            file.reads
+                .iter()
+                .map(|&i| reads.get(i).map(|r| (r.path.clone(), r.version, r.detect)))
+                .collect()
+        };
+        self.file == other.file
+            && self.content == other.content
+            && identity(self, reads).is_some_and(|mine| identity(other, other_reads) == Some(mine))
     }
 }
 
@@ -215,25 +272,54 @@ struct OutputState {
 impl OutputState {
     fn new(config: Output, writer: Writer) -> Self {
         let mut reads: Vec<ReadState> = Vec::new();
-        let mut files = Vec::with_capacity(config.secrets.len());
-        for secret in &config.secrets {
-            let read = match reads.iter().position(|r| r.serves(secret)) {
-                Some(read) => read,
-                None => {
-                    reads.push(ReadState::new(secret));
-                    reads.len() - 1
-                }
-            };
-            if let Some(state) = reads.get_mut(read) {
-                let removes = secret.on_revoked == OnRevoked::Remove;
-                state.removes &= removes;
-                state.removes_any |= removes;
+        let mut read_of = |path: &SecretPath, version: Option<u32>, detect: Detect| match reads
+            .iter()
+            .position(|r| r.same_as(path, version, detect))
+        {
+            Some(read) => read,
+            None => {
+                reads.push(ReadState::new(path.clone(), version, detect));
+                reads.len() - 1
             }
+        };
+        let mut files = Vec::with_capacity(config.secrets.len() + config.templates.len());
+        for secret in &config.secrets {
             files.push(FileState {
-                config: secret.clone(),
-                read,
+                file: secret.file.clone(),
+                mode: secret.mode,
+                required: secret.required,
+                on_revoked: secret.on_revoked,
+                content: Content::Secret,
+                reads: vec![read_of(&secret.path, secret.version, secret.detect)],
                 in_file: None,
+                unrendered: None,
             });
+        }
+        for template in &config.templates {
+            files.push(FileState {
+                file: template.file.clone(),
+                mode: template.mode,
+                required: template.required,
+                on_revoked: template.on_revoked,
+                content: Content::Template(template.template.clone()),
+                reads: template
+                    .template
+                    .paths()
+                    .into_iter()
+                    .map(|path| read_of(path, None, template.detect))
+                    .collect(),
+                in_file: None,
+                unrendered: None,
+            });
+        }
+        for file in &files {
+            let removes = file.on_revoked == OnRevoked::Remove;
+            for &i in &file.reads {
+                if let Some(read) = reads.get_mut(i) {
+                    read.removes &= removes;
+                    read.removes_any |= removes;
+                }
+            }
         }
         Self {
             config,
@@ -245,33 +331,24 @@ impl OutputState {
         }
     }
 
-    /// The files with their reads.
-    fn files(&self) -> impl Iterator<Item = (&FileState, &ReadState)> {
-        self.files
-            .iter()
-            .filter_map(|f| self.reads.get(f.read).map(|r| (f, r)))
-    }
-
-    /// Every required file has a value: the first set can be written.
-    fn complete(&self) -> bool {
-        self.files()
-            .all(|(f, r)| !f.config.required || f.shown(r).is_some())
-    }
-
     /// Some file doesn't hold what it should (a new value, a value gone or
     /// back), the first set isn't written yet, or the last write failed.
     fn changed(&self) -> bool {
-        !self.written || self.unsettled || self.files().any(|(f, r)| f.in_file != f.wanted(r))
+        !self.written
+            || self.unsettled
+            || self
+                .files
+                .iter()
+                .any(|f| f.in_file != f.wanted(&self.reads))
     }
 
     /// The files' names and modes, sorted: what a reload compares to tell
     /// whether the set must be written again though no value changed.
     fn layout(&self) -> Vec<(String, u32)> {
         let mut layout: Vec<(String, u32)> = self
-            .config
-            .secrets
+            .files
             .iter()
-            .map(|s| (s.file.clone(), s.mode))
+            .map(|f| (f.file.clone(), f.mode))
             .collect();
         layout.sort_unstable();
         layout
@@ -307,9 +384,9 @@ impl OutputState {
     /// read that isn't the same keeps a `PERMISSION_DENIED` backoff of the
     /// path's from anywhere (`denied`): that's what the identity's denial
     /// budget counts. The set is written again if its files' names or modes
-    /// changed, its group (`regroup`), or a file's read (another path,
-    /// version or `detect`): its name never keeps the old read's value,
-    /// even while the new one has none.
+    /// changed, its group (`regroup`), or a file's reads (another path,
+    /// version or `detect`) or template: its name never keeps the old
+    /// value, even while the new one has none.
     fn carry_over(
         &mut self,
         mut previous: Before,
@@ -331,31 +408,24 @@ impl OutputState {
                 None => read.refused = denied_for(denied, &read.path),
             }
         }
-        // A name that held another read's value: that value must go, even
-        // while the new read has none to put there.
+        // A name that held another read's (or template's) value: that
+        // value must go, even while the new one has none.
         let mut reread = false;
-        for index in 0..self.files.len() {
-            let Some(file) = self.files.get(index) else {
-                continue;
-            };
-            let Some(read) = self.reads.get(file.read) else {
-                continue;
-            };
-            let in_file = previous.files.iter().find_map(|old| {
-                let old_read = previous.reads.get(old.read)?;
-                (old.config.file == file.config.file
-                    && old_read.same_as(&read.path, read.version, read.detect))
-                .then_some(old.in_file)
-                .flatten()
-            });
+        for file in &mut self.files {
+            let same = previous
+                .files
+                .iter()
+                .find(|old| file.same_as(&self.reads, old, &previous.reads));
+            let in_file = same.and_then(|old| old.in_file.clone());
+            // A template left out for its values stays left out (and said
+            // so) until they change.
+            file.unrendered = same.and_then(|old| old.unrendered.clone());
             reread |= in_file.is_none()
                 && previous
                     .files
                     .iter()
-                    .any(|old| old.config.file == file.config.file && old.in_file.is_some());
-            if let Some(file) = self.files.get_mut(index) {
-                file.in_file = in_file;
-            }
+                    .any(|old| old.file == file.file && old.in_file.is_some());
+            file.in_file = in_file;
         }
         self.written = previous.written;
         self.unsettled =
@@ -678,17 +748,35 @@ impl Agent {
     pub fn refused_required(&self) -> Vec<(SecretPath, Revoked)> {
         let mut refused = Vec::new();
         for output in &self.outputs {
-            for (file, read) in output.files() {
-                if let Some(r) = read.refused.as_ref()
-                    && file.config.required
-                    && file.shown(read).is_none()
-                    && !refused.iter().any(|(p, _)| p == &read.path)
-                {
-                    refused.push((read.path.clone(), r.kind));
+            for file in output.files.iter().filter(|f| f.required) {
+                for read in file.reads.iter().filter_map(|&i| output.reads.get(i)) {
+                    if let Some(r) = read.refused.as_ref()
+                        && file.shown(read).is_none()
+                        && !refused.iter().any(|(p, _)| p == &read.path)
+                    {
+                        refused.push((read.path.clone(), r.kind));
+                    }
                 }
             }
         }
         refused
+    }
+
+    /// Required templates of a first set not yet written that a filter
+    /// refused to render with their inputs' values (a newline for `line`,
+    /// say): nothing changes that but a new value, so `once` fails on it at
+    /// once.
+    pub fn unrendered_required(&self) -> Vec<String> {
+        self.outputs
+            .iter()
+            .filter(|o| !o.written)
+            .flat_map(|o| {
+                o.files.iter().filter(|f| {
+                    f.required && f.unrendered.is_some() && f.unrendered == f.wanted(&o.reads)
+                })
+            })
+            .map(|f| f.file.clone())
+            .collect()
     }
 
     /// When to call [`Agent::poll`] next: after a transient backoff if one
@@ -782,8 +870,12 @@ impl Agent {
                     && output
                         .files
                         .iter()
-                        .filter(|f| f.read == index)
-                        .all(|f| f.in_file == Some(read.generation));
+                        .filter_map(|f| f.reads.iter().position(|&i| i == index).map(|at| (f, at)))
+                        .all(|(f, at)| {
+                            f.unrendered.is_none()
+                                && f.in_file.as_ref().and_then(|held| held.get(at))
+                                    == Some(&read.generation)
+                        });
                 match (&read.refused, in_files) {
                     (Some(_), _) => counts.refused += 1,
                     (None, true) => counts.current += 1,
@@ -1110,26 +1202,52 @@ fn refuse(read: &mut ReadState, kind: Revoked, now: Instant, interval: Duration)
 /// Writes `output`'s set if something changed and the set can be written
 /// (the first one only once every required file has a value); tells the
 /// application after every write but the first. Returns whether it wrote.
+/// A template a filter refuses to render is left out of the set (logged
+/// once per set of input values), as a file without a value is.
 fn write_if_changed(output: &mut OutputState) -> Result<bool, FilesError> {
-    if !output.changed() || !(output.written || output.complete()) {
+    if !output.changed() {
         return Ok(false);
     }
-    let files: Vec<OutputFile> = output
-        .files()
-        .filter_map(|(f, r)| {
-            f.shown(r).map(|d| OutputFile {
-                name: f.config.file.clone(),
-                contents: d.value.clone(),
-                mode: f.config.mode,
-            })
-        })
-        .collect();
+    let mut files = Vec::with_capacity(output.files.len());
+    let mut complete = true;
+    for file in &mut output.files {
+        match file.contents(&output.reads) {
+            None => {
+                file.unrendered = None;
+                complete &= !file.required;
+            }
+            Some(Ok(contents)) => {
+                file.unrendered = None;
+                files.push(OutputFile {
+                    name: file.file.clone(),
+                    contents,
+                    mode: file.mode,
+                });
+            }
+            Some(Err(error)) => {
+                let wanted = file.wanted(&output.reads);
+                if file.unrendered != wanted {
+                    tracing::error!(
+                        dir = %output.config.dir.display(),
+                        file = %file.file,
+                        %error,
+                        "the template can't be rendered with its inputs' values; its file is left out"
+                    );
+                }
+                file.unrendered = wanted;
+                complete &= !file.required;
+            }
+        }
+    }
+    if !(output.written || complete) {
+        return Ok(false);
+    }
     output.unsettled = true;
     output.writer.write(&files)?;
     output.unsettled = false;
     let reads = &output.reads;
     for file in &mut output.files {
-        file.in_file = reads.get(file.read).and_then(|r| file.wanted(r));
+        file.in_file = file.wanted(reads);
     }
     let first = !output.written;
     output.written = true;
@@ -1146,6 +1264,9 @@ struct Status<'a> {
     last_error: Option<&'a str>,
     rendered: bool,
     secrets: Vec<SecretStatus<'a>>,
+    /// Only with templates, so a status without them reads as before.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    templates: Vec<TemplateStatus<'a>>,
 }
 
 #[derive(serde::Serialize)]
@@ -1158,30 +1279,76 @@ struct SecretStatus<'a> {
     refused: Option<Revoked>,
 }
 
+/// A template's file: whether it's in the set, and its inputs (never the
+/// rendered content).
+#[derive(serde::Serialize)]
+struct TemplateStatus<'a> {
+    file: &'a str,
+    /// Whether its file holds it rendered.
+    rendered: bool,
+    inputs: Vec<InputStatus<'a>>,
+}
+
+#[derive(serde::Serialize)]
+struct InputStatus<'a> {
+    path: &'a str,
+    /// The version rendered into the file, if it is.
+    version: Option<u32>,
+    refused: Option<Revoked>,
+}
+
 fn write_status(
     output: &OutputState,
     last_success: Option<OffsetDateTime>,
     last_error: Option<&str>,
 ) {
+    let reads = |file: &'_ FileState| {
+        file.reads
+            .iter()
+            .filter_map(|&i| output.reads.get(i))
+            .collect::<Vec<_>>()
+    };
+    let mut secrets = Vec::new();
+    let mut templates = Vec::new();
+    for file in &output.files {
+        match file.content {
+            Content::Secret => secrets.extend(reads(file).into_iter().map(|r| SecretStatus {
+                path: r.path.as_str(),
+                file: &file.file,
+                version: file.shown(r).map(|d| d.version),
+                refused: r.refused.as_ref().map(|refused| refused.kind),
+            })),
+            Content::Template(_) => {
+                let rendered = output.written
+                    && file.unrendered.is_none()
+                    && file.in_file.is_some()
+                    && file.in_file == file.wanted(&output.reads);
+                templates.push(TemplateStatus {
+                    file: &file.file,
+                    rendered,
+                    inputs: reads(file)
+                        .into_iter()
+                        .map(|r| InputStatus {
+                            path: r.path.as_str(),
+                            version: file.shown(r).filter(|_| rendered).map(|d| d.version),
+                            refused: r.refused.as_ref().map(|refused| refused.kind),
+                        })
+                        .collect(),
+                });
+            }
+        }
+    }
     let status = Status {
         last_success: last_success.and_then(|t| t.format(&Rfc3339).ok()),
         last_error,
         rendered: output.written,
-        secrets: output
-            .files()
-            .map(|(f, r)| SecretStatus {
-                path: f.config.path.as_str(),
-                file: &f.config.file,
-                version: f.shown(r).map(|d| d.version),
-                refused: r.refused.as_ref().map(|refused| refused.kind),
-            })
-            .collect(),
+        secrets,
+        templates,
     };
     let mode = output
-        .config
-        .secrets
+        .files
         .iter()
-        .map(|s| s.mode)
+        .map(|f| f.mode)
         .fold(crate::config::DEFAULT_FILE_MODE, |a, b| a | b);
     if let Err(e) = output.writer.write_status(&status, mode) {
         tracing::warn!(dir = %output.config.dir.display(), error = %error_chain(&e), "writing the status file failed");

@@ -24,6 +24,10 @@ pub enum OnceError {
     /// Required secrets the server refused for good.
     #[error("refused by the server: {}", refused(.0))]
     Refused(Vec<(ferritor_core::path::SecretPath, Revoked)>),
+    /// Required templates a filter refused to render with their inputs'
+    /// values (the reasons are in the log).
+    #[error("templates that can't be rendered with their inputs' values: {}", .0.join(", "))]
+    Unrendered(Vec<String>),
     /// The server didn't let the render finish in time (unreachable,
     /// sealed, rate-limited…); the last failure is in the log.
     #[error("not rendered within {} s (see the log for the last failure)", .0.as_secs())]
@@ -52,6 +56,10 @@ pub async fn once(agent: &mut Agent, wait: Duration) -> Result<(), OnceError> {
         if !refused.is_empty() {
             return Err(OnceError::Refused(refused));
         }
+        let unrendered = agent.unrendered_required();
+        if !unrendered.is_empty() {
+            return Err(OnceError::Unrendered(unrendered));
+        }
         let wake = agent.next_wake(Instant::now()).min(deadline);
         if Instant::now() >= deadline {
             return Err(OnceError::TimedOut(wait));
@@ -64,19 +72,47 @@ pub async fn once(agent: &mut Agent, wait: Duration) -> Result<(), OnceError> {
 /// this, however far apart the rounds are.
 pub const RELOAD_CHECK: Duration = Duration::from_secs(5);
 
-/// The config file's contents now, through a symlink (a ConfigMap's
-/// `..data` swap included); `None` while it can't be read. The contents,
-/// not the file's times or size: an edit that keeps those is a change too.
+/// A file's contents now, through a symlink (a ConfigMap's `..data` swap
+/// included); `None` while it can't be read. The contents, not the file's
+/// times or size: an edit that keeps those is a change too.
 fn contents(path: &Path) -> Option<Vec<u8>> {
     std::fs::read(path).ok()
 }
 
-/// When `run` reloads the config: its file changed (looked at every
-/// [`RELOAD_CHECK`]), or, on Unix, at SIGHUP ([`Reloading::on_hangup`]).
+/// What a reload depends on: the config file, and every template `source`
+/// it names (as its text names them, even when it doesn't load).
+#[derive(PartialEq, Eq)]
+struct Snapshot {
+    config: Option<Vec<u8>>,
+    sources: Vec<(PathBuf, Option<Vec<u8>>)>,
+}
+
+impl Snapshot {
+    fn take(path: &Path) -> Self {
+        let config = contents(path);
+        let sources = config
+            .as_deref()
+            .and_then(|text| std::str::from_utf8(text).ok())
+            .map(crate::config::sources)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|source| {
+                // Bounded: a source grown huge is a change, never read whole.
+                let contents = crate::config::read_source(&source).ok();
+                (source, contents)
+            })
+            .collect();
+        Self { config, sources }
+    }
+}
+
+/// When `run` reloads the config: its file or a template `source` it
+/// names changed (looked at every [`RELOAD_CHECK`]), or, on Unix, at
+/// SIGHUP ([`Reloading::on_hangup`]).
 pub struct Reloading {
     path: PathBuf,
-    /// The file as it was last loaded (or found not to load).
-    contents: Option<Vec<u8>>,
+    /// The files as they were last loaded (or found not to load).
+    snapshot: Snapshot,
     every: Duration,
     /// Kept across waits (a wait is dropped whenever something else
     /// happens first), so a busy watch stream can't keep putting it off.
@@ -86,12 +122,13 @@ pub struct Reloading {
 }
 
 impl Reloading {
-    /// Watches the config file at `path`, as it is now: read before the
-    /// config is loaded from it, so an edit in between is a change.
+    /// Watches the config file at `path` and its template sources, as they
+    /// are now: read before the config is loaded from them, so an edit in
+    /// between is a change.
     pub fn new(path: &Path) -> Self {
         Self {
             path: path.to_owned(),
-            contents: contents(path),
+            snapshot: Snapshot::take(path),
             every: RELOAD_CHECK,
             ticks: None,
             #[cfg(unix)]
@@ -116,8 +153,9 @@ impl Reloading {
         Ok(())
     }
 
-    /// Resolves when a reload is asked for: the file's contents changed, or
-    /// SIGHUP. What's compared is what [`Reloading::reload`] loads.
+    /// Resolves when a reload is asked for: the config file or a template
+    /// source changed, or SIGHUP. What's compared is what
+    /// [`Reloading::reload`] loads.
     async fn asked(&mut self) {
         let every = self.every;
         let ticks = self.ticks.get_or_insert_with(|| {
@@ -139,7 +177,7 @@ impl Reloading {
             let hangup = std::future::pending::<()>();
             tokio::select! {
                 _ = ticks.tick() => {
-                    if contents(&self.path) != self.contents {
+                    if Snapshot::take(&self.path) != self.snapshot {
                         return;
                     }
                 }
@@ -156,14 +194,21 @@ impl Reloading {
     /// force (logged, counted); the next change tries again. Whether it was
     /// applied.
     fn reload(&mut self, agent: &mut Agent, watching: &mut Watching) -> bool {
-        let read = contents(&self.path);
-        let loaded = match &read {
+        let snapshot = Snapshot::take(&self.path);
+        // The sources' bytes as compared, so a source changed back and forth
+        // during the load can't leave a failed load looking current.
+        let read = |path: &Path| match snapshot.sources.iter().find(|(source, _)| source == path) {
+            Some((_, Some(bytes))) => Ok(bytes.clone()),
+            Some((_, None)) => Err(std::io::Error::other("can't be read")),
+            None => crate::config::read_source(path),
+        };
+        let loaded = match &snapshot.config {
             Some(text) => std::str::from_utf8(text)
                 .map_err(|_| "not UTF-8".to_owned())
-                .and_then(|text| Config::parse(text).map_err(|e| error_chain(&e))),
+                .and_then(|text| Config::parse_with(text, &read).map_err(|e| error_chain(&e))),
             None => Config::load(&self.path).map_err(|e| error_chain(&e)),
         };
-        self.contents = read;
+        self.snapshot = snapshot;
         let applied = match loaded {
             Err(error) => {
                 tracing::error!(
