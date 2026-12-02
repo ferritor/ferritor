@@ -13,9 +13,10 @@
 //! - authoritative refusals per identity and path (and per token), with
 //!   the agent's backoff: from `refusal_backoff`, doubling to ten times it,
 //!   during which the kubelet's retries are answered from memory;
-//! - each volume's delivered values, for `onRevoked = "keep"` and for the
-//!   files a refresh doesn't read again, until the volume hasn't been seen
-//!   for `forget_volumes_after` (the driver never says a volume is gone).
+//! - each volume's delivered values (its templates' inputs and rendered
+//!   files included), for `onRevoked = "keep"` and for the files a refresh
+//!   doesn't read again, until the volume hasn't been seen for
+//!   `forget_volumes_after` (the driver never says a volume is gone).
 //!
 //! Every decision is taken against the `now` given to [`Provider::mount_at`],
 //! so the tests can run backoffs without waiting.
@@ -37,10 +38,11 @@ use zeroize::Zeroizing;
 
 use super::config::ProviderConfig;
 use super::proto;
-use super::request::{self, Source, Volume};
+use super::request::{self, Source, Volume, VolumeTemplate};
 use crate::agent::{Refusal, Revoked, classify, error_chain};
 use crate::config::OnRevoked;
 use crate::metrics::{self, call_result};
+use crate::template;
 
 /// The most a listing page holds (the server's maximum).
 const PAGE_SIZE: u32 = 1000;
@@ -106,7 +108,47 @@ type Listing = Vec<(SecretPath, u32)>;
 struct VolumeState {
     identity: String,
     delivered: BTreeMap<SecretPath, (String, Read)>,
+    /// Its templates' inputs that aren't files of it, by path.
+    inputs: BTreeMap<SecretPath, Read>,
+    /// Its templates' files, by file name.
+    rendered: BTreeMap<String, Rendered>,
     seen: Instant,
+}
+
+/// A template rendered: its object version (a hash of the template and its
+/// inputs' paths and versions, never a value) and its contents.
+#[derive(Clone)]
+struct Rendered {
+    version: String,
+    contents: Arc<Zeroizing<Vec<u8>>>,
+}
+
+/// A volume's files: its secrets' (by path) and its templates'.
+#[derive(Default)]
+struct VolumeFiles {
+    files: BTreeMap<SecretPath, (String, Read)>,
+    inputs: BTreeMap<SecretPath, Read>,
+    rendered: BTreeMap<String, Rendered>,
+}
+
+/// The id of a template's file among the volume's object versions: never a
+/// secret path's (a path has no `:`).
+fn template_id(file: &str) -> String {
+    format!("template:{file}")
+}
+
+/// A template's object version: its text and its inputs' paths and
+/// versions, hashed.
+fn template_version(template: &VolumeTemplate, inputs: &[(&SecretPath, u32)]) -> String {
+    let mut hash = Sha256::new();
+    hash.update(template.digest);
+    for (path, version) in inputs {
+        hash.update(path.as_str().as_bytes());
+        hash.update([0]);
+        hash.update(version.to_be_bytes());
+    }
+    let digest = hash.finalize();
+    digest.iter().take(16).map(|b| format!("{b:02x}")).collect()
 }
 
 /// A read or a listing, shared within its identity: valid for
@@ -157,7 +199,9 @@ struct State {
     watches: HashMap<String, IdentityWatch>,
     next_generation: u64,
     /// By identity and path (a listing's: its prefix).
-    refusals: HashMap<(String, SecretPath), Refused>,
+    /// By identity, path and kind: a read refused and a listing of the
+    /// same path refused are two refusals, each with its own backoff.
+    refusals: HashMap<(String, SecretPath, Fetch), Refused>,
     volumes: HashMap<String, VolumeState>,
 }
 
@@ -194,10 +238,25 @@ pub struct Provider {
     /// One exchange at a time per token: a pod's volumes mount together,
     /// with the same token, and must not each exchange it.
     exchanging: Mutex<HashMap<TokenHash, Arc<tokio::sync::Mutex<()>>>>,
+    /// One read (and one listing) at a time per identity and path: the
+    /// volumes of a pod, and a rollout's pods, mount together, and each
+    /// asking the server about a denied path would spend a denial of the
+    /// identity's budget. The next one waits, then answers from memory.
+    fetching: Mutex<HashMap<(String, SecretPath, Fetch), Turn>>,
     /// Observed from `state` at each collection. Dropping them doesn't
     /// unregister their callbacks: those hold only a `Weak` of the state,
     /// so once the provider is gone they observe nothing.
     _gauges: Vec<opentelemetry::metrics::ObservableGauge<u64>>,
+}
+
+/// One identity's turn at fetching one path ([`Provider::fetching`]).
+type Turn = Arc<tokio::sync::Mutex<()>>;
+
+/// What [`Provider::fetching`] holds a turn for.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Fetch {
+    Read,
+    Listing,
 }
 
 /// What reading one secret gave.
@@ -263,6 +322,7 @@ impl Provider {
             _gauges: observe(Arc::downgrade(&state)),
             state,
             exchanging: Mutex::new(HashMap::new()),
+            fetching: Mutex::new(HashMap::new()),
         }
     }
 
@@ -323,7 +383,7 @@ impl Provider {
         // needs every permission it names, and asking for one more than
         // the reads have would cost a denial and end the identity's stream.
         if self.config.watch && !matches!(mounted, Err(Failed::Transient(_))) {
-            self.keep_watching(&identity, &client, &volume.source);
+            self.keep_watching(&identity, &client, volume);
         }
         mounted
     }
@@ -336,12 +396,24 @@ impl Provider {
         client: &mut Client,
         now: Instant,
     ) -> Result<proto::MountResponse, Failed> {
-        let kept: BTreeMap<SecretPath, (String, Read)> = self
+        // Kept only for the identity that was given them: a token that maps
+        // elsewhere now starts the volume afresh.
+        let kept_volume = self
             .state()
             .volumes
             .get(&volume.target)
-            .map(|v| v.delivered.clone())
+            .filter(|v| v.identity == identity)
+            .map(|v| VolumeFiles {
+                files: v.delivered.clone(),
+                inputs: v.inputs.clone(),
+                rendered: v.rendered.clone(),
+            })
             .unwrap_or_default();
+        let kept = &kept_volume.files;
+        // A first mount can't be complete with anything refused: the pod
+        // waits.
+        let first = kept.is_empty() && kept_volume.rendered.is_empty();
+        let template_files: Vec<&str> = volume.templates.iter().map(|t| t.file.as_str()).collect();
         // (path, file, the version a listing showed)
         let wanted: Vec<(SecretPath, String, Option<u32>)> = match &volume.source {
             Source::Objects(objects) => objects
@@ -357,6 +429,20 @@ impl Provider {
                         let mut wanted = Vec::with_capacity(listing.len());
                         for (path, version) in listing {
                             match request::file_below(prefix, &path) {
+                                // A template's file is the volume's own
+                                // config: the secret yields to it.
+                                Some(file)
+                                    if template_files.iter().any(|t| {
+                                        request::conflict(&[t, file.as_str()]).is_some()
+                                    }) =>
+                                {
+                                    tracing::warn!(
+                                        pod = volume.pod,
+                                        path = %path,
+                                        "skipped: a template's file has its name (or is its \
+                                         directory); rename one"
+                                    );
+                                }
                                 Some(file) => wanted.push((path, file, Some(version))),
                                 None => tracing::warn!(
                                     pod = volume.pod,
@@ -366,8 +452,8 @@ impl Provider {
                                 ),
                             }
                         }
-                        let wanted = without_conflicts(wanted, &kept, &volume.pod);
-                        if wanted.is_empty() {
+                        let wanted = without_conflicts(wanted, kept, &volume.pod);
+                        if wanted.is_empty() && volume.templates.is_empty() {
                             // The driver writes nothing for no files, and
                             // treats a missing version list as an error.
                             return Err(Failed::Refused(format!(
@@ -380,7 +466,7 @@ impl Provider {
                         return match (volume.on_revoked, kept.is_empty()) {
                             (OnRevoked::Keep, false) => {
                                 tracing::warn!(pod = volume.pod, prefix = %prefix, refused = ?kind, "listing refused; keeping the files delivered");
-                                Ok(self.respond(identity, volume, kept, now))
+                                Ok(self.respond(identity, volume, kept_volume, now))
                             }
                             _ => Err(Failed::Refused(message)),
                         };
@@ -412,7 +498,7 @@ impl Provider {
                     }
                     // A first mount can't be complete without it: the pod
                     // waits (the kubelet's retries answered from memory).
-                    (_, None) if kept.is_empty() => {
+                    (_, None) if first => {
                         return Err(Failed::Refused(message));
                     }
                     _ => {
@@ -421,15 +507,142 @@ impl Provider {
                 },
             }
         }
-        if files.is_empty() {
+        let (inputs, rendered) = self
+            .render_templates(identity, volume, &files, &kept_volume, first, client, now)
+            .await?;
+        if files.is_empty() && rendered.is_empty() {
             return Err(Failed::Refused(
                 "every secret of the volume is refused: the driver can't empty a volume, so \
                  it stays as it is"
                     .to_owned(),
             ));
         }
+        let files = VolumeFiles {
+            files,
+            inputs,
+            rendered,
+        };
         check_files(&files, self.config.max_volume_bytes)?;
         Ok(self.respond(identity, volume, files, now))
+    }
+
+    /// The volume's templates, rendered from its files' values and the
+    /// other inputs read (as the pod's identity, like every object): with
+    /// `onRevoked = "keep"` a refused input's last value, and a template a
+    /// filter refuses its last rendering; otherwise left out. A first mount
+    /// with an input refused, or a template its filter refuses, fails.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "one call site, the mount's state"
+    )]
+    async fn render_templates(
+        &self,
+        identity: &str,
+        volume: &Volume,
+        files: &BTreeMap<SecretPath, (String, Read)>,
+        kept: &VolumeFiles,
+        first: bool,
+        client: &mut Client,
+        now: Instant,
+    ) -> Result<(BTreeMap<SecretPath, Read>, BTreeMap<String, Rendered>), Failed> {
+        let mut inputs = BTreeMap::new();
+        let mut rendered = BTreeMap::new();
+        if volume.templates.is_empty() {
+            return Ok((inputs, rendered));
+        }
+        let paths: BTreeSet<&SecretPath> = volume
+            .templates
+            .iter()
+            .flat_map(|t| t.template.paths())
+            .collect();
+        for path in paths {
+            if files.contains_key(path) {
+                continue;
+            }
+            let kept_here = kept
+                .inputs
+                .get(path)
+                .or_else(|| kept.files.get(path).map(|(_, read)| read))
+                .cloned();
+            match self.read(identity, path, None, client, now).await? {
+                Outcome::Read(read) => {
+                    inputs.insert(path.clone(), read);
+                }
+                Outcome::Refused(kind, message) => match (volume.on_revoked, kept_here) {
+                    (OnRevoked::Keep, Some(read)) => {
+                        tracing::warn!(pod = volume.pod, path = %path, refused = ?kind, "refused; keeping the value delivered");
+                        inputs.insert(path.clone(), read);
+                    }
+                    _ if first => return Err(Failed::Refused(message)),
+                    _ => {
+                        tracing::warn!(pod = volume.pod, path = %path, refused = ?kind, "refused; the templates using it go");
+                    }
+                },
+            }
+        }
+        let value = |path: &SecretPath| {
+            files
+                .get(path)
+                .map(|(_, read)| read)
+                .or_else(|| inputs.get(path))
+        };
+        // The volume's limit, left after its secrets' files: each rendering
+        // is refused before it's made if it wouldn't fit.
+        let mut budget = self
+            .config
+            .max_volume_bytes
+            .saturating_sub(files.values().map(|(_, read)| read.value.len()).sum());
+        for template in &volume.templates {
+            let versions: Option<Vec<(&SecretPath, u32)>> = template
+                .template
+                .paths()
+                .into_iter()
+                .map(|path| value(path).map(|read| (path, read.version)))
+                .collect();
+            let Some(versions) = versions else {
+                // An input refused and nothing of it kept.
+                continue;
+            };
+            match template
+                .template
+                .render_within(|path| value(path).map(|read| read.value.as_slice()), budget)
+            {
+                Err(template::RenderError::TooLarge { .. }) => {
+                    return Err(Failed::Invalid(format!(
+                        "template {}: the volume's files would be over max_volume_bytes ({}): \
+                         split it into volumes of their own",
+                        template.file, self.config.max_volume_bytes
+                    )));
+                }
+                Ok(contents) => {
+                    budget = budget.saturating_sub(contents.len());
+                    rendered.insert(
+                        template.file.clone(),
+                        Rendered {
+                            version: template_version(template, &versions),
+                            contents: Arc::new(contents),
+                        },
+                    );
+                }
+                Err(error) => {
+                    let message = format!("template {}: {error}", template.file);
+                    match (volume.on_revoked, kept.rendered.get(&template.file)) {
+                        _ if first => return Err(Failed::Refused(message)),
+                        (OnRevoked::Keep, Some(last)) => {
+                            budget = budget.saturating_sub(last.contents.len());
+                            tracing::warn!(
+                                pod = volume.pod,
+                                error = message,
+                                "keeping the template as last rendered"
+                            );
+                            rendered.insert(template.file.clone(), last.clone());
+                        }
+                        _ => tracing::warn!(pod = volume.pod, error = message, "its file goes"),
+                    }
+                }
+            }
+        }
+        Ok((inputs, rendered))
     }
 
     /// Records `files` as the volume's, and builds the response.
@@ -437,32 +650,51 @@ impl Provider {
         &self,
         identity: &str,
         volume: &Volume,
-        files: BTreeMap<SecretPath, (String, Read)>,
+        files: VolumeFiles,
         now: Instant,
     ) -> proto::MountResponse {
+        let mode = i32::try_from(volume.mode).unwrap_or(0o644);
         let response = proto::MountResponse {
             object_version: files
+                .files
                 .iter()
                 .map(|(path, (_, read))| proto::ObjectVersion {
                     id: path.as_str().to_owned(),
                     version: read.version.to_string(),
                 })
+                .chain(
+                    files
+                        .rendered
+                        .iter()
+                        .map(|(file, rendered)| proto::ObjectVersion {
+                            id: template_id(file),
+                            version: rendered.version.clone(),
+                        }),
+                )
                 .collect(),
             error: None,
             files: files
+                .files
                 .values()
                 .map(|(file, read)| proto::File {
                     path: file.clone(),
-                    mode: i32::try_from(volume.mode).unwrap_or(0o644),
+                    mode,
                     contents: read.value.to_vec(),
                 })
+                .chain(files.rendered.iter().map(|(file, rendered)| proto::File {
+                    path: file.clone(),
+                    mode,
+                    contents: rendered.contents.to_vec(),
+                }))
                 .collect(),
         };
         self.state().volumes.insert(
             volume.target.clone(),
             VolumeState {
                 identity: identity.to_owned(),
-                delivered: files,
+                delivered: files.files,
+                inputs: files.inputs,
+                rendered: files.rendered,
                 seen: now,
             },
         );
@@ -659,26 +891,38 @@ impl Provider {
     /// Keeps a watch stream open for `identity` covering `source` (with
     /// what it already covers): opened, or opened again wider, on
     /// `client`, when it doesn't. Its changes drop what they make stale.
-    fn keep_watching(&self, identity: &str, client: &Client, source: &Source) {
+    fn keep_watching(&self, identity: &str, client: &Client, volume: &Volume) {
         let mut state = self.state();
-        // Not what's refused: a watch needs every permission it names.
-        let refused = |item: &SecretPath| {
+        // Not what's refused: a watch needs every permission it names
+        // (`read` on a path, `list` on a prefix).
+        let refused = |item: &SecretPath, fetch: Fetch| {
             state
                 .refusals
-                .contains_key(&(identity.to_owned(), item.clone()))
+                .contains_key(&(identity.to_owned(), item.clone(), fetch))
         };
-        let (needs_path, needs_prefix): (Vec<SecretPath>, Vec<SecretPath>) = match source {
+        let (mut needs_path, needs_prefix): (Vec<SecretPath>, Vec<SecretPath>) = match &volume
+            .source
+        {
             Source::Objects(objects) => (
                 objects
                     .iter()
                     .map(|o| o.path.clone())
-                    .filter(|p| !refused(p))
+                    .filter(|p| !refused(p, Fetch::Read))
                     .collect(),
                 Vec::new(),
             ),
-            Source::Prefix(prefix) if refused(prefix) => (Vec::new(), Vec::new()),
+            Source::Prefix(prefix) if refused(prefix, Fetch::Listing) => (Vec::new(), Vec::new()),
             Source::Prefix(prefix) => (Vec::new(), vec![prefix.clone()]),
         };
+        // The templates' inputs a prefix watched doesn't cover.
+        for path in volume.templates.iter().flat_map(|t| t.template.paths()) {
+            if !refused(path, Fetch::Read)
+                && !needs_prefix.iter().any(|prefix| path.is_under(prefix))
+                && !needs_path.contains(path)
+            {
+                needs_path.push(path.clone());
+            }
+        }
         if needs_path.is_empty() && needs_prefix.is_empty() {
             return;
         }
@@ -746,10 +990,28 @@ impl Provider {
         client: &mut Client,
         now: Instant,
     ) -> Result<Result<Listing, (Revoked, String)>, Failed> {
+        let turn = self.turn(identity, prefix, Fetch::Listing);
+        let result = {
+            let _one_at_a_time = turn.lock().await;
+            self.listing_once(identity, prefix, client, now).await
+        };
+        self.turn_done(identity, prefix, Fetch::Listing, &turn);
+        result
+    }
+
+    /// [`Provider::listing`], once its turn has come.
+    async fn listing_once(
+        &self,
+        identity: &str,
+        prefix: &SecretPath,
+        client: &mut Client,
+        now: Instant,
+    ) -> Result<Result<Listing, (Revoked, String)>, Failed> {
         let key = (identity.to_owned(), prefix.clone());
+        let refusal = (identity.to_owned(), prefix.clone(), Fetch::Listing);
         let previous = {
             let state = self.state();
-            if let Some(refused) = state.refusals.get(&key)
+            if let Some(refused) = state.refusals.get(&refusal)
                 && now < refused.next_try
             {
                 metrics::provider().answered_from_memory("refusal");
@@ -768,7 +1030,7 @@ impl Provider {
                 metrics::provider().answered_from_memory("listing");
                 return Ok(Ok(cached.value.clone()));
             }
-            state.refusals.get(&key).cloned()
+            state.refusals.get(&refusal).cloned()
         };
         let watched = self.watch_mark(identity, prefix);
         let mut listing = Vec::new();
@@ -794,7 +1056,7 @@ impl Provider {
                         Refusal::Authoritative(kind) => {
                             let message = format!("listing {prefix}: {e}");
                             self.state().refusals.insert(
-                                key,
+                                refusal,
                                 Refused::next(
                                     previous.as_ref(),
                                     kind,
@@ -823,7 +1085,7 @@ impl Provider {
             token = page.next_page_token;
         }
         let mut state = self.state();
-        state.refusals.remove(&key);
+        state.refusals.remove(&refusal);
         let watch = still_marked(&state, identity, watched);
         if !self.config.share_reads.is_zero() || watch.is_some() {
             state.listings.insert(
@@ -848,10 +1110,49 @@ impl Provider {
         client: &mut Client,
         now: Instant,
     ) -> Result<Outcome, Failed> {
+        let turn = self.turn(identity, path, Fetch::Read);
+        let result = {
+            let _one_at_a_time = turn.lock().await;
+            self.read_once(identity, path, listed, client, now).await
+        };
+        self.turn_done(identity, path, Fetch::Read, &turn);
+        result
+    }
+
+    /// The lock `identity`'s `fetch` of `path` takes its turn with.
+    fn turn(&self, identity: &str, path: &SecretPath, fetch: Fetch) -> Turn {
+        Arc::clone(
+            self.fetching
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .entry((identity.to_owned(), path.clone(), fetch))
+                .or_default(),
+        )
+    }
+
+    /// The last waiter takes the turn's entry away.
+    fn turn_done(&self, identity: &str, path: &SecretPath, fetch: Fetch, turn: &Turn) {
+        let mut fetching = self.fetching.lock().unwrap_or_else(PoisonError::into_inner);
+        if Arc::strong_count(turn) <= 2 {
+            fetching.remove(&(identity.to_owned(), path.clone(), fetch));
+        }
+    }
+
+    /// [`Provider::read`], once its turn has come: from memory if a read or
+    /// a refusal there still answers it.
+    async fn read_once(
+        &self,
+        identity: &str,
+        path: &SecretPath,
+        listed: Option<u32>,
+        client: &mut Client,
+        now: Instant,
+    ) -> Result<Outcome, Failed> {
         let key = (identity.to_owned(), path.clone());
+        let refusal = (identity.to_owned(), path.clone(), Fetch::Read);
         let previous = {
             let state = self.state();
-            if let Some(refused) = state.refusals.get(&key)
+            if let Some(refused) = state.refusals.get(&refusal)
                 && now < refused.next_try
             {
                 metrics::provider().answered_from_memory("refusal");
@@ -864,7 +1165,7 @@ impl Provider {
                 metrics::provider().answered_from_memory("read");
                 return Ok(Outcome::Read(cached.value.clone()));
             }
-            state.refusals.get(&key).cloned()
+            state.refusals.get(&refusal).cloned()
         };
         let watched = self.watch_mark(identity, path);
         let reply = answer(
@@ -886,7 +1187,7 @@ impl Provider {
                     value: Arc::new(Zeroizing::new(secret.value)),
                 };
                 let mut state = self.state();
-                if state.refusals.remove(&key).is_some() {
+                if state.refusals.remove(&refusal).is_some() {
                     tracing::info!(identity, path = %path, "readable again");
                 }
                 let watch = still_marked(&state, identity, watched);
@@ -906,7 +1207,7 @@ impl Provider {
                 Refusal::Authoritative(kind) => {
                     let message = format!("{path}: {e}");
                     self.state().refusals.insert(
-                        key,
+                        refusal,
                         Refused::next(
                             previous.as_ref(),
                             kind,
@@ -1086,8 +1387,13 @@ fn without_conflicts(
 
 /// The set as the driver will write it: no file that's also a directory
 /// (`a` and `a/b`), and not larger than `max` bytes.
-fn check_files(files: &BTreeMap<SecretPath, (String, Read)>, max: usize) -> Result<(), Failed> {
-    let names: Vec<&str> = files.values().map(|(file, _)| file.as_str()).collect();
+fn check_files(files: &VolumeFiles, max: usize) -> Result<(), Failed> {
+    let names: Vec<&str> = files
+        .files
+        .values()
+        .map(|(file, _)| file.as_str())
+        .chain(files.rendered.keys().map(String::as_str))
+        .collect();
     for name in &names {
         if names.iter().any(|other| {
             other
@@ -1099,7 +1405,12 @@ fn check_files(files: &BTreeMap<SecretPath, (String, Read)>, max: usize) -> Resu
             )));
         }
     }
-    let total: usize = files.values().map(|(_, read)| read.value.len()).sum();
+    let total: usize = files
+        .files
+        .values()
+        .map(|(_, read)| read.value.len())
+        .chain(files.rendered.values().map(|r| r.contents.len()))
+        .sum();
     if total > max {
         return Err(Failed::Invalid(format!(
             "the volume's files total {total} bytes, over max_volume_bytes ({max}): split it \

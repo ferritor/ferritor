@@ -14,6 +14,7 @@
 pub mod config;
 pub mod provider;
 mod request;
+pub mod yaml;
 
 /// The driver's provider API (`proto/v1alpha1/service.proto`, vendored).
 #[expect(clippy::allow_attributes, reason = "generated code")]

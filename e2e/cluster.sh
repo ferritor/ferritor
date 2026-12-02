@@ -393,25 +393,67 @@ spec:
   provider: ferritor
   parameters:
     objects: '[{"path": "billing/secret/x"}]'
+---
+apiVersion: secrets-store.csi.x-k8s.io/v1
+kind: SecretProviderClass
+metadata: {name: denied-template, namespace: billing}
+spec:
+  provider: ferritor
+  parameters:
+    templates: |
+      - file: x.env
+        content: |
+          X={{ secret billing/secret/x | dotenv }}
 EOF
+# A template beside YAML objects (YAML through the real driver); its key
+# is an argument, so a check can edit it.
+templated() { # templated <key>
+  kubectl apply -f - >/dev/null <<EOF
+apiVersion: secrets-store.csi.x-k8s.io/v1
+kind: SecretProviderClass
+metadata: {name: templated, namespace: billing}
+spec:
+  provider: ferritor
+  parameters:
+    objects: |
+      - path: billing/shared/redis-password
+        file: redis
+    templates: |
+      - file: app.env
+        content: |
+          $1={{ secret billing/api/db-password | dotenv }}
+          REDIS_URL=redis://:{{ secret billing/shared/redis-password | url }}@redis
+EOF
+}
+templated DB_PASSWORD
 
-log "check: a pod mounts a prefix and an objects volume, read by a non-root user"
-pod api prefix objects
+log "check: a pod mounts a prefix, an objects and a templated volume, read by a non-root user"
+pod api prefix objects templated
 kubectl -n billing wait --for=condition=Ready pod/api --timeout=180s >/dev/null ||
   fail "pod api isn't ready"
 is api /var/prefix/db-password foo || fail "prefix: db-password isn't foo"
 is api /var/prefix/tls/cert pem-v1 || fail "prefix: tls/cert (a subdirectory) isn't pem-v1"
 is api /var/objects/db-password foo || fail "objects: db-password isn't foo"
 is api /var/objects/redis bar || fail "objects: redis (a file named by the class) isn't bar"
+is api /var/templated/redis bar || fail "templated: redis (YAML objects) isn't bar"
+is api /var/templated/app.env $'DB_PASSWORD="foo"\nREDIS_URL=redis://:bar@redis' ||
+  fail "templated: app.env isn't rendered: $(read_file api /var/templated/app.env)"
 
 log "check: a new version and a new secret arrive at a refresh"
 put billing/api/db-password foo-v2
 put billing/api/new-one fresh
 wait_for 300 "the new version in the volume" is api /var/prefix/db-password foo-v2
 wait_for 60 "the new secret in the volume" is api /var/prefix/new-one fresh
+wait_for 120 "the template rendered again with the new version" \
+  is api /var/templated/app.env $'DB_PASSWORD="foo-v2"\nREDIS_URL=redis://:bar@redis'
 
-log "check: a denied path keeps its pod waiting, the server asked once"
-pod denied denied
+log "check: an edited template reaches the pod"
+templated PASSWORD
+wait_for 300 "the edited template in the volume" \
+  is api /var/templated/app.env $'PASSWORD="foo-v2"\nREDIS_URL=redis://:bar@redis'
+
+log "check: a denied path (an object's, a template's input) keeps its pod waiting, the server asked once"
+pod denied denied denied-template
 sleep 45
 [ "$(phase denied)" = Pending ] || fail "pod denied is $(phase denied), not waiting"
 kubectl -n billing get events --field-selector involvedObject.name=denied |
@@ -452,6 +494,8 @@ ferritor policy apply --prune -f revoked.toml >/dev/null
 wait_for 300 "a refresh refused, the value kept" sh -c \
   "kubectl -n ferritor-system logs ds/ferritor-csi-provider | grep -q 'keeping the value delivered pod=\"billing/api\"'"
 is api /var/objects/redis bar || fail "the revoked value went away under keep"
+is api /var/templated/app.env $'PASSWORD="foo-v2"\nREDIS_URL=redis://:bar@redis' ||
+  fail "the template lost its revoked input under keep"
 
 log "check: the exchange takes ferritor tokens only, any service account's own"
 exchange() { # exchange <token file>: as a workload, no client certificate

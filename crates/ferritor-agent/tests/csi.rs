@@ -784,6 +784,83 @@ async fn concurrent_mounts_with_one_token_exchange_it_once() {
     env.destroy().await.unwrap();
 }
 
+/// Concurrent first mounts of a denied path (a pod's volumes, a rollout's
+/// pods with tokens of their own) reach the server once: the others wait
+/// for that read and answer from the refusal it left. An allowed path is
+/// read once too.
+#[tokio::test]
+async fn concurrent_mounts_of_a_path_read_it_once() {
+    let env = Env::new().await.unwrap();
+    env.grants.allow(API, Action::Read, "billing/api");
+    env.put("billing/api/db-password", "foo").await.unwrap();
+    env.put("billing/secret/x", "nobody").await.unwrap();
+    let requests: Vec<MountRequest> = (0..4)
+        .flat_map(|i| {
+            let token = env.token("billing", "api").unwrap();
+            let mut denied = env
+                .request(
+                    &format!("api-{i}"),
+                    &token,
+                    &[("objects", "- path: billing/secret/x")],
+                )
+                .unwrap();
+            denied.target_path.push_str("-denied");
+            [
+                denied,
+                env.request(
+                    &format!("api-{i}"),
+                    &token,
+                    &[("objects", "- path: billing/api/db-password")],
+                )
+                .unwrap(),
+            ]
+        })
+        .collect();
+    let now = Instant::now();
+    let results = futures_join_all(requests.iter().map(|r| env.provider.mount_at(r, now))).await;
+    for (request, result) in requests.iter().zip(results) {
+        if request.target_path.ends_with("-denied") {
+            assert_eq!(result.unwrap_err().code(), Code::PermissionDenied);
+        } else {
+            result.unwrap();
+        }
+    }
+    assert_eq!(env.decisions(API, "read"), 2, "one read per path");
+    env.destroy().await.unwrap();
+}
+
+/// Awaits every future, concurrently (no futures crate here).
+async fn futures_join_all<F: std::future::Future>(
+    futures: impl Iterator<Item = F>,
+) -> Vec<F::Output> {
+    let handles: Vec<_> = futures.map(Box::pin).collect();
+    let mut outputs = Vec::with_capacity(handles.len());
+    let mut pending: Vec<_> = handles.into_iter().map(Some).collect();
+    let mut done: Vec<Option<F::Output>> = (0..pending.len()).map(|_| None).collect();
+    std::future::poll_fn(|cx| {
+        let mut all = true;
+        for (slot, out) in pending.iter_mut().zip(done.iter_mut()) {
+            if let Some(future) = slot {
+                match future.as_mut().poll(cx) {
+                    std::task::Poll::Ready(value) => {
+                        *out = Some(value);
+                        *slot = None;
+                    }
+                    std::task::Poll::Pending => all = false,
+                }
+            }
+        }
+        if all {
+            std::task::Poll::Ready(())
+        } else {
+            std::task::Poll::Pending
+        }
+    })
+    .await;
+    outputs.extend(done.into_iter().flatten());
+    outputs
+}
+
 /// With a watch stream per identity, a refresh with nothing changed asks
 /// the server nothing, however long since the last (the shared window is
 /// 30 s); a change drops what it makes stale, and the next refresh reads
@@ -937,5 +1014,352 @@ async fn a_denied_volume_leaves_the_identitys_watch_alone() {
         .count();
     assert_eq!(denials, 1);
     assert!(provider.watch_ready(API));
+    env.destroy().await.unwrap();
+}
+
+/// A template in a volume: one file rendered from its inputs (read as the
+/// pod's identity, one of them also a file of its own, read once), beside
+/// the objects; YAML lists, `objects` too. Its object version moves with
+/// an input's new version and with an edited template, nothing else.
+#[tokio::test]
+async fn a_template_renders_into_the_volume() {
+    let env = Env::new().await.unwrap();
+    env.grants.allow(API, Action::Read, "billing/api");
+    env.grants.allow(API, Action::Read, "billing/shared");
+    env.put("billing/api/db-password", "p@ss\"w").await.unwrap();
+    env.put("billing/shared/user", "api").await.unwrap();
+    let token = env.token("billing", "api").unwrap();
+    let objects = "- path: billing/api/db-password\n  file: db\n";
+    let templates = |key: &str| {
+        format!(
+            "- file: app.env\n  content: |\n    {key}={{{{ secret billing/shared/user | line }}}}\n    \
+             DB_PASSWORD={{{{ secret billing/api/db-password | dotenv }}}}\n"
+        )
+    };
+    let request = |templates: &str| {
+        env.request(
+            "api-1",
+            &token,
+            &[("objects", objects), ("templates", templates)],
+        )
+        .unwrap()
+    };
+    let t0 = Instant::now();
+    let mounted = env
+        .provider
+        .mount_at(&request(&templates("DB_USER")), t0)
+        .await
+        .unwrap();
+    assert_eq!(
+        files(&mounted),
+        [
+            ("db".to_owned(), "p@ss\"w".to_owned(), 0o644),
+            (
+                "app.env".to_owned(),
+                "DB_USER=api\nDB_PASSWORD=\"p@ss\\\"w\"\n".to_owned(),
+                0o644
+            ),
+        ]
+    );
+    assert_eq!(env.decisions(API, "read"), 2, "one read per path");
+    let version = |response: &MountResponse| {
+        versions(response)
+            .into_iter()
+            .find(|(id, _)| id == "template:app.env")
+            .map(|(_, v)| v)
+            .unwrap()
+    };
+    let v1 = version(&mounted);
+    assert!(!v1.contains("api") && !v1.contains("p@ss"), "{v1}");
+
+    let later = t0 + Duration::from_secs(120);
+    let same = env
+        .provider
+        .mount_at(&request(&templates("DB_USER")), later)
+        .await
+        .unwrap();
+    assert_eq!(version(&same), v1);
+
+    env.put("billing/shared/user", "api2").await.unwrap();
+    let later = later + Duration::from_secs(120);
+    let new_input = env
+        .provider
+        .mount_at(&request(&templates("DB_USER")), later)
+        .await
+        .unwrap();
+    assert_ne!(version(&new_input), v1);
+    assert!(files(&new_input)[1].1.starts_with("DB_USER=api2\n"));
+
+    let edited = env
+        .provider
+        .mount_at(&request(&templates("USER")), later)
+        .await
+        .unwrap();
+    assert_ne!(version(&edited), version(&new_input));
+    assert!(files(&edited)[1].1.starts_with("USER=api2\n"));
+    env.destroy().await.unwrap();
+}
+
+/// A volume of templates alone; a first mount with an input refused fails
+/// (the pod waits); a refresh follows `onRevoked`: `keep` renders with the
+/// input's last value, `remove` drops the template's file.
+#[tokio::test]
+async fn a_templates_refused_input_follows_on_revoked() {
+    let env = Env::new().await.unwrap();
+    env.grants.allow(API, Action::Read, "billing/api");
+    env.put("billing/api/a", "a1").await.unwrap();
+    env.put("billing/shared/b", "b1").await.unwrap();
+    let token = env.token("billing", "api").unwrap();
+    let templates = "- file: both\n  content: |\n    {{ secret billing/api/a | raw }}/{{ secret billing/shared/b | raw }}\n\
+                     - file: one\n  content: |\n    {{ secret billing/api/a | raw }}\n";
+    let keep = env
+        .request("keep", &token, &[("templates", templates)])
+        .unwrap();
+    let t0 = Instant::now();
+    let refused = env.provider.mount_at(&keep, t0).await.unwrap_err();
+    assert_eq!(refused.code(), Code::PermissionDenied);
+
+    env.grants.allow(API, Action::Read, "billing/shared");
+    let remove = env
+        .request(
+            "remove",
+            &token,
+            &[("templates", templates), ("onRevoked", "remove")],
+        )
+        .unwrap();
+    // Past the refusal's backoff.
+    let t1 = t0 + Duration::from_secs(3600);
+    for request in [&keep, &remove] {
+        let mounted = env.provider.mount_at(request, t1).await.unwrap();
+        assert_eq!(
+            files(&mounted),
+            [
+                ("both".to_owned(), "a1/b1\n".to_owned(), 0o644),
+                ("one".to_owned(), "a1\n".to_owned(), 0o644)
+            ]
+        );
+    }
+    env.grants.revoke(API, Action::Read, "billing/shared");
+    let t2 = t1 + Duration::from_secs(120);
+    let kept = env.provider.mount_at(&keep, t2).await.unwrap();
+    assert_eq!(files(&kept)[0].1, "a1/b1\n");
+    let removed = env.provider.mount_at(&remove, t2).await.unwrap();
+    assert_eq!(
+        files(&removed),
+        [("one".to_owned(), "a1\n".to_owned(), 0o644)]
+    );
+    env.destroy().await.unwrap();
+}
+
+/// A value a filter refuses: a first mount fails, saying which template and
+/// never the value; a refresh keeps the last rendering (`keep`).
+#[tokio::test]
+async fn a_template_a_filter_refuses_fails_the_first_mount() {
+    let env = Env::new().await.unwrap();
+    env.grants.allow(API, Action::Read, "billing/api");
+    env.put("billing/api/a", "two\nlines").await.unwrap();
+    let token = env.token("billing", "api").unwrap();
+    let templates = "- file: app.env\n  content: |\n    A={{ secret billing/api/a | line }}\n";
+    let request = env
+        .request("api-1", &token, &[("templates", templates)])
+        .unwrap();
+    let t0 = Instant::now();
+    let refused = env.provider.mount_at(&request, t0).await.unwrap_err();
+    assert!(
+        refused.message().contains("app.env"),
+        "{}",
+        refused.message()
+    );
+    assert!(
+        !refused.message().contains("lines"),
+        "{}",
+        refused.message()
+    );
+
+    env.put("billing/api/a", "one").await.unwrap();
+    let t1 = t0 + Duration::from_secs(120);
+    let mounted = env.provider.mount_at(&request, t1).await.unwrap();
+    assert_eq!(files(&mounted)[0].1, "A=one\n");
+    env.put("billing/api/a", "bad\nagain").await.unwrap();
+    let kept = env
+        .provider
+        .mount_at(&request, t1 + Duration::from_secs(120))
+        .await
+        .unwrap();
+    assert_eq!(files(&kept)[0].1, "A=one\n");
+    env.destroy().await.unwrap();
+}
+
+/// Below a prefix, a secret whose file a template names is skipped, never
+/// the volume: the template is the class's own.
+#[tokio::test]
+async fn a_template_takes_its_name_from_a_prefixs_secret() {
+    let env = Env::new().await.unwrap();
+    env.grants.allow(API, Action::Read, "billing/api");
+    env.grants.allow(API, Action::List, "billing/api");
+    env.put("billing/api/app.env", "secret file").await.unwrap();
+    env.put("billing/api/db", "d1").await.unwrap();
+    let token = env.token("billing", "api").unwrap();
+    let request = env
+        .request(
+            "api-1",
+            &token,
+            &[
+                ("prefix", "billing/api"),
+                (
+                    "templates",
+                    "- file: app.env\n  content: |\n    DB={{ secret billing/api/db | raw }}\n",
+                ),
+            ],
+        )
+        .unwrap();
+    let mounted = env
+        .provider
+        .mount_at(&request, Instant::now())
+        .await
+        .unwrap();
+    assert_eq!(
+        files(&mounted),
+        [
+            ("db".to_owned(), "d1".to_owned(), 0o644),
+            ("app.env".to_owned(), "DB=d1\n".to_owned(), 0o644)
+        ]
+    );
+    env.destroy().await.unwrap();
+}
+
+/// A read refused and a listing are kept apart: a denied read of a path
+/// (a template's input) never makes a listing of that path as a prefix look
+/// refused, nor the other way round.
+#[tokio::test]
+async fn a_refused_read_isnt_a_refused_listing() {
+    let env = Env::new().await.unwrap();
+    env.grants.allow(API, Action::List, "billing/api");
+    env.grants.allow(API, Action::Read, "billing/api/db");
+    env.put("billing/api", "the prefix's own").await.unwrap();
+    env.put("billing/api/db", "d1").await.unwrap();
+    let token = env.token("billing", "api").unwrap();
+    let reading = env
+        .request(
+            "reader",
+            &token,
+            &[(
+                "templates",
+                "- file: x\n  content: |\n    {{ secret billing/api | raw }}\n",
+            )],
+        )
+        .unwrap();
+    let now = Instant::now();
+    let refused = env.provider.mount_at(&reading, now).await.unwrap_err();
+    assert_eq!(refused.code(), Code::PermissionDenied);
+
+    let listing = env
+        .request("lister", &token, &[("prefix", "billing/api")])
+        .unwrap();
+    let mounted = env.provider.mount_at(&listing, now).await.unwrap();
+    assert_eq!(files(&mounted), [("db".to_owned(), "d1".to_owned(), 0o644)]);
+    env.destroy().await.unwrap();
+}
+
+/// What a volume kept is its identity's: the same volume asked for by a
+/// token that maps to another identity starts afresh, so `keep` never
+/// hands one identity's value to another.
+#[tokio::test]
+async fn a_volume_keeps_values_for_its_own_identity_only() {
+    let env = Env::new().await.unwrap();
+    env.grants.allow(API, Action::Read, "billing/shared");
+    env.put("billing/shared/x", "api's").await.unwrap();
+    let objects = "- path: billing/shared/x";
+    let api = env
+        .request(
+            "pod",
+            &env.token("billing", "api").unwrap(),
+            &[("objects", objects)],
+        )
+        .unwrap();
+    let worker = env
+        .request(
+            "pod",
+            &env.token("billing", "worker").unwrap(),
+            &[("objects", objects)],
+        )
+        .unwrap();
+    assert_eq!(api.target_path, worker.target_path);
+    let now = Instant::now();
+    env.provider.mount_at(&api, now).await.unwrap();
+    let refused = env.provider.mount_at(&worker, now).await.unwrap_err();
+    assert_eq!(refused.code(), Code::PermissionDenied);
+    env.destroy().await.unwrap();
+}
+
+/// Templates count toward `max_volume_bytes` as they render: one that
+/// wouldn't fit is refused before it's made, never rendered past the limit.
+#[tokio::test]
+async fn a_template_over_the_volume_limit_is_refused_before_rendering() {
+    let env = Env::new().await.unwrap();
+    env.grants.allow(API, Action::Read, "billing/api");
+    env.put("billing/api/big", &"x".repeat(1_000_000))
+        .await
+        .unwrap();
+    let token = env.token("billing", "api").unwrap();
+    let five = "{{ secret billing/api/big | raw }}".repeat(5);
+    let request = env
+        .request(
+            "api-1",
+            &token,
+            &[(
+                "templates",
+                &format!("- file: big\n  content: |\n    {five}\n"),
+            )],
+        )
+        .unwrap();
+    let refused = env
+        .provider
+        .mount_at(&request, Instant::now())
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code(), Code::InvalidArgument);
+    // Refused as the template rendered, not after (by the volume's check).
+    assert!(
+        refused.message().contains("template big:")
+            && refused.message().contains("max_volume_bytes"),
+        "{}",
+        refused.message()
+    );
+
+    // With files: what's left after them is the budget. Three of 1 MB and a
+    // template of 2 MB are over the 4 MiB a volume may hold.
+    for name in ["a", "b", "c"] {
+        env.put(&format!("billing/api/{name}"), &"y".repeat(1_000_000))
+            .await
+            .unwrap();
+    }
+    let two = "{{ secret billing/api/big | raw }}".repeat(2);
+    let request = env
+        .request(
+            "api-2",
+            &token,
+            &[
+                (
+                    "objects",
+                    "- path: billing/api/a\n- path: billing/api/b\n- path: billing/api/c",
+                ),
+                (
+                    "templates",
+                    &format!("- file: big\n  content: |\n    {two}\n"),
+                ),
+            ],
+        )
+        .unwrap();
+    let refused = env
+        .provider
+        .mount_at(&request, Instant::now())
+        .await
+        .unwrap_err();
+    assert!(
+        refused.message().contains("template big:"),
+        "{}",
+        refused.message()
+    );
     env.destroy().await.unwrap();
 }

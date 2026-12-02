@@ -1432,6 +1432,7 @@ dependencies = [
  "tracing-subscriber",
  "windows-service",
  "x509-parser",
+ "yaml-rust2",
  "zeroize",
 ]
 

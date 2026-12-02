@@ -58,10 +58,17 @@ spec:
   provider: ferritor
   parameters:
     prefix: "billing/api"          # every secret below it, a file each
-    # or, instead of prefix, exactly these (a JSON list):
+    # or, instead of prefix, exactly these (a YAML list; JSON works too):
     # objects: |
-    #   [{"path": "billing/api/db-password"},
-    #    {"path": "billing/shared/redis-password", "file": "redis-password"}]
+    #   - path: billing/api/db-password
+    #   - path: billing/shared/redis-password
+    #     file: redis-password
+    # and, with either or alone, files rendered from several secrets:
+    # templates: |
+    #   - file: app.env
+    #     content: |
+    #       DB_USER=api
+    #       DB_PASSWORD={{ secret billing/api/db-password | dotenv }}
     # onRevoked: "keep"            # or "remove" (below)
     # filePermission: "0440"       # default: the driver's (0644)
 ---
@@ -84,13 +91,39 @@ containers:
 | Parameter | Default | |
 |---|---|---|
 | `prefix` | | every live secret below it; the file is the path below the prefix (`billing/api/tls/cert` → `tls/cert`, a subdirectory). Needs `list` on the prefix and `read` |
-| `objects` | | instead of `prefix`: a JSON list of `{"path": …, "file": …}`; `file` defaults to the path's last segment; two objects naming one file are refused. Needs `read` only |
+| `objects` | | instead of `prefix`: a list of `path` and `file` (YAML, or JSON as before); `file` defaults to the path's last segment; two objects naming one file are refused. Needs `read` only |
+| `templates` | | a list of `file` and `content` (below), with `prefix`, `objects` or alone. Its inputs need `read` |
 | `onRevoked` | `keep` | a secret refused for good after it was delivered: `keep` its last value, or `remove` its file |
 | `filePermission` | the driver's, `0644` | every file's mode, octal. A stricter one only if the files' owner or group is the pod's: the driver writes them as root, and applies the pod's `fsGroup` only if its `CSIDriver` says so |
 
 Anything else is refused, as is a parameter misspelled; so are objects
-naming a file starting with `..` (the driver's own names), or one file
-that would also be another's directory (`a` and `a/b`).
+and templates naming a file starting with `..` (the driver's own names),
+two naming one file, or one file that would also be another's directory
+(`a` and `a/b`).
+
+**The lists are YAML, read strictly**: a value is a string (quoted, a
+block, or a plain one that can only be a string), and one YAML would read
+as a number or a boolean is refused rather than guessed at (`file: 0440`:
+quote it). Anchors, aliases and tags are refused, so is an unknown key;
+`templates` may be at most 64 KiB, `objects` 1 MiB. YAML includes JSON,
+so the JSON lists `objects` took before still parse as they did.
+
+**Templates** render several secrets into one file, with the
+[agent's syntax and filters](/guides/agent#templates):
+`{{ secret <path> | <filter> }}`, each placeholder naming how its value is
+encoded. `content` is a block scalar (`content: |`, the template on the
+lines below, indented): a plain YAML value can't start with `{{`. Its
+inputs are read as the pod's identity like every object, once however
+many files use them, so a template can only use what that identity may
+read. Its file's object version is a hash of the template and its inputs'
+paths and versions (never a value): a new version of an input, or an
+edited template, reaches the pod at the next refresh. Templates count
+toward `max_volume_bytes`: one that wouldn't fit is refused before it's
+rendered. A template a filter
+refuses (a newline for `line`) fails a first mount, naming the template
+and never the value; at a refresh, `keep` keeps its last rendering and
+`remove` drops its file. Below a `prefix`, a secret whose file a template
+names is skipped (logged): the template is the class's own.
 
 Below a `prefix`, names come from whoever writes there, so a bad one skips
 that secret, never the volume (one put mustn't stop every pod mounting the
@@ -99,7 +132,8 @@ that would be a file and a directory at once (`tls` and `tls/cert`) the
 one the volume doesn't have yet (on a first mount, the deeper). Each is
 logged with its path; rename it.
 
-- **One file per secret**, its content the value's bytes, nothing added.
+- **One file per secret**, its content the value's bytes, nothing added;
+  and one per template.
 - **`prefix` means every secret below it**: one listing (one call and one
   audited decision per page of 1,000), then a read for each secret whose
   version moved, so a new secret below the prefix appears at the next
@@ -186,9 +220,12 @@ The [agent's rules](/guides/agent#failures), adapted to the driver:
   provider of another kind returning `UNAVAILABLE` does this to its pods.
 - **Authoritative** (`PERMISSION_DENIED`, `NOT_FOUND`, a namespace gone, a
   path gone from its listing): on a refresh, `onRevoked`: `keep` returns
-  the last value delivered (kept per volume, in memory), `remove` leaves
-  its file out. On a first mount, the mount fails (`PERMISSION_DENIED`)
-  until it's readable. A volume whose every secret is refused stays as it
+  the last value delivered (kept per volume, in memory, for the identity
+  it was delivered to: a volume whose token maps to another identity now
+  starts afresh), `remove` leaves
+  its file out, and a template using it with it. On a first mount, the
+  mount fails (`PERMISSION_DENIED`) until it's readable, a template's input
+  included. A volume whose every secret is refused stays as it
   is: the driver can't empty one. As with the agent, revoking access
   doesn't take back a value already delivered.
 - **Remembered.** The kubelet retries a failed first mount quickly, and a
@@ -198,7 +235,9 @@ The [agent's rules](/guides/agent#failures), adapted to the driver:
   authoritative refusal per identity and path (and per token, for a token
   the exchange refused) and answers retries from memory for
   `refusal_backoff_secs` (120), doubling to ten times it: the server sees
-  one try per step per node, however many pods and retries.
+  one try per step per node, however many pods and retries. Mounts at the
+  same moment (a pod's volumes, a rollout's pods on one node) take turns
+  per path: one asks the server, the others answer from what it found.
 - **A provider restart** forgets the kept values, the remembered refusals
   and the certificates; the volumes stay as written (they're in the pods'
   tmpfs), and the next refresh reads everything again. The driver never
@@ -323,9 +362,10 @@ volumes), what to alert on, a `PodMonitor` and a Grafana dashboard:
   into Kubernetes `Secret` objects (`secretObjects` in the
   `SecretProviderClass`), which puts the values in etcd, readable by
   anyone who may read Secrets in the namespace, outside ferritor's audit log.
-  The provider can't see or stop it (the driver doesn't pass it on), so
-  don't enable it, and keep it out of `SecretProviderClass`es by admission
-  policy.
+  A template's rendered file is no exception: it lands there like any
+  other. The provider can't see or stop it (the driver doesn't pass it
+  on), so don't enable it, and keep it out of `SecretProviderClass`es by
+  admission policy.
 - **The files in the pod** are what any file delivery gives: readable by
   whatever runs in the pod with the right user (the driver's `0644` by
   default: any user in the pod), in a tmpfs (memory; swap only if the node

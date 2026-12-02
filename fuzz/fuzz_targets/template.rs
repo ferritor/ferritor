@@ -2,7 +2,7 @@
 //! without a placeholder comes back as it is, a template built from pieces
 //! parses back into them, and every filter's output reads back as its input
 //! (`dotenv` through dotenvy itself), accepted exactly by the documented
-//! rules.
+//! rules, at exactly the length reserved for it.
 #![no_main]
 
 use arbitrary::Arbitrary;
@@ -161,6 +161,11 @@ fuzz_target!(|input: Input| {
         let mut out = b"kept".to_vec();
         let result = filter.encode(&input.value, &mut out);
         assert_eq!(result, accepted(filter, &input.value), "{filter}");
+        assert_eq!(
+            filter.encoded_len(&input.value).map(|len| len + 4),
+            result.map(|()| out.len()),
+            "{filter}: the length reserved isn't the length written"
+        );
         if result.is_ok() {
             assert_eq!(
                 read_back(filter, &out[4..]).as_deref(),

@@ -34,6 +34,8 @@ zeroize.workspace = true
 # Unix: modes and groups, the tmpfs check, signals, the undumpable flag.
 [target.'cfg(unix)'.dependencies]
 rustix.workspace = true
+# The CSI provider's list parameters (YAML, `csi::yaml`).
+yaml-rust2.workspace = true
 
 # Windows: access lists and the process's own (ferritor-winsec), the
 # service control manager.

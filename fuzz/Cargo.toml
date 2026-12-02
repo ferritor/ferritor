@@ -88,3 +88,10 @@ path = "fuzz_targets/template.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "csi_yaml"
+path = "fuzz_targets/csi_yaml.rs"
+test = false
+doc = false
+bench = false

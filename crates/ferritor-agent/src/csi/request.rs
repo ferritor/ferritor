@@ -1,6 +1,7 @@
 //! A `MountRequest` as the driver sends it, checked. `attributes` is one
 //! JSON object of strings: the `SecretProviderClass`'s `parameters` (ours:
-//! `prefix` or `objects`, `onRevoked`, `filePermission`), merged with the
+//! `prefix` or `objects`, `templates`, `onRevoked`, `filePermission`; the
+//! lists in YAML, `super::yaml`, JSON included), merged with the
 //! kubelet's volume attributes (`csi.storage.k8s.io/pod.*`, the pod's
 //! tokens under `csi.storage.k8s.io/serviceAccount.tokens`).
 
@@ -8,18 +9,27 @@ use std::collections::{BTreeMap, HashSet};
 
 use ferritor_core::path::SecretPath;
 use serde::Deserialize;
+use sha2::{Digest as _, Sha256};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 use zeroize::Zeroizing;
 
 use super::proto::MountRequest;
+use super::yaml::{self, Value};
 use crate::config::OnRevoked;
+use crate::template::Template;
 
 const TOKENS: &str = "csi.storage.k8s.io/serviceAccount.tokens";
 const POD_NAMESPACE: &str = "csi.storage.k8s.io/pod.namespace";
 const POD_NAME: &str = "csi.storage.k8s.io/pod.name";
 /// Ours, in the `SecretProviderClass`'s `parameters`.
-const OURS: [&str; 4] = ["prefix", "objects", "onRevoked", "filePermission"];
+const OURS: [&str; 5] = [
+    "prefix",
+    "objects",
+    "templates",
+    "onRevoked",
+    "filePermission",
+];
 /// The driver's own, beside the kubelet's (`csi.storage.k8s.io/…`).
 const THE_DRIVERS: [&str; 1] = ["secretProviderClass"];
 
@@ -39,6 +49,16 @@ pub struct Object {
     pub file: String,
 }
 
+/// One template: several secrets rendered into one file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VolumeTemplate {
+    pub file: String,
+    pub template: Template,
+    /// A hash of the template's text, for its file's object version (with
+    /// its inputs' versions): an edited template reaches the driver.
+    pub digest: [u8; 32],
+}
+
 /// One volume, as asked for.
 pub struct Volume {
     /// The volume's path on the node: what identifies it across refreshes.
@@ -47,6 +67,7 @@ pub struct Volume {
     pub pod: String,
     pub token: Zeroizing<String>,
     pub source: Source,
+    pub templates: Vec<VolumeTemplate>,
     pub on_revoked: OnRevoked,
     /// Every file's mode.
     pub mode: u32,
@@ -57,13 +78,6 @@ struct Token {
     token: String,
     #[serde(rename = "expirationTimestamp")]
     expiration: Option<String>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RawObject {
-    path: String,
-    file: Option<String>,
 }
 
 /// A file name the driver accepts (one relative path, no `..` element,
@@ -132,14 +146,33 @@ pub fn parse(
         }
     }
     let (token, expires) = token(&attributes, audience)?;
+    let templates = match attributes.get("templates") {
+        Some(templates) => templates_from(templates)?,
+        None => Vec::new(),
+    };
     let source = match (attributes.get("prefix"), attributes.get("objects")) {
         (Some(prefix), None) => Source::Prefix(
             SecretPath::parse(prefix).map_err(|e| format!("prefix {prefix:?}: {e}"))?,
         ),
         (None, Some(objects)) => Source::Objects(objects_from(objects)?),
         (Some(_), Some(_)) => return Err("prefix or objects, not both".to_owned()),
-        (None, None) => return Err("no prefix and no objects: nothing to mount".to_owned()),
+        // Templates alone: their files only.
+        (None, None) if !templates.is_empty() => Source::Objects(Vec::new()),
+        (None, None) => {
+            return Err("no prefix, objects or templates: nothing to mount".to_owned());
+        }
     };
+    if let Source::Objects(objects) = &source {
+        let mut names: Vec<&str> = objects.iter().map(|o| o.file.as_str()).collect();
+        names.extend(templates.iter().map(|t| t.file.as_str()));
+        if let Some((a, b)) = conflict(&names) {
+            return Err(if a == b {
+                format!("two files named {a:?} (objects and templates name one file each)")
+            } else {
+                format!("{a:?} and {b:?}: a file and a directory at once")
+            });
+        }
+    }
     let on_revoked = match attributes.get("onRevoked").map(String::as_str) {
         None | Some("keep") => OnRevoked::Keep,
         Some("remove") => OnRevoked::Remove,
@@ -167,6 +200,7 @@ pub fn parse(
             pod,
             token,
             source,
+            templates,
             on_revoked,
             mode,
         },
@@ -174,18 +208,86 @@ pub fn parse(
     ))
 }
 
-fn objects_from(objects: &str) -> Result<Vec<Object>, String> {
-    let raw: Vec<RawObject> = serde_json::from_str(objects)
-        .map_err(|e| format!("objects: a JSON list of {{\"path\": …, \"file\": …}} ({e})"))?;
-    if raw.is_empty() {
-        return Err("objects is empty: nothing to mount".to_owned());
+/// Two names that can't both be files of one volume: the same, or one a
+/// directory of the other (`a` and `a/b`).
+pub fn conflict<'a>(names: &[&'a str]) -> Option<(&'a str, &'a str)> {
+    for (i, a) in names.iter().enumerate() {
+        for b in names.iter().skip(i + 1) {
+            let nested = |outer: &str, inner: &str| {
+                inner
+                    .strip_prefix(outer)
+                    .is_some_and(|rest| rest.starts_with('/'))
+            };
+            if a == b || nested(a, b) || nested(b, a) {
+                return Some((a, b));
+            }
+        }
     }
+    None
+}
+
+/// A list parameter's entries, each a mapping with only `keys`.
+fn entries(
+    parameter: &str,
+    text: &str,
+    max: usize,
+    keys: &[&str],
+    shape: &str,
+) -> Result<Vec<Vec<(String, Value)>>, String> {
+    let items = match yaml::parse(text, max).map_err(|e| format!("{parameter}: {e}"))? {
+        Value::List(items) => items,
+        _ => return Err(format!("{parameter}: a list of {shape}")),
+    };
+    if items.is_empty() {
+        return Err(format!("{parameter} is empty: nothing to mount"));
+    }
+    items
+        .into_iter()
+        .map(|item| match item {
+            Value::Map(entries) => {
+                if let Some((key, _)) = entries.iter().find(|(k, _)| !keys.contains(&k.as_str())) {
+                    return Err(format!(
+                        "{parameter}: unknown key {key:?} (an entry takes {})",
+                        keys.join(", ")
+                    ));
+                }
+                Ok(entries)
+            }
+            _ => Err(format!("{parameter}: a list of {shape}")),
+        })
+        .collect()
+}
+
+/// `key`'s value in `entries`: a string, absent, or null (`None`).
+fn string(
+    parameter: &str,
+    entries: &[(String, Value)],
+    key: &str,
+) -> Result<Option<String>, String> {
+    match entries.iter().find(|(k, _)| k == key).map(|(_, v)| v) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Str(text)) => Ok(Some(text.clone())),
+        Some(_) => Err(format!("{parameter}: {key} must be a string")),
+    }
+}
+
+fn objects_from(objects: &str) -> Result<Vec<Object>, String> {
+    const SHAPE: &str = "{path, file} (file optional)";
     let mut files = HashSet::new();
-    let mut out = Vec::with_capacity(raw.len());
-    for object in raw {
-        let path = SecretPath::parse(&object.path)
-            .map_err(|e| format!("objects: path {:?}: {e}", object.path))?;
-        let file = object.file.unwrap_or_else(|| {
+    let mut out = Vec::new();
+    for entries in entries(
+        "objects",
+        objects,
+        yaml::MAX_OBJECTS_LEN,
+        &["path", "file"],
+        SHAPE,
+    )? {
+        let Some(raw_path) = string("objects", &entries, "path")? else {
+            return Err(format!("objects: every entry needs a path ({SHAPE})"));
+        };
+        let path =
+            SecretPath::parse(&raw_path).map_err(|e| format!("objects: path {raw_path:?}: {e}"))?;
+        let file = string("objects", &entries, "file")?.unwrap_or_else(|| {
             path.as_str()
                 .rsplit('/')
                 .next()
@@ -201,6 +303,54 @@ fn objects_from(objects: &str) -> Result<Vec<Object>, String> {
             return Err(format!("objects: two secrets name the file {file:?}"));
         }
         out.push(Object { path, file });
+    }
+    Ok(out)
+}
+
+fn templates_from(templates: &str) -> Result<Vec<VolumeTemplate>, String> {
+    const SHAPE: &str = "{file, content}";
+    const BLOCK: &str = "content goes in a block scalar: `content: |`, the template on the \
+                         lines below, indented (a plain value can't start with `{{`)";
+    let entries = entries(
+        "templates",
+        templates,
+        yaml::MAX_TEMPLATES_LEN,
+        &["file", "content"],
+        SHAPE,
+    )
+    .map_err(|e| {
+        if e.contains("keys are strings") || e.contains("not YAML") {
+            format!("{e}; {BLOCK}")
+        } else {
+            e
+        }
+    })?;
+    let mut out: Vec<VolumeTemplate> = Vec::with_capacity(entries.len());
+    for entries in entries {
+        let Some(file) = string("templates", &entries, "file")? else {
+            return Err(format!("templates: every entry needs a file ({SHAPE})"));
+        };
+        if !file_name_ok(&file) {
+            return Err(format!(
+                "templates: file {file:?}: a relative name, no element '..' or starting with '..'"
+            ));
+        }
+        let content = match entries.iter().find(|(k, _)| k == "content").map(|(_, v)| v) {
+            Some(Value::Str(content)) => content,
+            None | Some(Value::Null) => {
+                return Err(format!("templates: {file}: no content; {BLOCK}"));
+            }
+            Some(_) => return Err(format!("templates: {file}: {BLOCK}")),
+        };
+        let template = Template::parse(content).map_err(|e| format!("templates: {file}: {e}"))?;
+        if out.iter().any(|t| t.file == file) {
+            return Err(format!("templates: two name the file {file:?}"));
+        }
+        out.push(VolumeTemplate {
+            digest: Sha256::digest(content.as_bytes()).into(),
+            file,
+            template,
+        });
     }
     Ok(out)
 }
@@ -285,10 +435,14 @@ mod tests {
         let two = r#"[{"path": "a/x/db"}, {"path": "a/y/db"}]"#;
         for (parameters, says) in [
             (vec![], "nothing to mount"),
+            (vec![("objects", "- path: a/b\n  file: 0440")], "quote it"),
+            (vec![("objects", "- path: a/b\n  mode: x")], "unknown key"),
+            (vec![("objects", "- file: x")], "needs a path"),
+            (vec![("objects", "path: a/b")], "a list of"),
             (vec![("prefix", "a"), ("objects", "[]")], "not both"),
             (vec![("objects", two)], "two secrets name the file"),
             (vec![("objects", "[]")], "objects is empty"),
-            (vec![("objects", "- path: a/b")], "a JSON list"),
+            (vec![("objects", "[{\"path\": 3}]")], "quote it"),
             (
                 vec![("objects", r#"[{"path": "a/b", "file": "../x"}]"#)],
                 "relative name",
@@ -316,5 +470,119 @@ mod tests {
                 .unwrap()
                 .contains("tokenRequests")
         );
+    }
+
+    /// Every JSON `objects` list the docs and e2e/cluster.sh used before
+    /// YAML parses as it did, beside its YAML spelling (`"file": null`
+    /// included: no file).
+    #[test]
+    fn json_objects_parse_as_before() {
+        for (json, yaml) in [
+            (
+                r#"[{"path": "billing/api/db-password"},
+                    {"path": "billing/shared/redis-password", "file": "redis-password"}]"#,
+                "- path: billing/api/db-password\n\
+                 - path: billing/shared/redis-password\n  file: redis-password\n",
+            ),
+            (
+                r#"[{"path": "billing/api/db-password"}, {"path": "billing/shared/redis-password", "file": "redis"}]"#,
+                "- {path: billing/api/db-password}\n- {path: billing/shared/redis-password, file: redis}",
+            ),
+            (
+                r#"[{"path": "billing/secret/x"}]"#,
+                "- path: billing/secret/x",
+            ),
+            (
+                r#"[{"path": "a/b", "file": null}]"#,
+                "- path: a/b\n  file:\n",
+            ),
+        ] {
+            let from_json = objects_from(json).unwrap();
+            assert_eq!(from_json, objects_from(yaml).unwrap(), "{json}");
+            assert!(from_json.iter().all(|o| !o.file.is_empty()));
+        }
+    }
+
+    #[test]
+    fn templates_parse_with_their_files() {
+        let (volume, _) = parse(
+            &request(&[
+                ("objects", "- path: a/db"),
+                (
+                    "templates",
+                    "- file: conf/app.env\n  content: |\n    DB={{ secret a/db | dotenv }}\n",
+                ),
+            ]),
+            "ferritor",
+        )
+        .unwrap();
+        assert_eq!(volume.templates.len(), 1);
+        assert_eq!(volume.templates[0].file, "conf/app.env");
+        let paths: Vec<&str> = volume.templates[0]
+            .template
+            .paths()
+            .into_iter()
+            .map(SecretPath::as_str)
+            .collect();
+        assert_eq!(paths, ["a/db"]);
+        // Templates alone.
+        let (volume, _) = parse(
+            &request(&[("templates", "- file: x\n  content: \"static\"")]),
+            "ferritor",
+        )
+        .unwrap();
+        assert_eq!(volume.source, Source::Objects(Vec::new()));
+    }
+
+    #[test]
+    fn template_mistakes_are_refused_saying_what() {
+        for (parameters, says) in [
+            (
+                vec![("templates", "- file: x\n  content: {{ secret a/b | raw }}")],
+                "block scalar",
+            ),
+            (vec![("templates", "- file: x")], "no content"),
+            (vec![("templates", "- content: |\n    x\n")], "needs a file"),
+            (
+                vec![(
+                    "templates",
+                    "- file: x\n  content: |\n    {{ secret a/b }}\n",
+                )],
+                "x: line 1: no filter",
+            ),
+            (
+                vec![("templates", "- file: x\n  content: \"\"\n  mode: \"0400\"")],
+                "unknown key",
+            ),
+            (
+                vec![("templates", "- file: ..x\n  content: \"\"")],
+                "starting with '..'",
+            ),
+            (
+                vec![(
+                    "templates",
+                    "- file: x\n  content: a\n- file: x\n  content: b",
+                )],
+                "two name the file",
+            ),
+            (
+                vec![
+                    ("objects", "- path: a/db\n  file: app.env"),
+                    ("templates", "- file: app.env\n  content: x"),
+                ],
+                "two files named",
+            ),
+            (
+                vec![
+                    ("objects", "- path: a/db\n  file: conf"),
+                    ("templates", "- file: conf/app.env\n  content: x"),
+                ],
+                "a file and a directory",
+            ),
+            (vec![("templates", "[]")], "templates is empty"),
+        ] {
+            let error = parse(&request(&parameters), "ferritor").err().unwrap();
+            assert!(error.contains(says), "{parameters:?} => {error}");
+        }
     }
 }

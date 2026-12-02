@@ -132,6 +132,10 @@ x509-parser = "0.18.1"
 # exact anyway (versions are Postgres INTEGERs; page sizes are capped at 1000).
 utoipa = { version = "6.0.0", features = ["macros"] }
 zeroize = { version = "1.9.2", features = ["derive", "serde"] }
+# The CSI provider's list parameters (`objects`, `templates`): YAML, read
+# from the parser's events only (ferritor-agent's `csi::yaml`). The version
+# the server's `config` crate already brings, so one copy.
+yaml-rust2 = { version = "0.11.1", default-features = false }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

@@ -79,21 +79,37 @@ impl Filter {
         }
     }
 
-    /// The most bytes `len` bytes of value can take once encoded, so a
-    /// render reserves its buffer once and never moves a value around
-    /// (each move would leave a copy behind that [`Zeroizing`] can't wipe).
-    fn max_encoded_len(self, len: usize) -> usize {
-        match self {
-            Filter::Raw | Filter::Line => len,
-            // `\"` for one byte, and the quotes.
-            Filter::Dotenv => len.saturating_mul(2).saturating_add(2),
-            // `'\''` for one byte, and the quotes.
-            Filter::Shell => len.saturating_mul(4).saturating_add(2),
-            Filter::Url => len.saturating_mul(3),
-            // `\u001f` for one byte, and the quotes.
-            Filter::Json => len.saturating_mul(6).saturating_add(2),
-            Filter::Base64 => len.div_ceil(3).saturating_mul(4),
-        }
+    /// Exactly how long `value` is once encoded, if this filter takes it:
+    /// what a render reserves, once, so a value is never moved around (each
+    /// move would leave a copy behind that [`Zeroizing`] can't wipe).
+    pub fn encoded_len(self, value: &[u8]) -> Result<usize, Refusal> {
+        self.check(value)?;
+        let count = |bytes: &[u8]| value.iter().filter(|b| bytes.contains(b)).count();
+        Ok(match self {
+            Filter::Raw | Filter::Line => value.len(),
+            // `\` before each of `"`, `\`, `$` and the newline (`\n`).
+            Filter::Dotenv => value.len() + count(b"\"\\$\n") + 2,
+            // `'\''` for each `'`.
+            Filter::Shell => value.len() + 3 * count(b"'") + 2,
+            Filter::Url => value
+                .iter()
+                .map(|b| if is_unreserved(*b) { 1 } else { 3 })
+                .sum(),
+            // serde_json's escapes: two characters for `"`, `\` and the
+            // controls with a short form, `\u00XX` for the other controls.
+            Filter::Json => {
+                value
+                    .iter()
+                    .map(|b| match b {
+                        b'"' | b'\\' | b'\n' | b'\r' | b'\t' | 0x08 | 0x0c => 2,
+                        0..=0x1f => 6,
+                        _ => 1,
+                    })
+                    .sum::<usize>()
+                    + 2
+            }
+            Filter::Base64 => value.len().div_ceil(3) * 4,
+        })
     }
 
     /// Whether this filter takes `value`: every refusal is decided here,
@@ -140,7 +156,7 @@ impl Filter {
             Filter::Url => {
                 const HEX: &[u8; 16] = b"0123456789ABCDEF";
                 for &byte in value {
-                    if byte.is_ascii_alphanumeric() || b"-._~".contains(&byte) {
+                    if is_unreserved(byte) {
                         out.push(byte);
                     } else {
                         out.extend_from_slice(&[
@@ -162,7 +178,7 @@ impl Filter {
             }
             Filter::Base64 => {
                 let start = out.len();
-                out.resize(start + Filter::Base64.max_encoded_len(value.len()), 0);
+                out.resize(start + value.len().div_ceil(3) * 4, 0);
                 // The space is exactly the encoded length, so this can't
                 // fail; were it to, nothing of it stays.
                 match base64::engine::general_purpose::STANDARD
@@ -195,6 +211,11 @@ impl FromStr for Filter {
             .find(|filter| filter.as_str() == name)
             .ok_or(())
     }
+}
+
+/// RFC 3986's unreserved characters, which `url` leaves as they are.
+fn is_unreserved(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || b"-._~".contains(&byte)
 }
 
 /// Why a filter refused a value. Never the value itself, nor where in it.
@@ -298,6 +319,10 @@ pub enum RenderError {
         line: usize,
         refusal: Refusal,
     },
+    /// Rendered, it would be longer than the render may be: nothing was
+    /// reserved.
+    #[error("rendered, it would be longer than {max} bytes")]
+    TooLarge { max: usize },
 }
 
 impl Template {
@@ -354,11 +379,21 @@ impl Template {
     /// The rendered bytes, each placeholder replaced by its path's value
     /// from `values`, encoded by its filter. All or nothing: a missing or
     /// refused value fails the whole render, found before anything is
-    /// reserved; then one buffer of the most the render can take, so a
-    /// value is never moved (each move would leave a copy behind).
+    /// reserved; then one buffer of exactly the render's length, so a value
+    /// is never moved (each move would leave a copy behind).
     pub fn render<'v>(
         &self,
         values: impl Fn(&SecretPath) -> Option<&'v [u8]>,
+    ) -> Result<Zeroizing<Vec<u8>>, RenderError> {
+        self.render_within(values, usize::MAX)
+    }
+
+    /// [`Template::render`], refused ([`RenderError::TooLarge`]) before
+    /// anything is reserved if it would be longer than `max` bytes.
+    pub fn render_within<'v>(
+        &self,
+        values: impl Fn(&SecretPath) -> Option<&'v [u8]>,
+        max: usize,
     ) -> Result<Zeroizing<Vec<u8>>, RenderError> {
         let mut found = Vec::new();
         let mut capacity = 0usize;
@@ -370,19 +405,22 @@ impl Template {
                         path: placeholder.path.clone(),
                         line: placeholder.line,
                     })?;
-                    placeholder
-                        .filter
-                        .check(value)
-                        .map_err(|refusal| RenderError::Refused {
+                    let len = placeholder.filter.encoded_len(value).map_err(|refusal| {
+                        RenderError::Refused {
                             path: placeholder.path.clone(),
                             filter: placeholder.filter,
                             line: placeholder.line,
                             refusal,
-                        })?;
+                        }
+                    })?;
                     found.push(value);
-                    placeholder.filter.max_encoded_len(value.len())
+                    len
                 }
             });
+            // Over already: the rest needn't be looked at.
+            if capacity > max {
+                return Err(RenderError::TooLarge { max });
+            }
         }
         let mut out = Zeroizing::new(Vec::with_capacity(capacity));
         let mut found = found.into_iter();
@@ -775,26 +813,47 @@ mod tests {
     }
 
     #[test]
-    fn a_value_never_outgrows_its_reserved_space() {
+    fn a_value_takes_exactly_its_encoded_length() {
         let every_byte: Vec<u8> = (0..=255).collect();
-        let values: [&[u8]; 6] = [
+        let values: [&[u8]; 7] = [
             &every_byte[1..],
-            b"\x1f\x1f\x1f",
+            b"\x1f\x1f\x08\x0c\x7f",
             b"''''",
-            b"\"\"\"",
+            b"\"\"\\$\n",
             b"\n\n",
+            "ünï ✓".as_bytes(),
             b"\xff\xff",
         ];
         for value in values {
             for filter in Filter::ALL {
-                let mut out = Vec::with_capacity(filter.max_encoded_len(value.len()));
-                let capacity = out.capacity();
-                if filter.encode(value, &mut out).is_ok() {
-                    assert!(out.len() <= filter.max_encoded_len(value.len()), "{filter}");
-                    assert_eq!(out.capacity(), capacity, "{filter}");
+                match filter.encoded_len(value) {
+                    Ok(len) => {
+                        let mut out = Vec::with_capacity(len);
+                        filter.encode(value, &mut out).unwrap();
+                        assert_eq!(out.len(), len, "{filter}");
+                        assert_eq!(out.capacity(), len, "{filter}: moved");
+                    }
+                    Err(refusal) => {
+                        assert_eq!(filter.encode(value, &mut Vec::new()), Err(refusal));
+                    }
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_render_too_long_is_refused_before_anything_is_reserved() {
+        let template = Template::parse("ab{{ secret a | json }}").unwrap();
+        let value: &[u8] = b"\n";
+        // `ab` and `"\n"`: 6 bytes.
+        assert_eq!(
+            *template.render_within(|_| Some(value), 6).unwrap(),
+            *b"ab\"\\n\""
+        );
+        assert_eq!(
+            template.render_within(|_| Some(value), 5).unwrap_err(),
+            RenderError::TooLarge { max: 5 }
+        );
     }
 
     #[test]
