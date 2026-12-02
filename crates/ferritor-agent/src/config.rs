@@ -529,7 +529,7 @@ fn file_key(file: &str) -> String {
 /// How two output directories are compared: component by component, each
 /// as `file_key` compares names. On Windows a drive or share is the same
 /// written verbatim (`\\?\C:\`, `\\?\UNC\host\share\`) or not.
-fn dir_key(dir: &Path) -> Vec<String> {
+pub(crate) fn dir_key(dir: &Path) -> Vec<String> {
     use std::path::{Component, Prefix};
     if !cfg!(windows) {
         return dir

@@ -203,6 +203,7 @@ backtrace on stderr, in the journal.
 | `ferritor.agent.notifications` | `ferritor_agent_notifications_total` | counter | `kind` (signal, command), `result` (ok, failed, timed_out: a command still running after 60 s). A signal counts once per process it's sent to |
 | `ferritor.agent.exchanges` | `ferritor_agent_exchanges_total` | counter | `result` (ok, failed): with `token_file` |
 | `ferritor.agent.watch.events` | `ferritor_agent_watch_events_total` | counter | `event` (ready, changed, resync, ended, failed) |
+| `ferritor.agent.config.reloads` | `ferritor_agent_config_reloads_total` | counter | `result` (ok; failed: the new config didn't load or an output couldn't be opened, the running one kept): its file changed, or SIGHUP |
 | `ferritor.agent.secrets` | `ferritor_agent_secrets` | gauge | One per secret an output reads (files of an output with the same path, `version` and `detect` count once). `state` (current: readable, its value in every file using it; refused: for good, its file per `on_revoked`; pending: neither yet, not read or not written: the first set waiting for a required secret, a write that failed) |
 | `ferritor.agent.last_success` | `ferritor_agent_last_success_seconds` | gauge (unix s) | when a round last succeeded; absent before the first |
 | `ferritor.agent.watch.ready` | `ferritor_agent_watch_ready` | gauge | 1 while a ready stream covers every watched secret |
@@ -213,8 +214,11 @@ intervals (the files have stopped following the server; while a watch
 stream is ready rounds stretch to ten intervals, at most ten minutes, so
 allow for that: 15 minutes is a fair default), any
 `ferritor_agent_secrets{state="refused"}` or `{state="pending"}` that
-lasts, a `ferritor_agent_certificate_expiry_seconds` near (a certificate
-from files nobody renews).
+lasts, a failed reload
+(`increase(ferritor_agent_config_reloads_total{result="failed"}[1h]) > 0`:
+an edit that isn't in force, the log says why), a
+`ferritor_agent_certificate_expiry_seconds` near (a certificate from files
+nobody renews).
 
 ## The CSI provider
 

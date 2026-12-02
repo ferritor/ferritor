@@ -57,6 +57,7 @@ on each use), leave `on_change` unset.
 | Its memory | undumpable (`PR_SET_DUMPABLE`) | its process's access list, and each of its threads', lets its own account only wait for it, end it and query it, never read its memory, take over a thread or change a list; SYSTEM and administrators with `SeDebugPrivilege` still can. The token's default access list says the same, so a thread started later gets it. An `on_change` command starts with the default list the token had before, like any other process of the account |
 | Telling the application | a signal or a command | a command, an `.exe` found as the path given, else in the system directory, the Windows directory or `PATH` (never the current directory). Not a batch file (refused: run it through `"cmd.exe", "/c"`). Its output goes to the agent's console if it has one, nowhere as a service |
 | Stopping | SIGTERM, SIGINT | Ctrl+C, Ctrl+Break, the console closing, a shutdown; as a service, the service control manager's stop |
+| [Reloading the config](/guides/agent#reloading-the-config) | the file edited, or SIGHUP | the file edited (looked at every 5 seconds): there's no SIGHUP. Keep the config writable by SYSTEM and Administrators only ([below](#the-agents-own-key-file-and-config)): whoever can write it chooses what the agent writes where, and the command it runs |
 
 Reading a consistent set works as on Linux: resolve `..data` once, then
 read the files under it.
@@ -111,18 +112,33 @@ starts, run `ferritor-agent.exe once --config …` first, as `ExecStartPre`
 does under systemd. `Stop-Service ferritor-agent-app` stops it: the files
 stay as they are.
 
-## The agent's own key file
+## The agent's own key file and config
 
 The agent's own key file isn't the agent's to protect: whatever
 created it decides who can read it, and a folder under `C:\ProgramData`
 inherits a list that lets every user read. Lock the folder down as above
-before putting the key in it. A file moved there (rather than copied, or
-created there) keeps the list it had and its owner, who may change that
-list whatever it says, so give it the folder's list and owner:
+before putting the key in it. The config needs the same: the agent
+[reloads it](/guides/agent#reloading-the-config) when it changes, so
+whoever can write it chooses what the agent writes where and the command
+it runs.
+
+Copy a new key or config into the folder (a copy, or a file created
+there, gets the folder's list), or move it in only once its list is right:
+a moved file keeps the list it had and its owner, who may change that list
+whatever it says, and the agent may reload a config before its list is
+fixed. Then check both:
 
 ```powershell
-icacls C:\ProgramData\ferritor\agent.key /reset   # the folder's list: SYSTEM and Administrators
-icacls C:\ProgramData\ferritor\agent.key /setowner "*S-1-5-32-544"   # Administrators
-icacls C:\ProgramData\ferritor\agent.key          # check: exactly those two
-(Get-Acl C:\ProgramData\ferritor\agent.key).GetOwner([Security.Principal.SecurityIdentifier]).Value   # S-1-5-32-544
+foreach ($file in 'agent.key', 'app.toml') {
+  $path = "C:\ProgramData\ferritor\$file"
+  icacls $path /reset   # the folder's list: SYSTEM and Administrators
+  icacls $path /setowner "*S-1-5-32-544"   # Administrators
+  icacls $path          # check: exactly those two
+  (Get-Acl $path).GetOwner([Security.Principal.SecurityIdentifier]).Value   # S-1-5-32-544
+}
 ```
+
+Running as an account of its own (not LocalSystem), the agent needs to
+read both: grant it read on each, nothing more (`icacls $path /grant
+"DOMAIN\ferritor-agent:R"`), and the check then shows that one entry
+too. Write access stays with SYSTEM and Administrators.

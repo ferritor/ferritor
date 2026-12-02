@@ -7,6 +7,7 @@ use clap::{Parser, Subcommand};
 use ferritor_agent::agent::{Agent, error_chain};
 use ferritor_agent::config::Config;
 use ferritor_agent::metrics;
+use ferritor_agent::run::Reloading;
 use tracing_subscriber::EnvFilter;
 
 #[cfg(windows)]
@@ -155,6 +156,8 @@ async fn serve_until(
     stop: impl Future<Output = ()>,
     fail: fn(&str),
 ) -> ExitCode {
+    // Before the config is read, so an edit while it's read is a change.
+    let reloading = once.is_none().then(|| reloading(path));
     let config = match Config::load(path) {
         Ok(config) => config,
         Err(e) => {
@@ -176,7 +179,7 @@ async fn serve_until(
             return ExitCode::FAILURE;
         }
     };
-    let code = run_agent(config, once, stop, fail).await;
+    let code = run_agent(config, once, reloading, stop, fail).await;
     metrics.finish().await;
     code
 }
@@ -185,6 +188,7 @@ async fn serve_until(
 async fn run_agent(
     config: Config,
     once: Option<Duration>,
+    reloading: Option<Reloading>,
     stop: impl Future<Output = ()>,
     fail: fn(&str),
 ) -> ExitCode {
@@ -204,11 +208,23 @@ async fn run_agent(
             }
         },
         None => {
-            ferritor_agent::run::run(&mut agent, stop).await;
+            ferritor_agent::run::run(&mut agent, reloading, stop).await;
             tracing::info!("stopped; the files stay as they are");
             ExitCode::SUCCESS
         }
     }
+}
+
+/// Reloads when the config file at `path` changes, and on Unix at SIGHUP
+/// (without the handler, a SIGHUP would end the agent).
+fn reloading(path: &Path) -> Reloading {
+    #[cfg_attr(not(unix), expect(unused_mut))]
+    let mut reloading = Reloading::new(path);
+    #[cfg(unix)]
+    if let Err(e) = reloading.on_hangup() {
+        tracing::warn!(error = %e, "can't catch SIGHUP: the config reloads when its file changes only");
+    }
+    reloading
 }
 
 /// SIGTERM or SIGINT.

@@ -232,6 +232,7 @@ pub struct AgentMetrics {
     notifications: Counter<u64>,
     exchanges: Counter<u64>,
     watch_events: Counter<u64>,
+    config_reloads: Counter<u64>,
     secrets: Gauge<u64>,
     last_success: Gauge<u64>,
     watch_ready: Gauge<u64>,
@@ -284,6 +285,13 @@ impl AgentMetrics {
                 .with_description(
                     "What the watch stream did: ready, changed, resync, ended, failed (to open or \
                      while open)",
+                )
+                .build(),
+            config_reloads: meter
+                .u64_counter("ferritor.agent.config.reloads")
+                .with_description(
+                    "Reloads of the config (its file changed, or SIGHUP), by result (ok, failed: \
+                     the running config kept)",
                 )
                 .build(),
             secrets: meter
@@ -357,6 +365,22 @@ impl AgentMetrics {
 
     pub fn watch_event(&self, event: &'static str) {
         self.watch_events.add(1, &[KeyValue::new("event", event)]);
+    }
+
+    /// Both results' series at 0 (`run` with reloading): a series that
+    /// appears only at the first failure wouldn't show it as an increase.
+    pub fn config_reloads_known(&self) {
+        for result in ["ok", "failed"] {
+            self.config_reloads
+                .add(0, &[KeyValue::new("result", result)]);
+        }
+    }
+
+    pub fn config_reload(&self, ok: bool) {
+        self.config_reloads.add(
+            1,
+            &[KeyValue::new("result", if ok { "ok" } else { "failed" })],
+        );
     }
 
     pub fn secrets(&self, current: u64, refused: u64, pending: u64) {

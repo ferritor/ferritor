@@ -99,6 +99,11 @@ impl Connection {
         }
     }
 
+    /// What it connects with.
+    pub fn settings(&self) -> &ServerSettings {
+        &self.settings
+    }
+
     /// With workload identity: a certificate, exchanged again once due.
     /// A failed renewal keeps the current one while it's valid.
     async fn renew(&mut self) -> Result<(), ConnectionError> {

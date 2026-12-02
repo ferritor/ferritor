@@ -38,6 +38,11 @@ pub const DATA: &str = "..data";
 pub const STATUS: &str = "..status.json";
 /// Generations, and the agent's temporary names, start with this.
 const GENERATION_PREFIX: &str = "..";
+/// The file [`Writer::open`] and [`Writer::check`] give the group to, to
+/// learn whether the agent can: created, given it, removed. Unix only:
+/// Windows puts any account or group in an access list.
+#[cfg(unix)]
+const GROUP_PROBE: &str = "..group-check";
 const DATA_TMP: &str = "..data.tmp";
 const STATUS_TMP: &str = "..status.json.tmp";
 /// The directories' mode: the files' group may enter them.
@@ -177,6 +182,11 @@ impl Access {
     }
 }
 
+/// A writer's `group` and `allow_disk`, checked ([`Writer::check`]).
+pub struct WriterSettings {
+    access: Access,
+}
+
 /// An output directory and its generations.
 pub struct Writer {
     dir: PathBuf,
@@ -201,15 +211,22 @@ impl Writer {
     /// that stopped between writing one and swapping to it.
     pub fn open(dir: &Path, group: Option<&Group>, allow_disk: bool) -> Result<Self, FilesError> {
         let access = Access::new(group)?;
-        if !dir.exists() {
+        let created = !dir.exists();
+        if created {
             std::fs::create_dir_all(dir).map_err(io("creating", dir))?;
-            set_access(dir, DIR_MODE, &access, Kind::Dir)?;
         }
-        if !allow_disk {
-            check_in_memory(dir)?;
+        // A directory made here and refused is removed again: a refused
+        // reload leaves nothing behind, and a later try makes it afresh
+        // with its mode and group.
+        if let Err(e) = Self::check_dir(dir, &access, allow_disk, created) {
+            if created {
+                let _ = std::fs::remove_dir(dir);
+            }
+            return Err(e);
         }
-        #[cfg(windows)]
-        check_link_privilege(dir)?;
+        if !created {
+            adopt_root_group(dir, &access);
+        }
         // Whatever `..data` points to is kept as the current generation, and
         // removed two writes later: so it's believed only if it is one of
         // the agent's generations inside `dir`. Anyone who can write the
@@ -246,6 +263,59 @@ impl Writer {
         writer.remove_strays()?;
         writer.remove_leftovers();
         Ok(writer)
+    }
+
+    /// [`Writer::open`]'s checks of `dir`: the group can be given (before a
+    /// directory just `created` gets its group, after its mode), in memory
+    /// unless `allow_disk`, on Windows the link privilege.
+    fn check_dir(
+        dir: &Path,
+        access: &Access,
+        allow_disk: bool,
+        created: bool,
+    ) -> Result<(), FilesError> {
+        // Its mode first, whatever the umask made it: the test file needs
+        // the owner's write.
+        #[cfg(unix)]
+        if created {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(DIR_MODE))
+                .map_err(io("setting the mode of", dir))?;
+        }
+        check_group(dir, access)?;
+        if created {
+            set_access(dir, DIR_MODE, access, Kind::Dir)?;
+        }
+        if !allow_disk {
+            check_in_memory(dir)?;
+        }
+        #[cfg(windows)]
+        check_link_privilege(dir)?;
+        Ok(())
+    }
+
+    /// Checks a new `group` and `allow_disk` for this directory as
+    /// [`Writer::open`] does (the group, on Windows its account; the
+    /// directory in memory unless `allow_disk`), changing nothing: a reload
+    /// checks every output before it applies any ([`Writer::apply`]).
+    pub fn check(
+        &self,
+        group: Option<&Group>,
+        allow_disk: bool,
+    ) -> Result<WriterSettings, FilesError> {
+        let access = Access::new(group)?;
+        if !allow_disk {
+            check_in_memory(&self.dir)?;
+        }
+        check_group(&self.dir, &access)?;
+        Ok(WriterSettings { access })
+    }
+
+    /// Settings [`Writer::check`] accepted, for the generations written
+    /// from now on, and for the directory itself if the agent owns it.
+    pub fn apply(&mut self, settings: WriterSettings) {
+        adopt_root_group(&self.dir, &settings.access);
+        self.access = settings.access;
     }
 
     /// Writes `files` as the new set: a new generation, `..data` swapped
@@ -475,6 +545,79 @@ fn set_access(path: &Path, mode: u32, access: &Access, _kind: Kind) -> Result<()
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
         .map_err(io("setting the mode of", path))
 }
+
+/// Whether the agent can give its files `access`'s group (on Linux, only a
+/// group it's in, without `CAP_CHOWN`): a test file given it, so a group
+/// it can't give is refused at once, never at every write after.
+#[cfg(unix)]
+fn check_group(dir: &Path, access: &Access) -> Result<(), FilesError> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let Some(group) = access.group else {
+        return Ok(());
+    };
+    let probe = dir.join(GROUP_PROBE);
+    // One left by an agent that stopped here.
+    let _ = std::fs::remove_file(&probe);
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&probe)
+        .map_err(io("creating", &probe))?;
+    let given = std::os::unix::fs::fchown(&file, None, Some(group));
+    drop(file);
+    std::fs::remove_file(&probe).map_err(io("removing", &probe))?;
+    given.map_err(|e| FilesError::Group {
+        group: group.to_string(),
+        reason: format!(
+            "the agent can't give its files this group ({e}): it must be one of the agent's groups"
+        ),
+    })
+}
+
+/// Windows: any account or group can be put in an access list.
+#[cfg(windows)]
+fn check_group(_dir: &Path, _access: &Access) -> Result<(), FilesError> {
+    Ok(())
+}
+
+/// Gives the output directory itself `access`'s group, if the agent owns
+/// it (it made it, or was given it) and it has another: the application
+/// must be able to enter it to reach the files. One someone else owns is
+/// left as it is, with a warning. Never fails: [`check_group`] said the
+/// group can be given; a failure is logged.
+#[cfg(unix)]
+fn adopt_root_group(dir: &Path, access: &Access) {
+    use std::os::unix::fs::MetadataExt as _;
+    let Some(group) = access.group else { return };
+    let Ok(metadata) = std::fs::metadata(dir) else {
+        return;
+    };
+    if metadata.gid() == group {
+        return;
+    }
+    if metadata.uid() != rustix::process::geteuid().as_raw() {
+        tracing::warn!(
+            dir = %dir.display(),
+            group,
+            "the output directory isn't the agent's and has another group: the application may not reach its files"
+        );
+        return;
+    }
+    match std::os::unix::fs::chown(dir, None, Some(group)) {
+        Ok(()) => {
+            tracing::info!(dir = %dir.display(), group, "the output directory's group changed")
+        }
+        Err(e) => {
+            tracing::warn!(dir = %dir.display(), group, error = %e, "changing the output directory's group failed")
+        }
+    }
+}
+
+/// Windows: a file is opened by its path without rights on the folders
+/// above it (traverse checking is bypassed for everyone by default).
+#[cfg(windows)]
+fn adopt_root_group(_dir: &Path, _access: &Access) {}
 
 /// A protected access list (nothing inherited): the agent's account, SYSTEM
 /// and Administrators everything; the group reading (and, for a directory,
