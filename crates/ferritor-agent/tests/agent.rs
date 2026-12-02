@@ -1516,13 +1516,16 @@ async fn a_removed_output_is_left_alone() {
 
 /// `run` reloads when its config file changes: a secret added is written
 /// within the check, though rounds are an hour apart; a file that doesn't
-/// load keeps the running config, and the next edit applies.
+/// load keeps the running config and starts no round, and the next edit
+/// applies; an edit keeping the file's size and modification time is seen
+/// too.
 #[tokio::test]
 async fn run_reloads_when_the_config_file_changes() {
     let env = Env::new().await.unwrap();
     env.grants.allow(AGENT, Action::Read, "billing/app");
     env.put("billing/app/db", "d1").await.unwrap();
     env.put("billing/app/api", "a1").await.unwrap();
+    env.put("billing/app/apj", "j1").await.unwrap();
     let out = env.out("app");
     let top = "interval_secs = 3600\nwatch = false";
     let path = env.dir.join("agent.toml");
@@ -1542,9 +1545,15 @@ async fn run_reloads_when_the_config_file_changes() {
     });
     assert!(wait_for_file(&out.join("db")).await);
 
+    let reads = env.decisions("read").len();
     std::fs::write(&path, "not = [toml").unwrap();
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(read(&out, "db").as_deref(), Some("d1"));
+    assert_eq!(
+        env.decisions("read").len(),
+        reads,
+        "a round after a failed reload"
+    );
 
     std::fs::write(
         &path,
@@ -1563,6 +1572,23 @@ async fn run_reloads_when_the_config_file_changes() {
         "the edit wasn't applied"
     );
     assert_eq!(read(&out, "api").as_deref(), Some("a1"));
+
+    // The same size, the same modification time: still a change.
+    let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
+    let text = std::fs::read_to_string(&path)
+        .unwrap()
+        .replace("billing/app/api", "billing/app/apj");
+    std::fs::write(&path, text).unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_modified(modified)
+        .unwrap();
+    assert!(
+        wait_for_file(&out.join("apj")).await,
+        "an edit keeping the size and time wasn't seen"
+    );
     stop.send(()).ok();
     running.await.unwrap();
     env.destroy().await.unwrap();
@@ -1577,4 +1603,104 @@ async fn wait_for_file(path: &Path) -> bool {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     false
+}
+
+/// A reload changing the server settings (here only the CA file's path)
+/// reads every secret again from there, a pinned version included; one
+/// that doesn't leaves a delivered pin alone.
+#[tokio::test]
+async fn a_new_server_reads_even_a_pinned_version_again() {
+    let env = Env::new().await.unwrap();
+    env.grants.allow(AGENT, Action::Read, "billing/app");
+    env.put("billing/app/db", "d1").await.unwrap();
+    let out = env.out("app");
+    let outputs = output(&out, "", &["path = \"billing/app/db\"\nversion = 1"]);
+    let mut agent = env.agent("", &outputs).unwrap();
+    let t0 = Instant::now();
+    assert_eq!(agent.poll(t0).await.calls, 1);
+
+    agent.reload(env.config("", &outputs).unwrap(), t0).unwrap();
+    assert_eq!(agent.poll(t0 + INTERVAL).await.calls, 0);
+
+    std::fs::copy(env.dir.join("ca.pem"), env.dir.join("ca-copy.pem")).unwrap();
+    let text = env
+        .config_text("", &outputs)
+        .replace("ca.pem", "ca-copy.pem");
+    let reloaded = agent.reload(Config::parse(&text).unwrap(), t0).unwrap();
+    assert!(reloaded.reconnected);
+    assert_eq!(agent.poll(t0 + 2 * INTERVAL).await.calls, 1);
+    assert_eq!(agent.poll(t0 + 3 * INTERVAL).await.calls, 0);
+    env.destroy().await.unwrap();
+}
+
+/// With `detect = "list"` too: after a server change the value is read
+/// again though the new server lists the same version; after that, the
+/// listing alone suffices again.
+#[tokio::test]
+async fn a_new_server_reads_a_listed_secret_again() {
+    let env = Env::new().await.unwrap();
+    env.grants.allow(AGENT, Action::Read, "billing/app");
+    env.grants.allow(AGENT, Action::List, "billing/app");
+    env.put("billing/app/db", "d1").await.unwrap();
+    let out = env.out("app");
+    let outputs = output(&out, "", &["path = \"billing/app/db\"\ndetect = \"list\""]);
+    let mut agent = env.agent("", &outputs).unwrap();
+    let t0 = Instant::now();
+    agent.poll(t0).await;
+    let gets = || env.decisions("read").len();
+    assert_eq!(gets(), 1);
+    agent.poll(t0 + INTERVAL).await;
+    assert_eq!(gets(), 1, "read though the listing showed the same version");
+
+    std::fs::copy(env.dir.join("ca.pem"), env.dir.join("ca-copy.pem")).unwrap();
+    let text = env
+        .config_text("", &outputs)
+        .replace("ca.pem", "ca-copy.pem");
+    agent.reload(Config::parse(&text).unwrap(), t0).unwrap();
+    agent.poll(t0 + 2 * INTERVAL).await;
+    assert_eq!(gets(), 2, "not read again from the new server");
+    agent.poll(t0 + 3 * INTERVAL).await;
+    assert_eq!(gets(), 2);
+    env.destroy().await.unwrap();
+}
+
+/// A path refused with `PERMISSION_DENIED`, removed by one reload and
+/// added back by the next while its backoff lasts, isn't asked for sooner.
+#[tokio::test]
+async fn a_denied_path_removed_and_added_back_keeps_its_backoff() {
+    let env = Env::new().await.unwrap();
+    env.grants.allow(AGENT, Action::Read, "billing/app/api");
+    env.put("billing/app/db", "d1").await.unwrap();
+    env.put("billing/app/api", "a1").await.unwrap();
+    let out = env.out("app");
+    let both = output(
+        &out,
+        "",
+        &["path = \"billing/app/db\"", "path = \"billing/app/api\""],
+    );
+    let api_only = output(&out, "", &["path = \"billing/app/api\""]);
+    let mut agent = env.agent("", &both).unwrap();
+    let t0 = Instant::now();
+    agent.poll(t0).await;
+    let denied = || {
+        env.decisions("read")
+            .iter()
+            .filter(|(_, decision)| decision == "denied")
+            .count()
+    };
+    assert_eq!(denied(), 1);
+
+    agent
+        .reload(env.config("", &api_only).unwrap(), t0)
+        .unwrap();
+    agent.poll(t0 + INTERVAL / 4).await;
+    agent.reload(env.config("", &both).unwrap(), t0).unwrap();
+    agent.poll(t0 + INTERVAL / 2).await;
+    assert_eq!(denied(), 1, "asked again before the backoff ended");
+    assert_eq!(agent.secret_counts().refused, 1);
+
+    // Once it ends, asked again.
+    agent.poll(t0 + INTERVAL * 11 / 10).await;
+    assert_eq!(denied(), 2);
+    env.destroy().await.unwrap();
 }

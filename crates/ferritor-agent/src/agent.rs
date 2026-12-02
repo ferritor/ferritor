@@ -129,6 +129,9 @@ struct ReadState {
     /// `list`, not `read`), or that file would come back from the value
     /// another file kept.
     removes_any: bool,
+    /// The value came from a server the agent no longer uses (a reload
+    /// changed the server settings): read again even if pinned.
+    unconfirmed: bool,
 }
 
 impl ReadState {
@@ -142,6 +145,7 @@ impl ReadState {
             generation: 0,
             removes: true,
             removes_any: false,
+            unconfirmed: false,
         }
     }
 
@@ -160,7 +164,7 @@ impl ReadState {
     }
 
     fn due(&self, now: Instant) -> bool {
-        if self.version.is_some() && self.delivered.is_some() {
+        if self.version.is_some() && self.delivered.is_some() && !self.unconfirmed {
             // Pinned and delivered: never asked again.
             return false;
         }
@@ -320,6 +324,7 @@ impl OutputState {
                     read.delivered = old.delivered.take();
                     read.refused = old.refused.take();
                     read.generation = old.generation;
+                    read.unconfirmed = old.unconfirmed;
                 }
                 None => read.refused = denied_for(denied, &read.path),
             }
@@ -439,6 +444,10 @@ pub struct Agent {
     jitter: Jitter,
     /// `[metrics]` as the agent started: a reload can't change it.
     metrics: MetricsConfig,
+    /// `PERMISSION_DENIED` backoffs of paths a reload left no read for,
+    /// until they end: a path removed and added back by later reloads is
+    /// still asked for no sooner.
+    denied: Vec<(SecretPath, Refused)>,
 }
 
 impl Agent {
@@ -462,6 +471,7 @@ impl Agent {
             last_error: None,
             jitter: Jitter::new(),
             metrics: config.metrics,
+            denied: Vec::new(),
         })
     }
 
@@ -477,7 +487,11 @@ impl Agent {
     pub fn reload(&mut self, config: Config, now: Instant) -> Result<Reloaded, FilesError> {
         let mut prepared = Vec::with_capacity(config.outputs.len());
         for output in &config.outputs {
-            let old = self.outputs.iter().position(|o| o.config.dir == output.dir);
+            let key = crate::config::dir_key(&output.dir);
+            let old = self
+                .outputs
+                .iter()
+                .position(|o| crate::config::dir_key(&o.config.dir) == key);
             prepared.push(
                 match old.and_then(|i| self.outputs.get(i).map(|o| (i, o))) {
                     Some((i, old))
@@ -501,7 +515,7 @@ impl Agent {
 
         // Nothing can fail from here on.
         let mut reloaded = Reloaded::default();
-        let denied: Vec<(SecretPath, Refused)> = self
+        let mut denied: Vec<(SecretPath, Refused)> = self
             .outputs
             .iter()
             .flat_map(|o| &o.reads)
@@ -510,6 +524,8 @@ impl Agent {
                     .filter(|refused| refused.kind == Revoked::PermissionDenied)
                     .map(|refused| (r.path.clone(), refused))
             })
+            .chain(std::mem::take(&mut self.denied))
+            .filter(|(_, refused)| refused.next_try > now)
             .collect();
         let mut old: Vec<Option<OutputState>> = std::mem::take(&mut self.outputs)
             .into_iter()
@@ -559,10 +575,22 @@ impl Agent {
                 "the server settings changed; connecting again"
             );
             self.connection = Connection::new(config.server);
-            // A transient backoff was the old server's.
+            // A transient backoff was the old server's, and so are the
+            // values: even a pinned one is read again from the new one.
             self.retry = None;
+            for read in self.outputs.iter_mut().flat_map(|o| &mut o.reads) {
+                read.unconfirmed = read.delivered.is_some();
+            }
             reloaded.reconnected = true;
         }
+        denied.retain(|(path, _)| {
+            !self
+                .outputs
+                .iter()
+                .flat_map(|o| &o.reads)
+                .any(|r| &r.path == path)
+        });
+        self.denied = denied;
         if config.interval != self.interval {
             self.interval = config.interval;
             let soon = now + self.jitter.spread(self.round_interval());
@@ -882,10 +910,13 @@ impl Agent {
                             continue;
                         }
                         Some(Listed::Version(listed)) => {
-                            let unchanged = read
-                                .delivered
-                                .as_ref()
-                                .is_some_and(|d| d.version == *listed);
+                            // A value from a server the agent no longer
+                            // uses is read again, whatever version it lists.
+                            let unchanged = !read.unconfirmed
+                                && read
+                                    .delivered
+                                    .as_ref()
+                                    .is_some_and(|d| d.version == *listed);
                             if unchanged && !(read.removes_any && read.refused.is_some()) {
                                 read.refused = None;
                                 continue;
@@ -1022,6 +1053,7 @@ fn accept(read: &mut ReadState, reply: pb::GetSecretResponse) {
     let Some(secret) = reply.secret else { return };
     let version = secret.metadata.map_or(0, |m| m.version);
     let value = Zeroizing::new(secret.value);
+    read.unconfirmed = false;
     if let Some(refused) = read.refused.take() {
         tracing::info!(path = %read.path, was = ?refused.kind, version, "readable again");
     }

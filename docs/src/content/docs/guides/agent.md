@@ -103,7 +103,7 @@ Top level:
 |---|---|---|
 | `dir` | (required) | absolute; created (`0750`) if missing; must be in memory (tmpfs, ramfs) |
 | `allow_disk` | false | allow a directory that isn't in memory: the values then reach a disk. Required on Windows, which has none |
-| `group` | the directory's | the files' and directories' group (numeric). The agent must be a member: it has no `CAP_CHOWN`. In Kubernetes, leave it unset and use the pod's `fsGroup`. On Windows, an account or group name instead ([Windows](/guides/agent-windows)) |
+| `group` | the directory's | the files' and directories' group (numeric). The agent must be a member: it has no `CAP_CHOWN` (checked at startup, with a test file). The output directory takes it too if the agent owns it. In Kubernetes, leave it unset and use the pod's `fsGroup`. On Windows, an account or group name instead ([Windows](/guides/agent-windows)) |
 | `mode` | `0o440` | its files' mode, unless a secret gives its own. Never any permission for others (refused): share through the group. On Windows only its group bits count: whether `group` may read |
 | `on_revoked` | `keep` | its secrets' default (below) |
 | `list_prefix` | the secrets' parents | with `detect = "list"`: the one prefix to list (below) |
@@ -148,8 +148,8 @@ together: see [workload identity](/guides/workload-identity#the-exchange)).
 
 ## Reloading the config
 
-`run` applies an edited config without a restart: it looks at the file
-every 5 seconds (its modification time and size, through a symlink, so a
+`run` applies an edited config without a restart: it reads the file every
+5 seconds and reloads when its contents change (through a symlink, so a
 ConfigMap's update counts), and on Linux reloads at SIGHUP too. `once`
 reads it once.
 
@@ -159,23 +159,32 @@ reads it once.
   counted by `ferritor_agent_config_reloads_total{result="failed"}`; the
   next edit tries again.
 - **What a secret knew carries over**: its value, and a refusal with its
-  backoff. A reload never makes the agent ask sooner for a path it was
-  refused: that would cost a denial from the identity's budget (see
-  [failures](#failures)). A `PERMISSION_DENIED` backoff carries over even to
-  the path with another `version` or `detect`, or in another output.
+  backoff, while its path, `version` and `detect` stay the same. A reload
+  never makes the agent ask sooner for a path refused with
+  `PERMISSION_DENIED`, which would cost a denial from the identity's budget
+  (see [failures](#failures)): that backoff carries over to the path with
+  another `version` or `detect`, in another output, or removed and added
+  back while it lasts. A `not_found` or `invalid` refusal doesn't: with
+  another `version` or `detect` the path is asked for at once, so fixing a
+  wrong version applies without waiting.
 - **Added, removed or changed secrets, files, modes, `on_revoked`,
   `required`, `detect`, `on_change`, `group`, `allow_disk`,
   `interval_secs`, `watch`**: a round follows at once, reads what's new,
-  and writes the set again if a file's value, name or mode changes (telling
-  the application, as after any write); nothing is written when nothing
-  would differ. A file no longer in the config has its link removed with
+  and writes the set again if a file's value, name or mode changes, or the
+  output's `group` (telling the application, as after any write); nothing
+  is written when nothing would differ. A file no longer in the config has its link removed with
   that write.
 - **Outputs** are matched by `dir`: another `dir` is one output removed and
   one added. An output removed is no longer updated and left as it is,
   its files included: the agent never deletes a directory the config no
   longer names.
 - **The server, `ca`, `cert`, `key`, `token_file` or `exchange` changed**:
-  the agent connects again (exchanging its token again).
+  the agent connects again (exchanging its token again), and reads every
+  secret again from there, a pinned version included.
+- **A new `group`** must be one the agent can give its files (one of its
+  groups), checked before the reload applies; the output directory takes
+  it too if the agent owns it (otherwise a warning: the application must
+  still be able to enter it).
 - **`[metrics]` takes a restart**: a change is logged and the rest
   applied.
 

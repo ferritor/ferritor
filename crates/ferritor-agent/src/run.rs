@@ -9,7 +9,7 @@
 //! ([`Reloading`]).
 
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
 
 use ferritor_core::path::SecretPath;
 use ferritor_core::proto::v1 as pb;
@@ -64,32 +64,19 @@ pub async fn once(agent: &mut Agent, wait: Duration) -> Result<(), OnceError> {
 /// this, however far apart the rounds are.
 pub const RELOAD_CHECK: Duration = Duration::from_secs(5);
 
-/// What tells the config file changed: its modification time and length,
-/// and on Unix its inode, following symlinks (a ConfigMap's `..data` swap
-/// counts). `None`: it can't be read now.
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct Stamp {
-    modified: Option<SystemTime>,
-    len: u64,
-    #[cfg(unix)]
-    inode: u64,
-}
-
-fn stamp(path: &Path) -> Option<Stamp> {
-    let metadata = std::fs::metadata(path).ok()?;
-    Some(Stamp {
-        modified: metadata.modified().ok(),
-        len: metadata.len(),
-        #[cfg(unix)]
-        inode: std::os::unix::fs::MetadataExt::ino(&metadata),
-    })
+/// The config file's contents now, through a symlink (a ConfigMap's
+/// `..data` swap included); `None` while it can't be read. The contents,
+/// not the file's times or size: an edit that keeps those is a change too.
+fn contents(path: &Path) -> Option<Vec<u8>> {
+    std::fs::read(path).ok()
 }
 
 /// When `run` reloads the config: its file changed (looked at every
 /// [`RELOAD_CHECK`]), or, on Unix, at SIGHUP ([`Reloading::on_hangup`]).
 pub struct Reloading {
     path: PathBuf,
-    stamp: Option<Stamp>,
+    /// The file as it was last loaded (or found not to load).
+    contents: Option<Vec<u8>>,
     every: Duration,
     /// Kept across waits (a wait is dropped whenever something else
     /// happens first), so a busy watch stream can't keep putting it off.
@@ -99,12 +86,12 @@ pub struct Reloading {
 }
 
 impl Reloading {
-    /// Watches the config file at `path`, as it is now: taken before the
+    /// Watches the config file at `path`, as it is now: read before the
     /// config is loaded from it, so an edit in between is a change.
     pub fn new(path: &Path) -> Self {
         Self {
             path: path.to_owned(),
-            stamp: stamp(path),
+            contents: contents(path),
             every: RELOAD_CHECK,
             ticks: None,
             #[cfg(unix)]
@@ -129,8 +116,8 @@ impl Reloading {
         Ok(())
     }
 
-    /// Resolves when a reload is asked for. The stamp is taken before the
-    /// file is read, so an edit while it's read is another change.
+    /// Resolves when a reload is asked for: the file's contents changed, or
+    /// SIGHUP. What's compared is what [`Reloading::reload`] loads.
     async fn asked(&mut self) {
         let every = self.every;
         let ticks = self.ticks.get_or_insert_with(|| {
@@ -152,15 +139,12 @@ impl Reloading {
             let hangup = std::future::pending::<()>();
             tokio::select! {
                 _ = ticks.tick() => {
-                    let now = stamp(&self.path);
-                    if now != self.stamp {
-                        self.stamp = now;
+                    if contents(&self.path) != self.contents {
                         return;
                     }
                 }
                 () = hangup => {
                     tracing::info!("SIGHUP: reloading the config");
-                    self.stamp = stamp(&self.path);
                     return;
                 }
             }
@@ -169,13 +153,22 @@ impl Reloading {
 
     /// Loads the config and applies it, all or nothing: a config that
     /// doesn't load, or an output it can't open, leaves the running one in
-    /// force (logged, counted); the next change tries again.
-    fn reload(&self, agent: &mut Agent, watching: &mut Watching) {
-        let applied = match Config::load(&self.path) {
-            Err(e) => {
+    /// force (logged, counted); the next change tries again. Whether it was
+    /// applied.
+    fn reload(&mut self, agent: &mut Agent, watching: &mut Watching) -> bool {
+        let read = contents(&self.path);
+        let loaded = match &read {
+            Some(text) => std::str::from_utf8(text)
+                .map_err(|_| "not UTF-8".to_owned())
+                .and_then(|text| Config::parse(text).map_err(|e| error_chain(&e))),
+            None => Config::load(&self.path).map_err(|e| error_chain(&e)),
+        };
+        self.contents = read;
+        let applied = match loaded {
+            Err(error) => {
                 tracing::error!(
                     path = %self.path.display(),
-                    error = %error_chain(&e),
+                    error,
                     "the config changed but doesn't load; still running the previous one"
                 );
                 false
@@ -198,6 +191,7 @@ impl Reloading {
             },
         };
         crate::metrics::agent().config_reload(applied);
+        applied
     }
 }
 
@@ -308,6 +302,10 @@ pub async fn run(
     stop: impl std::future::Future<Output = ()>,
 ) {
     tokio::pin!(stop);
+    if reloading.is_some() {
+        // Both results from 0, so the first failure is an increase.
+        crate::metrics::agent().config_reloads_known();
+    }
     let mut watching = Watching::new();
     loop {
         tokio::select! {
@@ -335,11 +333,14 @@ pub async fn run(
                     }
                 }
                 () = &mut stop => return,
+                // Applied: a round at once, to write what changed. Not
+                // applied: nothing changed, the rounds keep their times.
                 () = reload_asked(&mut reloading) => {
-                    if let Some(reloading) = &reloading {
-                        reloading.reload(agent, &mut watching);
+                    if let Some(reloading) = &mut reloading
+                        && reloading.reload(agent, &mut watching)
+                    {
+                        break;
                     }
-                    break;
                 }
                 message = watching.next() => match message {
                     // Subscribed: what changed before it is read by a round,

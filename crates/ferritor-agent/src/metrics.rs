@@ -367,6 +367,15 @@ impl AgentMetrics {
         self.watch_events.add(1, &[KeyValue::new("event", event)]);
     }
 
+    /// Both results' series at 0 (`run` with reloading): a series that
+    /// appears only at the first failure wouldn't show it as an increase.
+    pub fn config_reloads_known(&self) {
+        for result in ["ok", "failed"] {
+            self.config_reloads
+                .add(0, &[KeyValue::new("result", result)]);
+        }
+    }
+
     pub fn config_reload(&self, ok: bool) {
         self.config_reloads.add(
             1,

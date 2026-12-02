@@ -316,6 +316,67 @@ fn the_group_is_set() {
     assert_eq!(std::fs::metadata(&set).unwrap().gid(), gid);
 }
 
+/// A group the agent can't give its files (one it isn't in, without
+/// `CAP_CHOWN`) is refused when the directory is opened, and by a reload's
+/// check, rather than failing every write after; nothing is left behind.
+#[cfg(unix)]
+#[test]
+fn a_group_the_agent_cant_give_is_refused() {
+    if rustix::process::geteuid().is_root() {
+        eprintln!("skipped: root may give any group");
+        return;
+    }
+    let groups = rustix::process::getgroups().unwrap();
+    let Some(other) = (1..65_534_u32).find(|gid| {
+        !groups.iter().any(|g| g.as_raw() == *gid) && rustix::process::getgid().as_raw() != *gid
+    }) else {
+        return;
+    };
+    let dir = Dir::temp("foreign-group").unwrap();
+    let foreign = ferritor_agent::files::Group::Id(other);
+    assert!(matches!(
+        Writer::open(&dir.0, Some(&foreign), true),
+        Err(FilesError::Group { .. })
+    ));
+    let writer = Writer::open(&dir.0, None, true).unwrap();
+    assert!(matches!(
+        writer.check(Some(&foreign), true),
+        Err(FilesError::Group { .. })
+    ));
+    let left: Vec<_> = std::fs::read_dir(&dir.0).unwrap().collect();
+    assert!(left.is_empty(), "{left:?}");
+}
+
+/// A new group applied by a reload reaches the output directory itself
+/// (the agent owns it here), so the application can still enter it.
+#[cfg(unix)]
+#[test]
+fn a_new_group_reaches_the_directory_the_agent_owns() {
+    use std::os::unix::fs::MetadataExt as _;
+    let own = rustix::process::getgid().as_raw();
+    let Some(other) = rustix::process::getgroups()
+        .unwrap()
+        .into_iter()
+        .map(|g| g.as_raw())
+        .find(|g| *g != own)
+    else {
+        eprintln!("skipped: the user is in one group only");
+        return;
+    };
+    let dir = Dir::temp("regroup").unwrap();
+    let mut writer =
+        Writer::open(&dir.0, Some(&ferritor_agent::files::Group::Id(own)), true).unwrap();
+    assert_eq!(std::fs::metadata(&dir.0).unwrap().gid(), own);
+    let settings = writer
+        .check(Some(&ferritor_agent::files::Group::Id(other)), true)
+        .unwrap();
+    writer.apply(settings);
+    assert_eq!(std::fs::metadata(&dir.0).unwrap().gid(), other);
+    writer.write(&[file("a", "1", 0o440)]).unwrap();
+    let set = dir.0.join(std::fs::read_link(dir.0.join(DATA)).unwrap());
+    assert_eq!(std::fs::metadata(set.join("a")).unwrap().gid(), other);
+}
+
 /// On Windows the group is an account or group name: it may read a file
 /// whose mode gives the group read, and list the generation's directory;
 /// a file the mode keeps from the group (0o400) it can't open. No other
