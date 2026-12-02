@@ -12,3 +12,4 @@ pub mod files;
 pub mod metrics;
 mod notify;
 pub mod run;
+pub mod template;

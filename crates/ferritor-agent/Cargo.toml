@@ -9,6 +9,7 @@ edition.workspace = true
 # an application (`docs/src/content/docs/guides/agent.md`), `ferritor-csi-provider` once per
 # Kubernetes node for every pod on it (`docs/src/content/docs/guides/csi.md`).
 [dependencies]
+base64.workspace = true
 ferritor-client.workspace = true
 ferritor-core.workspace = true
 ferritor-metrics.workspace = true
@@ -44,6 +45,8 @@ windows-service.workspace = true
 tonic-prost-build.workspace = true
 
 [dev-dependencies]
+# The `dotenv` filter's reader, read back in its tests.
+dotenvy.workspace = true
 ferritor-testkit.workspace = true
 
 # The server crates are for the end-to-end tests only (a server in process,

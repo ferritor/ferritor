@@ -1401,7 +1401,9 @@ version = "1.2.0"
 name = "ferritor-agent"
 version = "1.2.0"
 dependencies = [
+ "base64 0.23.1",
  "clap",
+ "dotenvy",
  "ferritor-client",
  "ferritor-core",
  "ferritor-datastore",
