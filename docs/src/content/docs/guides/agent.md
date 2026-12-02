@@ -173,7 +173,9 @@ reads it once.
   and writes the set again if a file's value, name or mode changes, or the
   output's `group` (telling the application, as after any write); nothing
   is written when nothing would differ. A file no longer in the config has its link removed with
-  that write.
+  that write, and so does a file given another path (or `version`, or
+  `detect`) until that one has a value: a name never keeps the old
+  secret's value.
 - **Outputs** are matched by `dir`: another `dir` is one output removed and
   one added. An output removed is no longer updated and left as it is,
   its files included: the agent never deletes a directory the config no

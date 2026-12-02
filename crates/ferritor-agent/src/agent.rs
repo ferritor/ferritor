@@ -307,7 +307,9 @@ impl OutputState {
     /// read that isn't the same keeps a `PERMISSION_DENIED` backoff of the
     /// path's from anywhere (`denied`): that's what the identity's denial
     /// budget counts. The set is written again if its files' names or modes
-    /// changed, or its group (`regroup`).
+    /// changed, its group (`regroup`), or a file's read (another path,
+    /// version or `detect`): its name never keeps the old read's value,
+    /// even while the new one has none.
     fn carry_over(
         &mut self,
         mut previous: Before,
@@ -329,6 +331,9 @@ impl OutputState {
                 None => read.refused = denied_for(denied, &read.path),
             }
         }
+        // A name that held another read's value: that value must go, even
+        // while the new read has none to put there.
+        let mut reread = false;
         for index in 0..self.files.len() {
             let Some(file) = self.files.get(index) else {
                 continue;
@@ -343,12 +348,18 @@ impl OutputState {
                 .then_some(old.in_file)
                 .flatten()
             });
+            reread |= in_file.is_none()
+                && previous
+                    .files
+                    .iter()
+                    .any(|old| old.config.file == file.config.file && old.in_file.is_some());
             if let Some(file) = self.files.get_mut(index) {
                 file.in_file = in_file;
             }
         }
         self.written = previous.written;
-        self.unsettled = previous.unsettled || regroup || self.layout() != previous.layout;
+        self.unsettled =
+            previous.unsettled || regroup || reread || self.layout() != previous.layout;
     }
 
     /// A new output after a reload: only the paths' `PERMISSION_DENIED`
