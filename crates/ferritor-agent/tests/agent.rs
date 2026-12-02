@@ -1414,6 +1414,40 @@ async fn a_reload_renaming_a_file_writes_the_set_again() {
     env.destroy().await.unwrap();
 }
 
+/// A reload pointing a file at another path never leaves the old path's
+/// value under its name: the set is written again without it until the new
+/// path has a value (here never: it's refused).
+#[tokio::test]
+async fn a_file_given_another_path_never_keeps_the_old_value() {
+    let env = Env::new().await.unwrap();
+    env.grants.allow(AGENT, Action::Read, "billing/app");
+    env.put("billing/app/db", "d1").await.unwrap();
+    env.put("billing/other/db", "o1").await.unwrap();
+    let out = env.out("app");
+    let outputs = output(&out, "", &["path = \"billing/app/db\""]);
+    let mut agent = env.agent("", &outputs).unwrap();
+    let t0 = Instant::now();
+    agent.poll(t0).await;
+    assert_eq!(read(&out, "db").as_deref(), Some("d1"));
+
+    agent
+        .reload(
+            env.config(
+                "",
+                &output(&out, "", &["path = \"billing/other/db\"\nrequired = false"]),
+            )
+            .unwrap(),
+            t0,
+        )
+        .unwrap();
+    let round = agent.poll(t0 + INTERVAL).await;
+    assert_eq!(round.written, 1);
+    assert!(read(&out, "db").is_none());
+    // Nothing more to write while it stays refused.
+    assert_eq!(agent.poll(t0 + 2 * INTERVAL).await.written, 0);
+    env.destroy().await.unwrap();
+}
+
 /// A reload changing only `allow_disk` writes nothing and tells the
 /// application nothing: no file would differ. (A directory in memory, so
 /// `allow_disk = false` is accepted.)
