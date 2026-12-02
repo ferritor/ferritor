@@ -575,8 +575,9 @@ outside, or where a mistake would weaken a guarantee:
 | `policy_encoding` | the stored policies' MAC messages | different rows (or sets) never encode alike, near-misses included (a field boundary moved, an item moved between lists) |
 | `audit_verify` | `ferritor audit verify` on any bytes | no panic; proven only if every chain is one a writer wrote (the seeds') |
 | `audit_tamper` | real logs from `Chain`, then edited (lines deleted, copied, swapped, inserted, cut, bits flipped) | unedited: each chain judged as written; edited: proven only if still made of the genuine chains |
+| `csi_yaml` | the CSI provider's list parameters (`csi::yaml`: `objects`, `templates`) | any text: a value or a refusal, never a panic, never past either size limit; any JSON within the limits (the lists the parameters took before YAML) parses to the same value |
 | `crl_parse` | `Crls::parse` (`[tls] crl`): a CRL's DER, the file's text, or a CA certificate | no panic; a file that loads has one CRL per client CA |
-| `template` | the agent's and the CSI provider's templates (`ferritor-agent`'s `template`): any text, templates built from pieces, every filter on any value | no panic; text without a placeholder comes back as it is; a built template parses back into its pieces and renders as its literals and filtered values; each filter accepts exactly what its rules allow and its output reads back as the value (`dotenv` through dotenvy itself); a refusal writes nothing |
+| `template` | the agent's and the CSI provider's templates (`ferritor-agent`'s `template`): any text, templates built from pieces, every filter on any value | no panic; text without a placeholder comes back as it is; a built template parses back into its pieces and renders as its literals and filtered values; each filter accepts exactly what its rules allow, writes exactly `encoded_len` bytes (what a render reserves) and its output reads back as the value (`dotenv` through dotenvy itself); a refusal writes nothing |
 
 The fuzz crate is its own workspace (`fuzz/Cargo.toml`, `fuzz/Cargo.lock`),
 outside the main build. Its lockfile is the main one plus the fuzz crates,

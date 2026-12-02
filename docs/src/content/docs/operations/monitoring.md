@@ -205,6 +205,7 @@ backtrace on stderr, in the journal.
 | `ferritor.agent.watch.events` | `ferritor_agent_watch_events_total` | counter | `event` (ready, changed, resync, ended, failed) |
 | `ferritor.agent.config.reloads` | `ferritor_agent_config_reloads_total` | counter | `result` (ok; failed: the new config didn't load or an output couldn't be opened, the running one kept): its file changed, or SIGHUP |
 | `ferritor.agent.secrets` | `ferritor_agent_secrets` | gauge | One per secret an output reads (files and templates' inputs of an output with the same path, `version` and `detect` count once). `state` (current: readable, its value in every file using it; refused: for good, its file per `on_revoked`; pending: neither yet, not read or not written: the first set waiting for a required secret, a write that failed) |
+| `ferritor.agent.templates` | `ferritor_agent_templates` | gauge | One per `[[output.template]]`. `state` (current: rendered from its inputs' latest values; stale: an input refused for good, its last value kept, `on_revoked = "keep"`; removed: an input refused for good and its file gone, or never written; pending: an input not read yet, or not written yet; failed: a filter refused an input's value, its file left out) |
 | `ferritor.agent.last_success` | `ferritor_agent_last_success_seconds` | gauge (unix s) | when a round last succeeded; absent before the first |
 | `ferritor.agent.watch.ready` | `ferritor_agent_watch_ready` | gauge | 1 while a ready stream covers every watched secret |
 | `ferritor.agent.certificate.expiry` | `ferritor_agent_certificate_expiry_seconds` | gauge (unix s) | the client certificate in use: from its file, or as exchanged |
@@ -214,7 +215,7 @@ intervals (the files have stopped following the server; while a watch
 stream is ready rounds stretch to ten intervals, at most ten minutes, so
 allow for that: 15 minutes is a fair default), any
 `ferritor_agent_secrets{state="refused"}` or `{state="pending"}` that
-lasts, a failed reload
+lasts, any `ferritor_agent_templates{state="failed"}`, a failed reload
 (`increase(ferritor_agent_config_reloads_total{result="failed"}[1h]) > 0`:
 an edit that isn't in force, the log says why), a
 `ferritor_agent_certificate_expiry_seconds` near (a certificate from files
@@ -299,7 +300,8 @@ Three Grafana dashboards, one per binary, are in the repository's
   reloads and housekeeping.
 - `ferritor-agent.json`: per pod, how long since its last good round, its
   secrets by state, its watch and its certificate's expiry; rounds, calls
-  to the server, writes, exchanges and notifications.
+  to the server, writes, exchanges and notifications; templates by state
+  and config reloads.
 - `ferritor-csi.json`: mounts by result and their latency, the calls to
   the server behind them and what memory answered instead, exchanges,
   watch streams, identities and volumes.

@@ -184,6 +184,42 @@ pub struct Output {
     /// What `list` detection lists, for the secrets that use it: the
     /// output's `list_prefix`, or the distinct parents of their paths.
     pub list_prefixes: Vec<SecretPath>,
+    /// `[exec]`'s variables (`dir` is [`EXEC_DIR`]): its templates are the
+    /// variables, named by `file`, kept in memory for `exec`'s command,
+    /// never written anywhere.
+    pub env: bool,
+}
+
+/// The `dir` `[exec]`'s output goes by: never a directory (an output's
+/// `dir` is absolute), so it never matches one.
+pub const EXEC_DIR: &str = "[exec]";
+
+/// The longest `[exec]` may wait for its command to stop (`grace_secs`).
+pub const MAX_EXEC_GRACE: Duration = Duration::from_secs(600);
+
+/// What `exec` does once a variable's value changes: a running process
+/// can't take a new environment.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ExecChange {
+    /// Stop the command (SIGTERM, then SIGKILL after `grace_secs`) and
+    /// start it again with the new values.
+    #[default]
+    Restart,
+    /// Stop the command and exit with it, for a supervisor to start both
+    /// again.
+    Exit,
+    /// Log it; the command keeps the values it started with.
+    None,
+}
+
+/// `[exec]`: how `exec` runs its command (the variables are an output of
+/// the config's, [`Output::env`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Exec {
+    pub on_change: ExecChange,
+    /// How long a stopped command has between SIGTERM and SIGKILL.
+    pub grace: Duration,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -196,6 +232,9 @@ pub struct Config {
     pub outputs: Vec<Output>,
     /// `[metrics]`: the exporter, and where the scrape is served.
     pub metrics: MetricsConfig,
+    /// `[exec]`, for `ferritor-agent exec` only; its variables are the
+    /// last of `outputs`.
+    pub exec: Option<Exec>,
 }
 
 #[derive(Deserialize)]
@@ -214,6 +253,28 @@ struct RawConfig {
     #[serde(default)]
     output: Vec<RawOutput>,
     metrics: Option<RawMetrics>,
+    exec: Option<RawExec>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawExec {
+    on_change: Option<ExecChange>,
+    grace_secs: Option<u64>,
+    list_prefix: Option<String>,
+    on_revoked: Option<OnRevoked>,
+    #[serde(default)]
+    env: Vec<RawEnv>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawEnv {
+    name: String,
+    value: String,
+    required: Option<bool>,
+    on_revoked: Option<OnRevoked>,
+    detect: Option<Detect>,
 }
 
 #[derive(Deserialize)]
@@ -303,8 +364,8 @@ impl Config {
                 interval
             }
         };
-        if raw.output.is_empty() {
-            return Err(invalid("no [[output]]: nothing to render"));
+        if raw.output.is_empty() && raw.exec.is_none() {
+            return Err(invalid("no [[output]] or [exec]: nothing to render"));
         }
         let mut dirs = HashSet::new();
         let mut outputs = Vec::with_capacity(raw.output.len());
@@ -320,6 +381,15 @@ impl Config {
             }
             outputs.push(output);
         }
+        let exec = match raw.exec {
+            Some(exec) => {
+                let (exec, output) =
+                    self::exec(exec, raw.detect).map_err(|e| invalid(format!("[exec]: {e}")))?;
+                outputs.push(output);
+                Some(exec)
+            }
+            None => None,
+        };
         let metrics = crate::metrics::resolve(raw.metrics, ferritor_metrics::DEFAULT_AGENT_ADDR)
             .map_err(invalid)?;
         Ok(Self {
@@ -328,8 +398,86 @@ impl Config {
             watch: raw.watch.unwrap_or(true),
             outputs,
             metrics,
+            exec,
         })
     }
+}
+
+/// `[exec]`, and its variables as an output of templates ([`Output::env`]).
+fn exec(raw: RawExec, default_detect: Detect) -> Result<(Exec, Output), String> {
+    if cfg!(windows) {
+        return Err("exec is for Linux and other Unix systems for now".to_owned());
+    }
+    if raw.env.is_empty() {
+        return Err("no [[exec.env]]: no variable to set".to_owned());
+    }
+    let grace = Duration::from_secs(raw.grace_secs.unwrap_or(10));
+    if grace.is_zero() || grace > MAX_EXEC_GRACE {
+        return Err(format!(
+            "grace_secs must be between 1 and {}",
+            MAX_EXEC_GRACE.as_secs()
+        ));
+    }
+    let default_on_revoked = raw.on_revoked.unwrap_or_default();
+    let mut templates: Vec<TemplateFile> = Vec::with_capacity(raw.env.len());
+    for env in raw.env {
+        let name = env.name;
+        let mut chars = name.chars();
+        let valid = chars
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+            && chars.all(|c| c.is_ascii_alphanumeric() || c == '_');
+        if !valid {
+            return Err(format!(
+                "env {name:?}: a variable's name is ASCII letters, digits and '_', not \
+                 starting with a digit"
+            ));
+        }
+        if templates.iter().any(|t| t.file == name) {
+            return Err(format!("env {name}: set twice"));
+        }
+        if env.value.contains('\0') {
+            return Err(format!("env {name}: a variable can't hold NUL"));
+        }
+        let template = Template::parse(&env.value).map_err(|e| format!("env {name}: {e}"))?;
+        templates.push(TemplateFile {
+            file: name,
+            mode: 0,
+            template,
+            source: None,
+            required: env.required.unwrap_or(true),
+            on_revoked: env.on_revoked.unwrap_or(default_on_revoked),
+            detect: env.detect.unwrap_or(default_detect),
+        });
+    }
+    check_template_reads(&[], &templates)?;
+    let list_prefix = raw
+        .list_prefix
+        .as_deref()
+        .map(|prefix| SecretPath::parse(prefix).map_err(|e| format!("list_prefix {prefix:?}: {e}")))
+        .transpose()?;
+    let listed: Vec<&SecretPath> = templates
+        .iter()
+        .filter(|template| template.detect == Detect::List)
+        .flat_map(|template| template.template.paths())
+        .collect();
+    let list_prefixes = list_prefixes(&listed, list_prefix.as_ref())?;
+    Ok((
+        Exec {
+            on_change: raw.on_change.unwrap_or_default(),
+            grace,
+        },
+        Output {
+            dir: PathBuf::from(EXEC_DIR),
+            group: None,
+            allow_disk: true,
+            notify: Notify::Nothing,
+            secrets: Vec::new(),
+            templates,
+            list_prefixes,
+            env: true,
+        },
+    ))
 }
 
 fn server(raw: &RawConfig) -> Result<ServerSettings, ConfigError> {
@@ -471,6 +619,7 @@ fn output(raw: RawOutput, default_detect: Detect, read: ReadSource<'_>) -> Resul
         secrets,
         templates,
         list_prefixes,
+        env: false,
     })
 }
 
@@ -1490,5 +1639,102 @@ mod tests {
         );
         std::fs::remove_dir_all(&dir).unwrap();
         assert!(parse(&text).unwrap_err().contains("source"));
+    }
+
+    /// A plain server and `body` (`[exec]` and any outputs).
+    fn with_exec(body: &str) -> String {
+        format!("server = \"http://127.0.0.1:7070\"\n{body}\n")
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn exec_takes_variables_as_templates() {
+        let config = parse(&with_exec(
+            "[exec]\non_change = \"exit\"\ngrace_secs = 3\n\
+             [[exec.env]]\nname = \"DB_URL\"\nvalue = \"pg://{{ secret a/db | url }}@db\"\n\
+             [[exec.env]]\nname = \"_X1\"\nvalue = \"static\"\nrequired = false",
+        ))
+        .unwrap();
+        let exec = config.exec.unwrap();
+        assert_eq!(exec.on_change, ExecChange::Exit);
+        assert_eq!(exec.grace, Duration::from_secs(3));
+        // Its variables are the last output, kept in memory.
+        let output = config.outputs.last().unwrap();
+        assert!(output.env);
+        assert_eq!(output.dir, PathBuf::from(EXEC_DIR));
+        let names: Vec<&str> = output.templates.iter().map(|t| t.file.as_str()).collect();
+        assert_eq!(names, ["DB_URL", "_X1"]);
+        assert!(!output.templates[1].required);
+        // Defaults.
+        let config = parse(&with_exec(
+            "[exec]\n[[exec.env]]\nname = \"A\"\nvalue = \"{{ secret a/b | raw }}\"",
+        ))
+        .unwrap();
+        let exec = config.exec.unwrap();
+        assert_eq!(
+            (exec.on_change, exec.grace),
+            (ExecChange::Restart, Duration::from_secs(10))
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn exec_mistakes_are_refused() {
+        for (body, says) in [
+            ("[exec]", "no [[exec.env]]"),
+            (
+                "[exec]\n[[exec.env]]\nname = \"1A\"\nvalue = \"x\"",
+                "a variable's name",
+            ),
+            (
+                "[exec]\n[[exec.env]]\nname = \"A-B\"\nvalue = \"x\"",
+                "a variable's name",
+            ),
+            (
+                "[exec]\n[[exec.env]]\nname = \"\"\nvalue = \"x\"",
+                "a variable's name",
+            ),
+            (
+                "[exec]\n[[exec.env]]\nname = \"A\"\nvalue = \"x\"\n[[exec.env]]\nname = \"A\"\nvalue = \"y\"",
+                "set twice",
+            ),
+            (
+                "[exec]\n[[exec.env]]\nname = \"A\"\nvalue = \"a\\u0000b\"",
+                "NUL",
+            ),
+            (
+                "[exec]\n[[exec.env]]\nname = \"A\"\nvalue = \"{{ secret a/b }}\"",
+                "env A: line 1: no filter",
+            ),
+            (
+                "[exec]\ngrace_secs = 0\n[[exec.env]]\nname = \"A\"\nvalue = \"x\"",
+                "grace_secs",
+            ),
+            (
+                "[exec]\ngrace_secs = 601\n[[exec.env]]\nname = \"A\"\nvalue = \"x\"",
+                "grace_secs",
+            ),
+            (
+                "[exec]\non_change = \"reload\"\n[[exec.env]]\nname = \"A\"\nvalue = \"x\"",
+                "unknown variant",
+            ),
+            ("", "no [[output]] or [exec]"),
+        ] {
+            let error = parse(&with_exec(body)).unwrap_err();
+            assert!(error.contains(says), "{body}: {error}");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn exec_is_refused_on_windows() {
+        let error = parse(&with_exec(
+            "[exec]\n[[exec.env]]\nname = \"A\"\nvalue = \"x\"",
+        ))
+        .unwrap_err();
+        assert!(
+            error.contains("for Linux and other Unix systems"),
+            "{error}"
+        );
     }
 }

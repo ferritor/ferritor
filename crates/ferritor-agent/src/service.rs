@@ -112,9 +112,12 @@ fn run_service(config: &Path) -> windows_service::Result<()> {
         ServiceExitCode::Win32(0),
     ))?;
     let stopped = async move { stop.notified().await };
-    let code = crate::block_on(crate::serve_until(config, None, stopped, |message| {
-        tracing::error!("{message}")
-    }));
+    let code = crate::block_on(crate::serve_until(
+        config,
+        crate::Mode::Run,
+        stopped,
+        |message| tracing::error!("{message}"),
+    ));
     let _ = EXIT.set(code);
     let exit = if code == ExitCode::SUCCESS {
         ServiceExitCode::Win32(0)

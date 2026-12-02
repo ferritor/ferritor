@@ -100,7 +100,9 @@ async fn a_scrape_holds_every_documented_metric_and_no_name() {
             "server = \"https://localhost:{port}\"\nca = \"{dir}/ca.pem\"\n\
              token_file = \"{dir}/token\"\nexchange = \"https://localhost:{exchange}\"\n\
              watch = false\n[[output]]\ndir = \"{out}\"\nallow_disk = true\n\
-             [[output.secret]]\npath = \"billing/app/db\"\n",
+             [[output.secret]]\npath = \"billing/app/db\"\n\
+             [[output.template]]\nfile = \"app.env\"\n\
+             content = \"DB={{{{ secret billing/app/db | dotenv }}}}\"\n",
             port = env.addr.port(),
             exchange = env.exchange.port(),
             dir = env.dir.display(),
@@ -161,6 +163,8 @@ async fn a_scrape_holds_every_documented_metric_and_no_name() {
         "ferritor_agent_writes_total{result=\"ok\"} 1",
         "ferritor_agent_exchanges_total{result=\"ok\"} 1",
         "ferritor_agent_secrets{state=\"current\"} 1",
+        "ferritor_agent_templates{state=\"current\"} 1",
+        "ferritor_agent_templates{state=\"failed\"} 0",
         "ferritor_agent_watch_ready 0",
         "ferritor_agent_config_reloads_total{result=\"ok\"} 1",
         "ferritor_agent_config_reloads_total{result=\"failed\"} 0",

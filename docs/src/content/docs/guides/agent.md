@@ -40,12 +40,16 @@ renews itself.
 ```sh
 ferritor-agent once --config /etc/ferritor-agent/app.toml   # render, then exit
 ferritor-agent run  --config /etc/ferritor-agent/app.toml   # render, then keep current
+ferritor-agent exec --config /etc/ferritor-agent/app.toml -- /usr/bin/app --flag   # an environment
 ```
 
 | Mode | Does | Exits |
 |---|---|---|
 | `once` | renders every output once | 0 when every required secret is written; 1 at once if the server refuses a required one for good (permission denied, not found), or after `--wait-secs` (default 60) of transient failures (unreachable, sealed, rate-limited) |
 | `run` | renders, then polls every interval (and watches, below) and rewrites what changed. On Windows also a service's command line, and `--log-file` sends the logs to a file ([Windows](/guides/agent-windows)) | 0 on SIGTERM or SIGINT (Windows: Ctrl+C, Ctrl+Break, the console closing, a shutdown, the service's stop), at once, also in the middle of a round against a server that doesn't answer; the files stay as they are. SIGHUP [reloads the config](#reloading-the-config) |
+| `exec` | renders as `once` (`--wait-secs`), then starts the command after `--` with [`[exec]`'s variables](#environment-variables) in its environment, and keeps them (and any outputs' files) current as `run` does, restarting the command when one changes. Linux and other Unix systems only | with the command's exit code (128 + the signal that ended it); SIGTERM and SIGINT are passed on to it, then it exits with it. 1 if the command can't start, or as `once` if the first values can't be had; 75 after `on_change = "exit"` |
+
+`run` and `once` refuse a config with `[exec]`, and `exec` one without.
 
 `--config` can also come from `FERRITOR_AGENT_CONFIG`. A configuration
 mistake refuses to start, saying what and where (`run` reloads an edited
@@ -220,6 +224,73 @@ update it (a rotated password the identity can still read arrives); with
 A template without placeholders is a static file: written with the set,
 never a read.
 
+## Environment variables
+
+For an application that reads its secrets from its environment only,
+`exec` starts it with them and restarts it when they change:
+
+```toml
+[exec]
+on_change = "restart"      # or "exit", "none"
+grace_secs = 10
+
+[[exec.env]]
+name = "DB_PASSWORD"
+value = "{{ secret billing/app/db-password | line }}"
+
+[[exec.env]]
+name = "DATABASE_URL"
+value = "postgres://app:{{ secret billing/app/db-password | url }}@db.internal/app"
+```
+
+`[exec]`:
+
+| Key | Default | |
+|---|---|---|
+| `on_change` | `restart` | when a variable's value changes (a running process can't take a new environment): `restart` stops the command (SIGTERM, then SIGKILL after `grace_secs`) and starts it again with the new values; `exit` stops it and exits with 75, for a supervisor (Kubernetes, systemd) to start both again; `none` logs it, and the command keeps what it started with |
+| `grace_secs` | 10 | 1 to 600: how long a stopping command has between SIGTERM and SIGKILL |
+| `on_revoked` | `keep` | its variables' default (below) |
+| `list_prefix` | the inputs' parents | with `detect = "list"` |
+
+`[[exec.env]]`, one variable:
+
+| Key | Default | |
+|---|---|---|
+| `name` | (required) | ASCII letters, digits and `_`, not starting with a digit; once each |
+| `value` | (required) | a one-line [template](#templates): literal text and placeholders, each naming its filter (`line` for a value as it is) |
+| `required` | true | the command doesn't start without it, and `exec` fails as `once` does |
+| `on_revoked` | `[exec]`'s | `keep` the refused input's last value, or `remove` the variable at the next restart |
+| `detect` | the top level's | for its inputs |
+
+The variables are added to the agent's own environment, and the command
+gets the agent's standard streams. It runs in a process group of its own
+(unless the agent's stdin is a terminal: then it shares the agent's, so
+it can still read the terminal), and stopping it stops the group: the
+signal (SIGTERM for a restart; for a stop of the agent, the SIGTERM or
+SIGINT it got) to all of it, then `grace_secs` later SIGKILL to whatever's
+left, and no new one starts until the group is gone: a wrapper
+(`sh -c`) and what it started end together, two generations never run at
+once. A command that ends by itself takes its group with it (SIGTERM,
+then SIGKILL). A stop before the first values are in starts nothing. Only
+a value that differs restarts it: a new version with the same bytes
+doesn't. A variable longer than Linux passes to a command (128 KiB, name
+included) is refused before anything is stopped: at the first start
+`exec` fails naming it, later the command keeps the values it has (an
+error logged). Everything else is as for files: read
+once a round however many variables use a path, watched, backed off, and
+[reloaded](#reloading-the-config) with the config (a reload that changes a
+variable's value counts as a change). Outputs' files can sit beside them
+in the same config. The command is the agent's child, so in a container the agent is
+the entrypoint: `["ferritor-agent", "exec", "--config", "…", "--", "/app"]`.
+As a container's PID 1 the agent reaps what the command's process group
+leaves behind when it stops, but not orphans that left the group (a
+daemon that called `setsid`): run it under an init if the command starts
+such (`docker run --init`, `tini`, or the pod's `shareProcessNamespace`).
+
+Prefer files where the application can read them: an environment is
+harder to keep to the application (below), and changing it takes a
+restart.
+
 ## Reloading the config
 
 `run` applies an edited config without a restart: it reads the file every
@@ -263,7 +334,8 @@ Linux reloads at SIGHUP too. `once` reads them once.
   it too if the agent owns it (otherwise a warning: the application must
   still be able to enter it).
 - **`[metrics]` takes a restart**: a change is logged and the rest
-  applied.
+  applied. So do `[exec]`'s `on_change` and `grace_secs` (its variables
+  reload like any template); adding or removing `[exec]` is refused.
 
 Whoever can write the config file chooses what the agent writes where,
 from which secrets, and what it runs on a change, without needing to
@@ -569,6 +641,15 @@ place of the Unix ones: [Agent on Windows Server](/guides/agent-windows).
   locked against its own account, but not against administrators with `SeDebugPrivilege`
   or SYSTEM, and nothing stops Windows Error Reporting writing a dump if
   it's configured to (`LocalDumps`, off by default).
+- **Environment variables are less private than files** (`exec`). On
+  Linux the command's environment is readable through
+  `/proc/<pid>/environ` by its own user and root (the agent can't make its
+  child undumpable: that ends at `exec`), its children inherit it unless
+  it clears them, and crash reporters, debug pages and logs of the
+  environment show it. Starting the command also copies the values into
+  buffers of the agent's that it can't wipe (Rust's standard process
+  spawning), freed but not overwritten. Use them only for an application
+  that can't read files.
 - **The agent's certificate** grants what its identity's policies grant;
   keep them exact. From files, it's in the agent's container (in
   Kubernetes, a Secret mounted there, and so in etcd). Exchanged, only the
@@ -577,7 +658,7 @@ place of the Unix ones: [Agent on Windows Server](/guides/agent-windows).
 
 ## Not yet
 
-- **Environment variables** (`exec`: start the application with its
-  secrets in its environment): values fixed for the process's life, so it
-  needs a freshness story of its own.
+- **`exec` on Windows**: Windows has no SIGTERM to stop a command
+  gracefully, and starting one with a new environment needs the process
+  lock's own path (`ferritor-winsec`): Linux and Unix only for now.
 - **Metrics**: the status file and the logs are what there is.

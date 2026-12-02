@@ -23,6 +23,7 @@
 //! its read's values it holds.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use ferritor_client::{ServerError, Transport, answer};
@@ -256,9 +257,51 @@ impl FileState {
     }
 }
 
+/// The variables `exec`'s command gets, as last rendered: by name.
+pub type EnvSet = Arc<Vec<(String, Zeroizing<Vec<u8>>)>>;
+
+/// Where an output's set goes: its directory, or (`[exec]`, [`Output::env`])
+/// memory, for `exec` to start its command with.
+enum Sink {
+    Dir(Box<Writer>),
+    Env(tokio::sync::watch::Sender<Option<EnvSet>>),
+}
+
+impl Sink {
+    fn write(&mut self, files: &[OutputFile]) -> Result<(), FilesError> {
+        match self {
+            Sink::Dir(writer) => writer.write(files),
+            Sink::Env(env) => {
+                let set: Vec<(String, Zeroizing<Vec<u8>>)> = files
+                    .iter()
+                    .map(|f| (f.name.clone(), f.contents.clone()))
+                    .collect();
+                // Told only of a difference: a new version with the same
+                // bytes rewrites a set, but mustn't restart the command.
+                env.send_if_modified(|current| {
+                    if current.as_deref() == Some(&set) {
+                        return false;
+                    }
+                    *current = Some(Arc::new(set));
+                    true
+                });
+                Ok(())
+            }
+        }
+    }
+
+    fn write_status(&self, status: &impl serde::Serialize, mode: u32) -> Result<(), FilesError> {
+        match self {
+            Sink::Dir(writer) => writer.write_status(status, mode),
+            // No directory: the logs and the metrics say how it is.
+            Sink::Env(_) => Ok(()),
+        }
+    }
+}
+
 struct OutputState {
     config: Output,
-    writer: Writer,
+    writer: Sink,
     reads: Vec<ReadState>,
     files: Vec<FileState>,
     /// Whether a set was ever written (the first render is done).
@@ -270,7 +313,7 @@ struct OutputState {
 }
 
 impl OutputState {
-    fn new(config: Output, writer: Writer) -> Self {
+    fn new(config: Output, writer: Sink) -> Self {
         let mut reads: Vec<ReadState> = Vec::new();
         let mut read_of = |path: &SecretPath, version: Option<u32>, detect: Detect| match reads
             .iter()
@@ -355,7 +398,7 @@ impl OutputState {
     }
 
     /// Its writer, and what a reload carries over from the rest.
-    fn split(self) -> (Writer, Before) {
+    fn split(self) -> (Sink, Before) {
         let layout = self.layout();
         let Self {
             writer,
@@ -465,8 +508,20 @@ enum Prepared {
     Same(usize),
     /// The same `dir`, another `group` or `allow_disk`, checked.
     Changed(usize, WriterSettings),
-    /// A new `dir`, opened.
-    New(Writer),
+    /// A new `dir`, opened (or `[exec]` added).
+    New(Sink),
+}
+
+/// Why a reload was refused (nothing of it applied).
+#[derive(Debug, thiserror::Error)]
+pub enum ReloadError {
+    /// An output couldn't be opened or checked.
+    #[error(transparent)]
+    Files(#[from] FilesError),
+    /// `[exec]` added or removed: only a restart changes what the process
+    /// is (`exec` runs a command, `run` doesn't).
+    #[error("{0}")]
+    Exec(&'static str),
 }
 
 /// What a reload changed, for `run`.
@@ -492,6 +547,22 @@ pub struct SecretCounts {
     /// Neither yet: not read, or not written (the first set incomplete, a
     /// write that failed).
     pub pending: u64,
+}
+
+/// The configured templates by state ([`Agent::template_counts`]).
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct TemplateCounts {
+    /// Rendered in its file from its inputs' latest values.
+    pub current: u64,
+    /// Rendered, an input refused for good and kept (`on_revoked = "keep"`).
+    pub stale: u64,
+    /// Its file removed (or never written): an input refused for good, and
+    /// `on_revoked = "remove"` or nothing of it to keep.
+    pub removed: u64,
+    /// Not yet: an input not read yet, or not written yet.
+    pub pending: u64,
+    /// A filter refused an input's value: its file left out.
+    pub failed: u64,
 }
 
 /// What a round did, for the loop and the tests.
@@ -529,15 +600,30 @@ pub struct Agent {
     /// until they end: a path removed and added back by later reloads is
     /// still asked for no sooner.
     denied: Vec<(SecretPath, Refused)>,
+    /// `[exec]`'s variables as last rendered (the one channel across
+    /// reloads, so `exec` keeps one receiver).
+    env: tokio::sync::watch::Sender<Option<EnvSet>>,
+    /// `[exec]` as the agent started: a reload can't add or remove it, nor
+    /// change how its command is run.
+    exec: Option<crate::config::Exec>,
 }
 
 impl Agent {
     /// Opens every output directory (checking it's in memory unless
     /// allowed) and prepares the connection; nothing is sent yet.
     pub fn new(config: Config) -> Result<Self, FilesError> {
+        let (env, _) = tokio::sync::watch::channel(None);
         let mut outputs = Vec::with_capacity(config.outputs.len());
         for output in config.outputs {
-            let writer = Writer::open(&output.dir, output.group.as_ref(), output.allow_disk)?;
+            let writer = if output.env {
+                Sink::Env(env.clone())
+            } else {
+                Sink::Dir(Box::new(Writer::open(
+                    &output.dir,
+                    output.group.as_ref(),
+                    output.allow_disk,
+                )?))
+            };
             outputs.push(OutputState::new(output, writer));
         }
         Ok(Self {
@@ -553,6 +639,8 @@ impl Agent {
             jitter: Jitter::new(),
             metrics: config.metrics,
             denied: Vec::new(),
+            env,
+            exec: config.exec,
         })
     }
 
@@ -565,7 +653,21 @@ impl Agent {
     /// reset. Outputs no longer in the config are left as they are, and
     /// the next round reads what's new and writes what changed. `[metrics]`
     /// takes a restart.
-    pub fn reload(&mut self, config: Config, now: Instant) -> Result<Reloaded, FilesError> {
+    pub fn reload(&mut self, config: Config, now: Instant) -> Result<Reloaded, ReloadError> {
+        match (&self.exec, &config.exec) {
+            (None, Some(_)) => {
+                return Err(ReloadError::Exec(
+                    "[exec] added: only `ferritor-agent exec` runs a command, started so",
+                ));
+            }
+            (Some(_), None) => {
+                return Err(ReloadError::Exec(
+                    "[exec] removed: its command's variables would no longer be kept current; \
+                     that takes a restart",
+                ));
+            }
+            _ => {}
+        }
         let mut prepared = Vec::with_capacity(config.outputs.len());
         for output in &config.outputs {
             let key = crate::config::dir_key(&output.dir);
@@ -581,15 +683,20 @@ impl Agent {
                     {
                         Prepared::Same(i)
                     }
-                    Some((i, old)) => Prepared::Changed(
-                        i,
-                        old.writer.check(output.group.as_ref(), output.allow_disk)?,
-                    ),
-                    None => Prepared::New(Writer::open(
+                    Some((i, old)) => match &old.writer {
+                        Sink::Dir(writer) => Prepared::Changed(
+                            i,
+                            writer.check(output.group.as_ref(), output.allow_disk)?,
+                        ),
+                        // Never: `[exec]`'s are fixed.
+                        Sink::Env(_) => Prepared::Same(i),
+                    },
+                    None if output.env => Prepared::New(Sink::Env(self.env.clone())),
+                    None => Prepared::New(Sink::Dir(Box::new(Writer::open(
                         &output.dir,
                         output.group.as_ref(),
                         output.allow_disk,
-                    )?),
+                    )?))),
                 },
             );
         }
@@ -627,7 +734,9 @@ impl Agent {
                         // alone rewrites nothing.
                         let regroup = previous.config.group != output.group;
                         let (mut writer, before) = previous.split();
-                        writer.apply(settings);
+                        if let Sink::Dir(writer) = &mut writer {
+                            writer.apply(settings);
+                        }
                         (Some(before), writer, regroup)
                     }
                     None => continue,
@@ -689,6 +798,12 @@ impl Agent {
                 "[metrics] changed: that takes a restart; the rest of the config is applied"
             );
         }
+        if config.exec != self.exec {
+            tracing::warn!(
+                "[exec]'s on_change or grace_secs changed: that takes a restart; its variables \
+                 and the rest of the config are applied"
+            );
+        }
         tracing::info!(
             outputs = self.outputs.len(),
             added = reloaded.added,
@@ -697,6 +812,12 @@ impl Agent {
         );
         self.count_secrets();
         Ok(reloaded)
+    }
+
+    /// `[exec]`'s variables: `None` until its first set is rendered, then
+    /// each set as rendered (a reload keeps the channel).
+    pub fn env(&self) -> tokio::sync::watch::Receiver<Option<EnvSet>> {
+        self.env.subscribe()
     }
 
     /// Whether `run` keeps a watch stream open (`watch` in the config).
@@ -855,6 +976,47 @@ impl Agent {
     fn count_secrets(&self) {
         let counts = self.secret_counts();
         metrics::agent().secrets(counts.current, counts.refused, counts.pending);
+        let templates = self.template_counts();
+        metrics::agent().templates(&templates);
+    }
+
+    /// The templates by state, as `ferritor.agent.templates` shows them.
+    pub fn template_counts(&self) -> TemplateCounts {
+        let mut counts = TemplateCounts::default();
+        for output in &self.outputs {
+            for file in output
+                .files
+                .iter()
+                .filter(|f| matches!(f.content, Content::Template(_)))
+            {
+                let wanted = file.wanted(&output.reads);
+                let refused = file
+                    .reads
+                    .iter()
+                    .filter_map(|&i| output.reads.get(i))
+                    .any(|r| r.refused.is_some());
+                let state = if file.unrendered.is_some() && file.unrendered == wanted {
+                    &mut counts.failed
+                } else if output.unsettled {
+                    // A write didn't finish: what the file holds is unknown.
+                    &mut counts.pending
+                } else if wanted.is_none() {
+                    if refused {
+                        &mut counts.removed
+                    } else {
+                        &mut counts.pending
+                    }
+                } else if !output.written || output.unsettled || file.in_file != wanted {
+                    &mut counts.pending
+                } else if refused {
+                    &mut counts.stale
+                } else {
+                    &mut counts.current
+                };
+                *state += 1;
+            }
+        }
+        counts
     }
 
     /// The secrets by state, as `ferritor.agent.secrets` shows them: current

@@ -57,7 +57,8 @@ on each use), leave `on_change` unset.
 | Its memory | undumpable (`PR_SET_DUMPABLE`) | its process's access list, and each of its threads', lets its own account only wait for it, end it and query it, never read its memory, take over a thread or change a list; SYSTEM and administrators with `SeDebugPrivilege` still can. The token's default access list says the same, so a thread started later gets it. An `on_change` command starts with the default list the token had before, like any other process of the account |
 | Telling the application | a signal or a command | a command, an `.exe` found as the path given, else in the system directory, the Windows directory or `PATH` (never the current directory). Not a batch file (refused: run it through `"cmd.exe", "/c"`). Its output goes to the agent's console if it has one, nowhere as a service |
 | Stopping | SIGTERM, SIGINT | Ctrl+C, Ctrl+Break, the console closing, a shutdown; as a service, the service control manager's stop |
-| [Reloading the config](/guides/agent#reloading-the-config) | the file edited, or SIGHUP | the file edited (looked at every 5 seconds): there's no SIGHUP. Keep the config writable by SYSTEM and Administrators only ([below](#the-agents-own-key-file-and-config)): whoever can write it chooses what the agent writes where, and the command it runs |
+| [Reloading the config](/guides/agent#reloading-the-config) | the file edited, or SIGHUP | the file or a template's `source` edited (looked at every 5 seconds): there's no SIGHUP. Keep the config, and every template `source`, writable by SYSTEM and Administrators only ([below](#the-agents-own-key-file-and-config)): whoever can write it chooses what the agent writes where, and the command it runs |
+| [Templates](/guides/agent#templates) | the file's mode and group | the same access list as any file of the output (its `mode`'s group bits for `group`). The `shell` filter writes for POSIX shells: PowerShell quotes differently, so use another filter for what PowerShell reads |
 
 Reading a consistent set works as on Linux: resolve `..data` once, then
 read the files under it.
@@ -117,10 +118,11 @@ stay as they are.
 The agent's own key file isn't the agent's to protect: whatever
 created it decides who can read it, and a folder under `C:\ProgramData`
 inherits a list that lets every user read. Lock the folder down as above
-before putting the key in it. The config needs the same: the agent
-[reloads it](/guides/agent#reloading-the-config) when it changes, so
-whoever can write it chooses what the agent writes where and the command
-it runs.
+before putting the key in it. The config needs the same, and so does
+every template `source` it names: the agent
+[reloads them](/guides/agent#reloading-the-config) when they change, so
+whoever can write them chooses what the agent writes where (and, for the
+config, the command it runs).
 
 Copy a new key or config into the folder (a copy, or a file created
 there, gets the folder's list), or move it in only once its list is right:
