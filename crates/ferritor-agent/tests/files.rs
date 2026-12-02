@@ -345,6 +345,14 @@ fn a_group_the_agent_cant_give_is_refused() {
     ));
     let left: Vec<_> = std::fs::read_dir(&dir.0).unwrap().collect();
     assert!(left.is_empty(), "{left:?}");
+    // A directory it would make: refused before its mode and group are
+    // set, and removed again.
+    let new = dir.0.join("new");
+    assert!(matches!(
+        Writer::open(&new, Some(&foreign), true),
+        Err(FilesError::Group { .. })
+    ));
+    assert!(!new.exists());
 }
 
 /// A new group applied by a reload reaches the output directory itself

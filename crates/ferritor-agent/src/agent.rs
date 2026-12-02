@@ -542,9 +542,12 @@ impl Agent {
                 },
                 Prepared::Changed(i, settings) => match old.get_mut(i).and_then(Option::take) {
                     Some(previous) => {
+                        // Only a new group changes the files: `allow_disk`
+                        // alone rewrites nothing.
+                        let regroup = previous.config.group != output.group;
                         let (mut writer, before) = previous.split();
                         writer.apply(settings);
-                        (Some(before), writer, true)
+                        (Some(before), writer, regroup)
                     }
                     None => continue,
                 },

@@ -211,17 +211,22 @@ impl Writer {
     /// that stopped between writing one and swapping to it.
     pub fn open(dir: &Path, group: Option<&Group>, allow_disk: bool) -> Result<Self, FilesError> {
         let access = Access::new(group)?;
-        if !dir.exists() {
+        let created = !dir.exists();
+        if created {
             std::fs::create_dir_all(dir).map_err(io("creating", dir))?;
-            set_access(dir, DIR_MODE, &access, Kind::Dir)?;
         }
-        if !allow_disk {
-            check_in_memory(dir)?;
+        // A directory made here and refused is removed again: a refused
+        // reload leaves nothing behind, and a later try makes it afresh
+        // with its mode and group.
+        if let Err(e) = Self::check_dir(dir, &access, allow_disk, created) {
+            if created {
+                let _ = std::fs::remove_dir(dir);
+            }
+            return Err(e);
         }
-        #[cfg(windows)]
-        check_link_privilege(dir)?;
-        check_group(dir, &access)?;
-        adopt_root_group(dir, &access);
+        if !created {
+            adopt_root_group(dir, &access);
+        }
         // Whatever `..data` points to is kept as the current generation, and
         // removed two writes later: so it's believed only if it is one of
         // the agent's generations inside `dir`. Anyone who can write the
@@ -258,6 +263,35 @@ impl Writer {
         writer.remove_strays()?;
         writer.remove_leftovers();
         Ok(writer)
+    }
+
+    /// [`Writer::open`]'s checks of `dir`: the group can be given (before a
+    /// directory just `created` gets its group, after its mode), in memory
+    /// unless `allow_disk`, on Windows the link privilege.
+    fn check_dir(
+        dir: &Path,
+        access: &Access,
+        allow_disk: bool,
+        created: bool,
+    ) -> Result<(), FilesError> {
+        // Its mode first, whatever the umask made it: the test file needs
+        // the owner's write.
+        #[cfg(unix)]
+        if created {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(DIR_MODE))
+                .map_err(io("setting the mode of", dir))?;
+        }
+        check_group(dir, access)?;
+        if created {
+            set_access(dir, DIR_MODE, access, Kind::Dir)?;
+        }
+        if !allow_disk {
+            check_in_memory(dir)?;
+        }
+        #[cfg(windows)]
+        check_link_privilege(dir)?;
+        Ok(())
     }
 
     /// Checks a new `group` and `allow_disk` for this directory as

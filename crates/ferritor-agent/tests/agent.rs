@@ -1414,6 +1414,41 @@ async fn a_reload_renaming_a_file_writes_the_set_again() {
     env.destroy().await.unwrap();
 }
 
+/// A reload changing only `allow_disk` writes nothing and tells the
+/// application nothing: no file would differ. (A directory in memory, so
+/// `allow_disk = false` is accepted.)
+#[tokio::test]
+async fn a_reload_changing_only_allow_disk_writes_nothing() {
+    let shm = Path::new("/dev/shm");
+    if !shm.is_dir() {
+        eprintln!("skipped: no /dev/shm");
+        return;
+    }
+    let env = Env::new().await.unwrap();
+    env.grants.allow(AGENT, Action::Read, "billing/app");
+    env.put("billing/app/db", "d1").await.unwrap();
+    let out = shm.join(format!(
+        "ferritor-agent-allow-disk-{}-{}",
+        std::process::id(),
+        env.addr.port()
+    ));
+    let outputs = |allow_disk: bool| {
+        format!(
+            "[[output]]\ndir = \"{}\"\nallow_disk = {allow_disk}\n[[output.secret]]\npath = \"billing/app/db\"\n",
+            out.display()
+        )
+    };
+    let mut agent = env.agent("", &outputs(true)).unwrap();
+    let t0 = Instant::now();
+    assert_eq!(agent.poll(t0).await.written, 1);
+    agent
+        .reload(env.config("", &outputs(false)).unwrap(), t0)
+        .unwrap();
+    assert_eq!(agent.poll(t0 + INTERVAL).await.written, 0);
+    std::fs::remove_dir_all(&out).ok();
+    env.destroy().await.unwrap();
+}
+
 /// A reload never resets a refused secret's backoff: not with the same
 /// read, nor with its `detect` or the files using it changed (a
 /// `PERMISSION_DENIED` is what the identity's denial budget counts), nor in
