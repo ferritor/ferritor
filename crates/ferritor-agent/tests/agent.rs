@@ -2173,12 +2173,11 @@ fn writing_command(out: &Path) -> Vec<std::ffi::OsString> {
     vec![
         "sh".into(),
         "-c".into(),
-        format!(
-            "trap 'exit 0' TERM; printf '%s|%s' \"$DB\" \"$URL\" > {out}.tmp && \
-             mv {out}.tmp {out}; while :; do sleep 0.05; done",
-            out = out.display()
-        )
-        .into(),
+        "trap 'exit 0' TERM; printf '%s|%s' \"$DB\" \"$URL\" > \"$1.tmp\" && \
+         mv \"$1.tmp\" \"$1\"; while :; do sleep 0.05; done"
+            .into(),
+        "sh".into(),
+        out.into(),
     ]
 }
 
@@ -2375,7 +2374,9 @@ async fn exec_stops_its_whole_command() {
     let command: Vec<std::ffi::OsString> = vec![
         "sh".into(),
         "-c".into(),
-        format!("touch {}", marker.display()).into(),
+        "touch \"$1\"".into(),
+        "sh".into(),
+        marker.clone().into(),
     ];
     let started = Instant::now();
     let code = ferritor_agent::run::exec(
@@ -2409,11 +2410,9 @@ async fn exec_stops_its_whole_command() {
     let command: Vec<std::ffi::OsString> = vec![
         "sh".into(),
         "-c".into(),
-        format!(
-            "sleep 60 & echo $! > {}.tmp && mv {0}.tmp {0}; wait",
-            pid_file.display()
-        )
-        .into(),
+        "sleep 60 & echo $! > \"$1.tmp\" && mv \"$1.tmp\" \"$1\"; wait".into(),
+        "sh".into(),
+        pid_file.clone().into(),
     ];
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
     let running = tokio::spawn(async move {
@@ -2508,11 +2507,9 @@ async fn exec_restarts_only_for_a_new_value() {
     let command: Vec<std::ffi::OsString> = vec![
         "sh".into(),
         "-c".into(),
-        format!(
-            "trap 'exit 0' TERM; echo \"$DB\" >> {}; while :; do sleep 0.05; done",
-            starts.display()
-        )
-        .into(),
+        "trap 'exit 0' TERM; echo \"$DB\" >> \"$1\"; while :; do sleep 0.05; done".into(),
+        "sh".into(),
+        starts.clone().into(),
     ];
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
     let running = tokio::spawn(async move {
@@ -2605,7 +2602,9 @@ async fn exec_ends_its_group_and_passes_sigint_on() {
         vec![
             "sh".into(),
             "-c".into(),
-            format!("sleep 60 & echo $! > {}; exit 0", pid_file.display()).into(),
+            "sleep 60 & echo $! > \"$1\"; exit 0".into(),
+            "sh".into(),
+            pid_file.clone().into(),
         ],
         ferritor_agent::run::StopSignal::Term,
     );
@@ -2623,12 +2622,11 @@ async fn exec_ends_its_group_and_passes_sigint_on() {
         vec![
             "sh".into(),
             "-c".into(),
-            format!(
-                "trap 'echo int > {0}; exit 0' INT; trap 'echo term > {0}; exit 0' TERM; \
-                 touch {0}.ready; while :; do sleep 0.05; done",
-                got.display()
-            )
-            .into(),
+            "trap 'echo int > \"$1\"; exit 0' INT; trap 'echo term > \"$1\"; exit 0' TERM; \
+             touch \"$1.ready\"; while :; do sleep 0.05; done"
+                .into(),
+            "sh".into(),
+            got.clone().into(),
         ],
         ferritor_agent::run::StopSignal::Int,
     );
@@ -2665,11 +2663,9 @@ async fn exec_never_stops_its_command_for_a_value_too_long() {
     let command: Vec<std::ffi::OsString> = vec![
         "sh".into(),
         "-c".into(),
-        format!(
-            "trap 'exit 0' TERM; echo start >> {}; while :; do sleep 0.05; done",
-            starts.display()
-        )
-        .into(),
+        "trap 'exit 0' TERM; echo start >> \"$1\"; while :; do sleep 0.05; done".into(),
+        "sh".into(),
+        starts.clone().into(),
     ];
     let first_command = command.clone();
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
@@ -2698,6 +2694,10 @@ async fn exec_never_stops_its_command_for_a_value_too_long() {
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
+    assert!(
+        env.decisions("read").len() > reads,
+        "the long value wasn't read"
+    );
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert_eq!(std::fs::read_to_string(&starts).unwrap(), "start\n");
     assert!(!running.is_finished(), "the command was stopped");
@@ -2717,5 +2717,350 @@ async fn exec_never_stops_its_command_for_a_value_too_long() {
     .await
     .unwrap_err();
     assert!(error.to_string().contains("DB is longer"), "{error}");
+    env.destroy().await.unwrap();
+}
+
+/// `exec` running in a task of its own.
+type ExecTask = tokio::task::JoinHandle<Result<i32, ferritor_agent::run::ExecError>>;
+
+/// Starts `exec` with `config` and `command`, stopped with `signal` when
+/// the returned sender is used (or dropped).
+fn spawn_exec(
+    config: Config,
+    command: Vec<std::ffi::OsString>,
+    reloading: Option<Reloading>,
+    signal: ferritor_agent::run::StopSignal,
+) -> TestResult<(tokio::sync::oneshot::Sender<()>, ExecTask)> {
+    let settings = config.exec.clone().ok_or("no [exec]")?;
+    let mut agent = Agent::new(config)?;
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let running = tokio::spawn(async move {
+        ferritor_agent::run::exec(
+            &mut agent,
+            &settings,
+            &command,
+            Duration::from_secs(10),
+            false,
+            reloading,
+            async move {
+                stopped.await.ok();
+                signal
+            },
+        )
+        .await
+    });
+    Ok((stop, running))
+}
+
+/// Waits up to 5 s for the agent to have read once more than `reads`.
+async fn wait_for_a_read(env: &Env, reads: usize) {
+    for _ in 0..100 {
+        if env.decisions("read").len() > reads {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("the new version wasn't read");
+}
+
+/// A command that appends its `DB` to `starts` each time it starts; at
+/// SIGTERM it notes `stopping` and takes a second to go, at SIGINT it notes
+/// `int` and goes at once.
+fn slow_to_stop(starts: &Path) -> Vec<std::ffi::OsString> {
+    vec![
+        "sh".into(),
+        "-c".into(),
+        "trap 'echo stopping >> \"$1.stops\"; sleep 1; exit 0' TERM; \
+         trap 'echo int >> \"$1.stops\"; exit 0' INT; \
+         echo \"$DB\" >> \"$1\"; while :; do sleep 0.05; done"
+            .into(),
+        "sh".into(),
+        starts.into(),
+    ]
+}
+
+/// A reload that only reorders `[[exec.env]]` changes no variable: a new
+/// version with the same bytes after it doesn't restart the command.
+#[tokio::test]
+async fn exec_compares_its_variables_by_name() {
+    let env = Env::new().await.unwrap();
+    env.grants.allow(AGENT, Action::Read, "billing/app");
+    env.put("billing/app/db", "d1").await.unwrap();
+    let db = "name = \"DB\"\nvalue = \"{{ secret billing/app/db | raw }}\"";
+    let url = "name = \"URL\"\nvalue = \"u-{{ secret billing/app/db | raw }}\"";
+    let path = env.dir.join("agent.toml");
+    let write = |vars: &[&str]| {
+        std::fs::write(
+            &path,
+            env.config_text("interval_secs = 3600", &exec_section("", vars)),
+        )
+        .unwrap();
+    };
+    write(&[db, url]);
+    let reloading = Reloading::new(&path).every(Duration::from_millis(50));
+    let starts = env.dir.join("starts");
+    let command = vec![
+        "sh".into(),
+        "-c".into(),
+        "trap 'exit 0' TERM INT; echo \"$DB\" >> \"$1\"; while :; do sleep 0.05; done".into(),
+        "sh".into(),
+        starts.clone().into(),
+    ];
+    let (stop, running) = spawn_exec(
+        Config::load(&path).unwrap(),
+        command,
+        Some(reloading),
+        ferritor_agent::run::StopSignal::Int,
+    )
+    .unwrap();
+    assert_eq!(
+        wait_for_contents(&starts, "d1\n").await.as_deref(),
+        Some("d1\n")
+    );
+    write(&[url, db]);
+    // The reload is looked for every 50 ms.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let reads = env.decisions("read").len();
+    env.put("billing/app/db", "d1").await.unwrap();
+    wait_for_a_read(&env, reads).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(
+        std::fs::read_to_string(&starts).unwrap(),
+        "d1\n",
+        "restarted for the same variables in another order"
+    );
+    stop.send(()).ok();
+    running.await.unwrap().unwrap();
+    env.destroy().await.unwrap();
+}
+
+/// A stop while a restart waits for the command to go is passed on to it
+/// (SIGINT as SIGINT), and no new generation starts.
+#[tokio::test]
+async fn exec_passes_a_stop_on_during_a_restart() {
+    let env = Env::new().await.unwrap();
+    env.grants.allow(AGENT, Action::Read, "billing/app");
+    env.put("billing/app/db", "d1").await.unwrap();
+    let config = env
+        .config(
+            "interval_secs = 3600",
+            &exec_section(
+                "grace_secs = 30",
+                &["name = \"DB\"\nvalue = \"{{ secret billing/app/db | raw }}\""],
+            ),
+        )
+        .unwrap();
+    let starts = env.dir.join("starts");
+    let command = vec![
+        "sh".into(),
+        "-c".into(),
+        "trap 'echo term >> \"$1.stops\"' TERM; \
+         trap 'echo int >> \"$1.stops\"; exit 0' INT; \
+         echo \"$DB\" >> \"$1\"; while :; do sleep 0.05; done"
+            .into(),
+        "sh".into(),
+        starts.clone().into(),
+    ];
+    let (stop, running) =
+        spawn_exec(config, command, None, ferritor_agent::run::StopSignal::Int).unwrap();
+    assert_eq!(
+        wait_for_contents(&starts, "d1\n").await.as_deref(),
+        Some("d1\n")
+    );
+    let stops = env.dir.join("starts.stops");
+    env.put("billing/app/db", "d2").await.unwrap();
+    assert_eq!(
+        wait_for_contents(&stops, "term\n").await.as_deref(),
+        Some("term\n"),
+        "the restart didn't begin"
+    );
+    let asked = Instant::now();
+    stop.send(()).ok();
+    assert_eq!(running.await.unwrap().unwrap(), 0);
+    assert!(
+        asked.elapsed() < Duration::from_secs(10),
+        "waited for the grace instead of passing SIGINT on"
+    );
+    assert_eq!(std::fs::read_to_string(&stops).unwrap(), "term\nint\n");
+    assert_eq!(std::fs::read_to_string(&starts).unwrap(), "d1\n");
+    env.destroy().await.unwrap();
+}
+
+/// Values that can't be passed on, coming while a restart for good ones
+/// waits for the command to go, don't leave it stopped: it starts with the
+/// good ones.
+#[tokio::test]
+async fn exec_restarts_with_the_values_it_checked() {
+    let env = Env::new().await.unwrap();
+    env.grants.allow(AGENT, Action::Read, "billing/app");
+    env.put("billing/app/db", "d1").await.unwrap();
+    let config = env
+        .config(
+            "interval_secs = 3600",
+            &exec_section(
+                "grace_secs = 30",
+                &["name = \"DB\"\nvalue = \"{{ secret billing/app/db | raw }}\""],
+            ),
+        )
+        .unwrap();
+    let starts = env.dir.join("starts");
+    let (stop, running) = spawn_exec(
+        config,
+        slow_to_stop(&starts),
+        None,
+        ferritor_agent::run::StopSignal::Int,
+    )
+    .unwrap();
+    assert_eq!(
+        wait_for_contents(&starts, "d1\n").await.as_deref(),
+        Some("d1\n")
+    );
+    let stops = env.dir.join("starts.stops");
+    env.put("billing/app/db", "d2").await.unwrap();
+    assert_eq!(
+        wait_for_contents(&stops, "stopping\n").await.as_deref(),
+        Some("stopping\n"),
+        "the restart didn't begin"
+    );
+    env.put(
+        "billing/app/db",
+        &"x".repeat(ferritor_agent::run::MAX_VARIABLE_LEN),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        wait_for_contents(&starts, "d1\nd2\n").await.as_deref(),
+        Some("d1\nd2\n"),
+        "not started again with the values checked"
+    );
+    assert!(!running.is_finished(), "exec ended");
+    stop.send(()).ok();
+    running.await.unwrap().unwrap();
+    env.destroy().await.unwrap();
+}
+
+/// A template that would render longer than `MAX_RENDERED_LEN` is left out
+/// like a value its filter refuses, before anything is reserved; the rest
+/// of its set is written.
+#[tokio::test]
+async fn a_template_too_long_to_render_is_left_out() {
+    let env = Env::new().await.unwrap();
+    env.grants.allow(AGENT, Action::Read, "billing/app");
+    let value = "x".repeat(1 << 20);
+    env.put("billing/app/db", &value).await.unwrap();
+    let out = env.out("app");
+    let times = ferritor_agent::agent::MAX_RENDERED_LEN / value.len() + 1;
+    let mut agent = env
+        .agent(
+            "",
+            &with_templates(
+                output(&out, "", &["path = \"billing/app/db\""]),
+                &[
+                    &format!(
+                        "file = \"long\"\nrequired = false\ncontent = \"{}\"",
+                        "{{ secret billing/app/db | raw }}".repeat(times)
+                    ),
+                    "file = \"short\"\ncontent = \"{{ secret billing/app/db | raw }}\"",
+                ],
+            ),
+        )
+        .unwrap();
+    assert_eq!(agent.poll(Instant::now()).await.written, 1);
+    assert!(read(&out, "long").is_none());
+    assert_eq!(read(&out, "short").map(|s| s.len()), Some(value.len()));
+    assert_eq!(agent.template_counts().failed, 1);
+    env.destroy().await.unwrap();
+}
+
+/// With stdin a terminal the command shares the agent's process group, so
+/// a restart couldn't wait for what it started: `on_change = "restart"` is
+/// refused before anything is read; `exit` and `none` aren't.
+#[tokio::test]
+async fn exec_refuses_a_restart_on_a_terminal() {
+    let var = "name = \"DB\"\nvalue = \"{{ secret billing/app/db | raw }}\"";
+    for (on_change, refused) in [("restart", true), ("exit", false), ("none", false)] {
+        // Unreachable: past the check, `exec` waits for values that never come.
+        let config = Config::parse(&format!(
+            "server = \"http://127.0.0.1:1\"\n{}",
+            exec_section(&format!("on_change = \"{on_change}\""), &[var])
+        ))
+        .unwrap();
+        let settings = config.exec.clone().unwrap();
+        let mut agent = Agent::new(config).unwrap();
+        let result = ferritor_agent::run::exec(
+            &mut agent,
+            &settings,
+            &["true".into()],
+            Duration::from_secs(60),
+            true,
+            None,
+            async {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                ferritor_agent::run::StopSignal::Term
+            },
+        )
+        .await;
+        assert_eq!(
+            matches!(
+                result,
+                Err(ferritor_agent::run::ExecError::InteractiveRestart)
+            ),
+            refused,
+            "{on_change}: {result:?}"
+        );
+    }
+}
+
+/// A stop while a restart waits for what the command left in its group (a
+/// wrapper gone, its child not) reaches that child too, and nothing new
+/// starts.
+#[tokio::test]
+async fn exec_passes_a_stop_on_to_what_the_command_left() {
+    let env = Env::new().await.unwrap();
+    env.grants.allow(AGENT, Action::Read, "billing/app");
+    env.put("billing/app/db", "d1").await.unwrap();
+    let config = env
+        .config(
+            "interval_secs = 3600",
+            &exec_section(
+                "grace_secs = 30",
+                &["name = \"DB\"\nvalue = \"{{ secret billing/app/db | raw }}\""],
+            ),
+        )
+        .unwrap();
+    let starts = env.dir.join("starts");
+    // The child ignores SIGTERM, notes SIGINT and goes (a background job
+    // starts with SIGINT ignored: `env` gives it back its default).
+    let command = vec![
+        "sh".into(),
+        "-c".into(),
+        "echo \"$DB\" >> \"$1\"; \
+         env --default-signal=INT sh -c 'trap \"\" TERM; \
+           trap \"echo int >> \\\"$1.stops\\\"; exit 0\" INT; \
+           touch \"$1.child\"; while :; do sleep 0.05; done' sh \"$1\" & \
+         trap 'exit 0' TERM; while :; do sleep 0.05; done"
+            .into(),
+        "sh".into(),
+        starts.clone().into(),
+    ];
+    let (stop, running) =
+        spawn_exec(config, command, None, ferritor_agent::run::StopSignal::Int).unwrap();
+    assert!(wait_for_file(&env.dir.join("starts.child")).await);
+    env.put("billing/app/db", "d2").await.unwrap();
+    // The wrapper goes at once; give the agent a moment to be waiting for
+    // the child.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let asked = Instant::now();
+    stop.send(()).ok();
+    running.await.unwrap().unwrap();
+    assert!(
+        asked.elapsed() < Duration::from_secs(10),
+        "waited for the grace instead of passing SIGINT on"
+    );
+    assert_eq!(
+        std::fs::read_to_string(env.dir.join("starts.stops")).unwrap(),
+        "int\n"
+    );
+    assert_eq!(std::fs::read_to_string(&starts).unwrap(), "d1\n");
     env.destroy().await.unwrap();
 }

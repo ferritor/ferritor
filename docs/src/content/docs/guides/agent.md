@@ -138,7 +138,7 @@ of its own.
 |---|---|---|
 | `file` | (required) | the file's name, by the rules of a secret's `file`; never another secret's or template's in the output |
 | `content` | | the template, inline (a TOML multi-line string, `'''`, takes it as written) |
-| `source` | | or an absolute path to read it from, at startup and at every reload (an edit to it reloads, as one to the config does) |
+| `source` | | or an absolute path to a regular file (a symbolic link to one included) to read it from, at startup and at every reload (an edit to it reloads, as one to the config does). Anything else, a FIFO say, is refused without waiting on it |
 | `mode` | the output's | |
 | `required` | true | the first set isn't written without it, and `once` fails without it |
 | `on_revoked` | the output's | `keep` or `remove`, when one of its inputs is refused for good |
@@ -203,7 +203,9 @@ so the template says once how its file reads a value:
 
 A value its filter refuses leaves that template's file out of the set
 (logged, without the value), the rest written; a required one holds the
-first set back, and `once` fails on it. A new value renders it again.
+first set back, and `once` fails on it. A new value renders it again. So
+does a rendering longer than 16 MiB, found before anything is reserved (a
+placeholder repeated through a long template copies its value each time).
 
 **Read once either way**: a template's paths are read with the output's
 other secrets, once a round however many files and templates use them, and
@@ -259,13 +261,15 @@ value = "postgres://app:{{ secret billing/app/db-password | url }}@db.internal/a
 | `name` | (required) | ASCII letters, digits and `_`, not starting with a digit; once each |
 | `value` | (required) | a one-line [template](#templates): literal text and placeholders, each naming its filter (`line` for a value as it is) |
 | `required` | true | the command doesn't start without it, and `exec` fails as `once` does |
-| `on_revoked` | `[exec]`'s | `keep` the refused input's last value, or `remove` the variable at the next restart |
+| `on_revoked` | `[exec]`'s | `keep` the refused input's last value, or `remove` the variable at the next restart (the command doesn't get it at all then, not even from the agent's own environment; the same for one not rendered) |
 | `detect` | the top level's | for its inputs |
 
 The variables are added to the agent's own environment, and the command
 gets the agent's standard streams. It runs in a process group of its own
 (unless the agent's stdin is a terminal: then it shares the agent's, so
-it can still read the terminal), and stopping it stops the group: the
+it can still read the terminal, and a restart couldn't wait for what it
+started, so `on_change = "restart"` is refused there: use `exit` or
+`none`), and stopping it stops the group: the
 signal (SIGTERM for a restart; for a stop of the agent, the SIGTERM or
 SIGINT it got) to all of it, then `grace_secs` later SIGKILL to whatever's
 left, and no new one starts until the group is gone: a wrapper
@@ -273,10 +277,16 @@ left, and no new one starts until the group is gone: a wrapper
 once. A command that ends by itself takes its group with it (SIGTERM,
 then SIGKILL). A stop before the first values are in starts nothing. Only
 a value that differs restarts it: a new version with the same bytes
-doesn't. A variable longer than Linux passes to a command (128 KiB, name
-included) is refused before anything is stopped: at the first start
-`exec` fails naming it, later the command keeps the values it has (an
-error logged). Everything else is as for files: read
+doesn't, nor does a reload that only reorders `[[exec.env]]`. A stop of
+the agent while a restart waits for the command to go is passed on to it
+too, and nothing new starts. A variable longer than Linux passes to a
+command (128 KiB, name included), or arguments and environment together
+over what it takes at once (a quarter of the stack's limit, `ulimit -s`,
+at most 6 MiB and at least 128 KiB: 2 MiB by default), is refused before anything is stopped: at the first
+start `exec` fails saying which, later the command keeps the values it has
+(an error logged). Values that come while a restart waits for the command
+to go and can't be passed on don't leave it stopped: it starts with the
+ones it was stopped for. Everything else is as for files: read
 once a round however many variables use a path, watched, backed off, and
 [reloaded](#reloading-the-config) with the config (a reload that changes a
 variable's value counts as a change). Outputs' files can sit beside them

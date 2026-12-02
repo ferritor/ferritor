@@ -229,14 +229,17 @@ impl FileState {
                 let read = reads.get(*self.reads.first()?)?;
                 Some(Ok(self.shown(read)?.value.clone()))
             }
-            Content::Template(template) => Some(template.render(|path| {
-                self.reads
-                    .iter()
-                    .filter_map(|&i| reads.get(i))
-                    .find(|read| &read.path == path)
-                    .and_then(|read| self.shown(read))
-                    .map(|delivered| delivered.value.as_slice())
-            })),
+            Content::Template(template) => Some(template.render_within(
+                |path| {
+                    self.reads
+                        .iter()
+                        .filter_map(|&i| reads.get(i))
+                        .find(|read| &read.path == path)
+                        .and_then(|read| self.shown(read))
+                        .map(|delivered| delivered.value.as_slice())
+                },
+                MAX_RENDERED_LEN,
+            )),
         }
     }
 
@@ -257,8 +260,22 @@ impl FileState {
     }
 }
 
-/// The variables `exec`'s command gets, as last rendered: by name.
-pub type EnvSet = Arc<Vec<(String, Zeroizing<Vec<u8>>)>>;
+/// The longest file a template renders to: refused before anything is
+/// reserved (a placeholder repeated through a long template would copy its
+/// value as many times), and left out like a value its filter refuses.
+pub const MAX_RENDERED_LEN: usize = 16 << 20;
+
+/// The variables `exec`'s command gets, as last rendered.
+pub type EnvSet = Arc<Env>;
+
+/// `[exec]`'s variables: those with a value (by name), and those without
+/// one now (refused, or not rendered), which the command doesn't get even
+/// if the agent has them itself.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Env {
+    pub vars: Vec<(String, Zeroizing<Vec<u8>>)>,
+    pub unset: Vec<String>,
+}
 
 /// Where an output's set goes: its directory, or (`[exec]`, [`Output::env`])
 /// memory, for `exec` to start its command with.
@@ -268,14 +285,28 @@ enum Sink {
 }
 
 impl Sink {
-    fn write(&mut self, files: &[OutputFile]) -> Result<(), FilesError> {
+    /// Writes `files`, the set of an output whose files are `names`.
+    fn write<'a>(
+        &mut self,
+        files: &[OutputFile],
+        names: impl Iterator<Item = &'a str>,
+    ) -> Result<(), FilesError> {
         match self {
             Sink::Dir(writer) => writer.write(files),
             Sink::Env(env) => {
-                let set: Vec<(String, Zeroizing<Vec<u8>>)> = files
+                let mut vars: Vec<(String, Zeroizing<Vec<u8>>)> = files
                     .iter()
                     .map(|f| (f.name.clone(), f.contents.clone()))
                     .collect();
+                let mut unset: Vec<String> = names
+                    .filter(|name| !files.iter().any(|f| f.name == *name))
+                    .map(str::to_owned)
+                    .collect();
+                // By name, so a reload that only reorders `[[exec.env]]`
+                // isn't a difference.
+                vars.sort_by(|a, b| a.0.cmp(&b.0));
+                unset.sort();
+                let set = Env { vars, unset };
                 // Told only of a difference: a new version with the same
                 // bytes rewrites a set, but mustn't restart the command.
                 env.send_if_modified(|current| {
@@ -1405,7 +1436,9 @@ fn write_if_changed(output: &mut OutputState) -> Result<bool, FilesError> {
         return Ok(false);
     }
     output.unsettled = true;
-    output.writer.write(&files)?;
+    output
+        .writer
+        .write(&files, output.files.iter().map(|f| f.file.as_str()))?;
     output.unsettled = false;
     let reads = &output.reads;
     for file in &mut output.files {
@@ -1481,7 +1514,10 @@ fn write_status(
                 refused: r.refused.as_ref().map(|refused| refused.kind),
             })),
             Content::Template(_) => {
+                // Not while a write is unsettled: what the directory holds
+                // then is unknown.
                 let rendered = output.written
+                    && !output.unsettled
                     && file.unrendered.is_none()
                     && file.in_file.is_some()
                     && file.in_file == file.wanted(&output.reads);

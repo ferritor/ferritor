@@ -305,9 +305,9 @@ impl AgentMetrics {
             templates: meter
                 .u64_gauge("ferritor.agent.templates")
                 .with_description(
-                    "Configured templates, by state (current; stale: an input refused, kept; \
-                     removed: an input refused, its file gone; pending: not yet; failed: a \
-                     filter refused a value)",
+                    "Configured templates, files and exec variables, by state (current; stale: \
+                     an input refused, kept; removed: an input refused, its file or variable \
+                     gone; pending: not yet; failed: a filter refused a value, or too long)",
                 )
                 .build(),
             last_success: meter

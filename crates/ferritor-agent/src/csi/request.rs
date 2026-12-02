@@ -5,7 +5,7 @@
 //! kubelet's volume attributes (`csi.storage.k8s.io/pod.*`, the pod's
 //! tokens under `csi.storage.k8s.io/serviceAccount.tokens`).
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use ferritor_core::path::SecretPath;
 use serde::Deserialize;
@@ -162,16 +162,18 @@ pub fn parse(
             return Err("no prefix, objects or templates: nothing to mount".to_owned());
         }
     };
+    // The templates' files against each other whatever the source, and
+    // against the objects' (a prefix's secrets are sorted out at mount).
+    let mut names: Vec<&str> = templates.iter().map(|t| t.file.as_str()).collect();
     if let Source::Objects(objects) = &source {
-        let mut names: Vec<&str> = objects.iter().map(|o| o.file.as_str()).collect();
-        names.extend(templates.iter().map(|t| t.file.as_str()));
-        if let Some((a, b)) = conflict(&names) {
-            return Err(if a == b {
-                format!("two files named {a:?} (objects and templates name one file each)")
-            } else {
-                format!("{a:?} and {b:?}: a file and a directory at once")
-            });
-        }
+        names.extend(objects.iter().map(|o| o.file.as_str()));
+    }
+    if let Some((a, b)) = conflict(&names) {
+        return Err(if a == b {
+            format!("two files named {a:?} (objects and templates name one file each)")
+        } else {
+            format!("{a:?} and {b:?}: a file and a directory at once")
+        });
     }
     let on_revoked = match attributes.get("onRevoked").map(String::as_str) {
         None | Some("keep") => OnRevoked::Keep,
@@ -209,18 +211,41 @@ pub fn parse(
 }
 
 /// Two names that can't both be files of one volume: the same, or one a
-/// directory of the other (`a` and `a/b`).
+/// directory of the other (`a` and `a/b`, outer first). Linear in the names'
+/// total length, however deep one is (each component hashed once): it runs
+/// before any authorization, on lists up to `MAX_OBJECTS_LEN`.
 pub fn conflict<'a>(names: &[&'a str]) -> Option<(&'a str, &'a str)> {
-    for (i, a) in names.iter().enumerate() {
-        for b in names.iter().skip(i + 1) {
-            let nested = |outer: &str, inner: &str| {
-                inner
-                    .strip_prefix(outer)
-                    .is_some_and(|rest| rest.starts_with('/'))
-            };
-            if a == b || nested(a, b) || nested(b, a) {
-                return Some((a, b));
+    // The names as one tree of components, flat (a nested one would be
+    // dropped recursively, as deep as the deepest name): node 0 the root,
+    // a child by its parent and component.
+    let mut children: HashMap<(usize, &'a str), usize> = HashMap::new();
+    // Per node: the name ending there, and one passing through it.
+    let mut ends: Vec<Option<&'a str>> = vec![None];
+    let mut through: Vec<Option<&'a str>> = vec![None];
+    for &name in names {
+        let mut node = 0;
+        for component in name.split('/') {
+            if let Some(outer) = ends.get(node).copied().flatten() {
+                return Some((outer, name));
             }
+            if let Some(slot) = through.get_mut(node) {
+                slot.get_or_insert(name);
+            }
+            let next = ends.len();
+            node = *children.entry((node, component)).or_insert(next);
+            if node == next {
+                ends.push(None);
+                through.push(None);
+            }
+        }
+        if ends.get(node).copied().flatten().is_some() {
+            return Some((name, name));
+        }
+        if let Some(inner) = through.get(node).copied().flatten() {
+            return Some((name, inner));
+        }
+        if let Some(slot) = ends.get_mut(node) {
+            *slot = Some(name);
         }
     }
     None
@@ -579,10 +604,40 @@ mod tests {
                 ],
                 "a file and a directory",
             ),
+            (
+                vec![
+                    ("prefix", "a"),
+                    (
+                        "templates",
+                        "- file: conf\n  content: x\n- file: conf/app.env\n  content: y",
+                    ),
+                ],
+                "a file and a directory",
+            ),
             (vec![("templates", "[]")], "templates is empty"),
         ] {
             let error = parse(&request(&parameters), "ferritor").err().unwrap();
             assert!(error.contains(says), "{parameters:?} => {error}");
         }
+    }
+
+    #[test]
+    fn conflicts_are_the_same_name_or_a_directory_of_another() {
+        assert_eq!(conflict(&["a", "b", "a"]), Some(("a", "a")));
+        assert_eq!(conflict(&["x/y/z", "x/y"]), Some(("x/y", "x/y/z")));
+        assert_eq!(conflict(&["x/y/z", "x"]), Some(("x", "x/y/z")));
+        assert_eq!(conflict(&["a", "ab/c", "a.b", "b/a"]), None);
+        assert_eq!(conflict(&[]), None);
+        // Linear: a list as long as `objects` allows is answered at once.
+        let names: Vec<String> = (0..70_000).map(|i| format!("d{i}/f")).collect();
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        assert_eq!(conflict(&names), None);
+        // So is one name nested as deep as it allows.
+        let deep = format!("{}z", "a/".repeat(500_000));
+        assert_eq!(conflict(&[deep.as_str(), "b"]), None);
+        assert_eq!(
+            conflict(&[deep.as_str(), "a/a"]),
+            Some(("a/a", deep.as_str()))
+        );
     }
 }

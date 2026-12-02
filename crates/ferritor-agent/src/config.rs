@@ -663,10 +663,31 @@ pub fn read_source(source: &Path) -> std::io::Result<Vec<u8>> {
     let limit = u64::try_from(MAX_TEMPLATE_LEN)
         .unwrap_or(u64::MAX)
         .saturating_add(1);
+    if !source.is_absolute() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "not an absolute path",
+        ));
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    // Never waiting in the open: a FIFO with no writer would hold the
+    // reload check (and with it the agent) until one came along. Its type
+    // is checked on what was opened, so a swap after a check can't either.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(rustix::fs::OFlags::NONBLOCK.bits().cast_signed());
+    }
+    let file = options.open(source)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "not a regular file",
+        ));
+    }
     let mut bytes = Vec::new();
-    std::fs::File::open(source)?
-        .take(limit)
-        .read_to_end(&mut bytes)?;
+    file.take(limit).read_to_end(&mut bytes)?;
     Ok(bytes)
 }
 
@@ -1588,6 +1609,35 @@ mod tests {
         ))
         .unwrap_err();
         assert!(error.contains("not under list_prefix"), "{error}");
+    }
+
+    /// A FIFO with no writer, a directory or a relative path is refused at
+    /// once, never waited on.
+    #[cfg(unix)]
+    #[test]
+    fn a_source_that_isnt_a_regular_file_is_refused_at_once() {
+        let dir = std::env::temp_dir().join(format!("ferritor-config-fifo-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fifo = dir.join("fifo");
+        let _ = std::fs::remove_file(&fifo);
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap()
+                .success()
+        );
+        for source in [fifo.as_path(), dir.as_path()] {
+            let error = read_source(source).unwrap_err();
+            assert!(error.to_string().contains("not a regular file"), "{error}");
+        }
+        assert!(
+            read_source(Path::new("relative.tmpl"))
+                .unwrap_err()
+                .to_string()
+                .contains("absolute")
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
