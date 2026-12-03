@@ -148,3 +148,37 @@ Running as an account of its own (not LocalSystem), the agent needs to
 read each of them: grant it read on each, nothing more (`icacls $path /grant
 "DOMAIN\ferritor-agent:R"`), and the check then shows that one entry
 too. Write access stays with SYSTEM and Administrators.
+
+A locked file is only as safe as the folders above it: whoever may rename
+or delete one of them (or change its list, or owns it) can put a folder
+of their own in its place, with a key, a config or a source of their
+choosing, which the agent then reloads. `C:\ProgramData`'s own list is
+fine as Windows sets it; a drive's root other than `C:\` usually isn't
+(its default lets users change the folders made in it). So check every
+folder above each file, up to the drive: this prints nothing when only
+SYSTEM, Administrators and TrustedInstaller may, and otherwise lock down
+the folder it names as above.
+
+```powershell
+$trusted = 'S-1-5-18', 'S-1-5-32-544',   # SYSTEM, Administrators, TrustedInstaller
+  'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464'
+$rights = [Security.AccessControl.FileSystemRights]'Delete, DeleteSubdirectoriesAndFiles, ChangePermissions, TakeOwnership'
+foreach ($path in 'C:\ProgramData\ferritor\agent.key',
+                  'C:\ProgramData\ferritor\app.toml',
+                  'C:\ProgramData\ferritor\app.env.tmpl') {   # and every other source
+  $dir = Split-Path $path
+  while ($dir) {
+    $acl = Get-Acl $dir
+    $owner = $acl.GetOwner([Security.Principal.SecurityIdentifier]).Value
+    if ($owner -notin $trusted) { "$dir is owned by $owner" }
+    foreach ($ace in $acl.Access) {
+      $sid = $ace.IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value
+      if ($ace.AccessControlType -eq 'Allow' -and $sid -notin $trusted -and
+          -not ($ace.PropagationFlags -band 'InheritOnly') -and ($ace.FileSystemRights -band $rights)) {
+        "$dir lets $($ace.IdentityReference) $($ace.FileSystemRights)"
+      }
+    }
+    $dir = Split-Path $dir
+  }
+}
+```
