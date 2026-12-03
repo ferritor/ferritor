@@ -203,9 +203,10 @@ so the template says once how its file reads a value:
 
 A value its filter refuses leaves that template's file out of the set
 (logged, without the value), the rest written; a required one holds the
-first set back, and `once` fails on it. A new value renders it again. So
-does a rendering longer than 16 MiB, found before anything is reserved (a
-placeholder repeated through a long template copies its value each time).
+first set back, and `once` fails on it. A rendering longer than 16 MiB is
+left out the same way, found before anything is reserved (a placeholder
+repeated through a long template copies its value each time). A new value
+renders it again.
 
 **Read once either way**: a template's paths are read with the output's
 other secrets, once a round however many files and templates use them, and

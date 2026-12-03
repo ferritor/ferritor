@@ -128,13 +128,16 @@ Copy a new key or config into the folder (a copy, or a file created
 there, gets the folder's list), or move it in only once its list is right:
 a moved file keeps the list it had and its owner, who may change that list
 whatever it says, and the agent may reload a config before its list is
-fixed. Then check them, every template `source` the config names
-included (add each to the list):
+fixed. Keep template sources in the same folder, or lock down each
+source's own folder as above first: `/reset` gives a file its folder's
+list. Then check every file, each template `source` the config names
+included (its full path, wherever it is):
 
 ```powershell
-foreach ($file in 'agent.key', 'app.toml') {
-  $path = "C:\ProgramData\ferritor\$file"
-  icacls $path /reset   # the folder's list: SYSTEM and Administrators
+foreach ($path in 'C:\ProgramData\ferritor\agent.key',
+                  'C:\ProgramData\ferritor\app.toml',
+                  'C:\ProgramData\ferritor\app.env.tmpl') {   # and every other source
+  icacls $path /reset   # its folder's list: SYSTEM and Administrators
   icacls $path /setowner "*S-1-5-32-544"   # Administrators
   icacls $path          # check: exactly those two
   (Get-Acl $path).GetOwner([Security.Principal.SecurityIdentifier]).Value   # S-1-5-32-544
