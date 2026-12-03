@@ -5,7 +5,11 @@
 {{- if not $p.existingConfigMap }}
 {{- $host := printf "%s.%s.svc" (include "ferritor.server" .) .Release.Namespace }}
 {{- $server := $p.server | default (printf "https://%s:%v" $host .Values.server.ports.api) }}
-{{- $exchange := $p.exchange | default (printf "https://%s:%v" $host .Values.server.ports.exchange) }}
+{{- $exchange := $p.exchange }}
+{{- if not $exchange }}
+{{- $port := required "csiProvider.exchange: set it, or server.ports.exchange for the release's Service" .Values.server.ports.exchange }}
+{{- $exchange = printf "https://%s:%v" $host $port }}
+{{- end }}
 {{- $config = printf "server = %s\nca = \"/etc/ferritor-csi-provider/ca.pem\"\nexchange = %s\n%s" ($server | quote) ($exchange | quote) $p.extraConfig }}
 apiVersion: v1
 kind: ConfigMap

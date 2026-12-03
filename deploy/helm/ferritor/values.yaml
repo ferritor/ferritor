@@ -22,7 +22,8 @@ server:
   ports:
     api: 7070
     # [identity] listen_addr, for the token exchange (workload identity,
-    # the CSI provider): drop it from the Service with `null`.
+    # the CSI provider): drop it from the Service with `null` (the provider
+    # then needs csiProvider.exchange, or the chart refuses to render).
     exchange: 7071
     # [metrics] listen_addr, if set in ferritor.toml (TLS with a client
     # CA: see the guide's "Metrics").

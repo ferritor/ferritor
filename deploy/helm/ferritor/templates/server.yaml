@@ -64,7 +64,9 @@ spec:
           command:
             - sh
             - -c
-            - until [ -f {{ $s.auditFile }} ]; do sleep 1; done; exec tail -n +1 -F {{ $s.auditFile }}
+            - 'until [ -f "$1" ]; do sleep 1; done; exec tail -n +1 -F "$1"'
+            - audit
+            - {{ $s.auditFile | quote }}
           securityContext:
             runAsNonRoot: true
             runAsUser: 10001                 # the file is the server's, 0600

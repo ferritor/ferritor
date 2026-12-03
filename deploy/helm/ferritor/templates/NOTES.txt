@@ -1,6 +1,6 @@
 {{- if .Values.server.enabled }}
 The server starts sealed: unseal it with the shares before anything reads
-(kubectl -n {{ .Release.Namespace }} port-forward deploy/{{ include "ferritor.server" . }} 7070,
+(kubectl -n {{ .Release.Namespace }} port-forward svc/{{ include "ferritor.server" . }} 7070:{{ .Values.server.ports.api }},
 then `ferritor unseal`).
 {{- end }}
 {{- if .Values.csiProvider.enabled }}
