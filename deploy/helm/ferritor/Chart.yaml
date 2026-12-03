@@ -1,0 +1,8 @@
+apiVersion: v2
+name: ferritor
+description: >-
+  A starting point for ferritor's server and its CSI provider in Kubernetes:
+  the manifests of the Kubernetes guide as a chart, to copy and adapt.
+  Neither released nor versioned with ferritor.
+type: application
+version: 0.1.0

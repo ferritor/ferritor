@@ -61,6 +61,17 @@ Everything below goes in a namespace of its own:
 kubectl create namespace ferritor-system
 ```
 
+**Or with the starter chart**: the server's and the provider's manifests
+below (steps 3 and 6) also come as a Helm chart,
+[`deploy/helm/ferritor`](https://github.com/ferritor/ferritor/tree/main/deploy/helm/ferritor):
+a starting point to copy and adapt, not a released chart (neither
+published nor versioned with ferritor). It deploys only those two; the
+databases, the certificates, the server's Secret, the CSI driver, init
+and unsealing are as below. Installed as `ferritor` in `ferritor-system`
+(its README says how), it makes the same names the steps use: the
+Deployment and Service `ferritor`, the DaemonSet and ConfigMap
+`ferritor-csi-provider`.
+
 ## 1. Databases
 
 Two Postgres, the keys database and the data database, each alone useless
