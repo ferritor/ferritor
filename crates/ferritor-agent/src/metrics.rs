@@ -234,6 +234,7 @@ pub struct AgentMetrics {
     watch_events: Counter<u64>,
     config_reloads: Counter<u64>,
     secrets: Gauge<u64>,
+    templates: Gauge<u64>,
     last_success: Gauge<u64>,
     watch_ready: Gauge<u64>,
     certificate_expiry: Gauge<u64>,
@@ -299,6 +300,14 @@ impl AgentMetrics {
                 .with_description(
                     "Configured secrets, by state (current: readable, its value in its file; \
                      refused: refused for good, its file per on_revoked; pending: neither yet)",
+                )
+                .build(),
+            templates: meter
+                .u64_gauge("ferritor.agent.templates")
+                .with_description(
+                    "Configured templates, files and exec variables, by state (current; stale: \
+                     an input refused, kept; removed: an input refused, its file or variable \
+                     gone; pending: not yet; failed: a filter refused a value, or too long)",
                 )
                 .build(),
             last_success: meter
@@ -390,6 +399,19 @@ impl AgentMetrics {
             ("pending", pending),
         ] {
             self.secrets.record(count, &[KeyValue::new("state", state)]);
+        }
+    }
+
+    pub fn templates(&self, counts: &crate::agent::TemplateCounts) {
+        for (state, count) in [
+            ("current", counts.current),
+            ("stale", counts.stale),
+            ("removed", counts.removed),
+            ("pending", counts.pending),
+            ("failed", counts.failed),
+        ] {
+            self.templates
+                .record(count, &[KeyValue::new("state", state)]);
         }
     }
 

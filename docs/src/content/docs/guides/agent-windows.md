@@ -57,7 +57,8 @@ on each use), leave `on_change` unset.
 | Its memory | undumpable (`PR_SET_DUMPABLE`) | its process's access list, and each of its threads', lets its own account only wait for it, end it and query it, never read its memory, take over a thread or change a list; SYSTEM and administrators with `SeDebugPrivilege` still can. The token's default access list says the same, so a thread started later gets it. An `on_change` command starts with the default list the token had before, like any other process of the account |
 | Telling the application | a signal or a command | a command, an `.exe` found as the path given, else in the system directory, the Windows directory or `PATH` (never the current directory). Not a batch file (refused: run it through `"cmd.exe", "/c"`). Its output goes to the agent's console if it has one, nowhere as a service |
 | Stopping | SIGTERM, SIGINT | Ctrl+C, Ctrl+Break, the console closing, a shutdown; as a service, the service control manager's stop |
-| [Reloading the config](/guides/agent#reloading-the-config) | the file edited, or SIGHUP | the file edited (looked at every 5 seconds): there's no SIGHUP. Keep the config writable by SYSTEM and Administrators only ([below](#the-agents-own-key-file-and-config)): whoever can write it chooses what the agent writes where, and the command it runs |
+| [Reloading the config](/guides/agent#reloading-the-config) | the file or a template's `source` edited (looked at every 5 seconds), or SIGHUP | the same, but there's no SIGHUP. Keep the config, and every template `source`, writable by SYSTEM and Administrators only ([below](#the-agents-own-key-file-and-config)): whoever can write it chooses what the agent writes where, and the command it runs |
+| [Templates](/guides/agent#templates) | the file's mode and group | the same access list as any file of the output (its `mode`'s group bits for `group`). The `shell` filter writes for POSIX shells: PowerShell quotes differently, so use another filter for what PowerShell reads |
 
 Reading a consistent set works as on Linux: resolve `..data` once, then
 read the files under it.
@@ -117,21 +118,26 @@ stay as they are.
 The agent's own key file isn't the agent's to protect: whatever
 created it decides who can read it, and a folder under `C:\ProgramData`
 inherits a list that lets every user read. Lock the folder down as above
-before putting the key in it. The config needs the same: the agent
-[reloads it](/guides/agent#reloading-the-config) when it changes, so
-whoever can write it chooses what the agent writes where and the command
-it runs.
+before putting the key in it. The config needs the same, and so does
+every template `source` it names: the agent
+[reloads them](/guides/agent#reloading-the-config) when they change, so
+whoever can write them chooses what the agent writes where (and, for the
+config, the command it runs).
 
 Copy a new key or config into the folder (a copy, or a file created
 there, gets the folder's list), or move it in only once its list is right:
 a moved file keeps the list it had and its owner, who may change that list
 whatever it says, and the agent may reload a config before its list is
-fixed. Then check both:
+fixed. Keep template sources in the same folder, or lock down each
+source's own folder as above first: `/reset` gives a file its folder's
+list. Then check every file, each template `source` the config names
+included (its full path, wherever it is):
 
 ```powershell
-foreach ($file in 'agent.key', 'app.toml') {
-  $path = "C:\ProgramData\ferritor\$file"
-  icacls $path /reset   # the folder's list: SYSTEM and Administrators
+foreach ($path in 'C:\ProgramData\ferritor\agent.key',
+                  'C:\ProgramData\ferritor\app.toml',
+                  'C:\ProgramData\ferritor\app.env.tmpl') {   # and every other source
+  icacls $path /reset   # its folder's list: SYSTEM and Administrators
   icacls $path /setowner "*S-1-5-32-544"   # Administrators
   icacls $path          # check: exactly those two
   (Get-Acl $path).GetOwner([Security.Principal.SecurityIdentifier]).Value   # S-1-5-32-544
@@ -139,6 +145,40 @@ foreach ($file in 'agent.key', 'app.toml') {
 ```
 
 Running as an account of its own (not LocalSystem), the agent needs to
-read both: grant it read on each, nothing more (`icacls $path /grant
+read each of them: grant it read on each, nothing more (`icacls $path /grant
 "DOMAIN\ferritor-agent:R"`), and the check then shows that one entry
 too. Write access stays with SYSTEM and Administrators.
+
+A locked file is only as safe as the folders above it: whoever may rename
+or delete one of them (or change its list, or owns it) can put a folder
+of their own in its place, with a key, a config or a source of their
+choosing, which the agent then reloads. `C:\ProgramData`'s own list is
+fine as Windows sets it; a drive's root other than `C:\` usually isn't
+(its default lets users change the folders made in it). So check every
+folder above each file, up to the drive: this prints nothing when only
+SYSTEM, Administrators and TrustedInstaller may, and otherwise lock down
+the folder it names as above.
+
+```powershell
+$trusted = 'S-1-5-18', 'S-1-5-32-544',   # SYSTEM, Administrators, TrustedInstaller
+  'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464'
+$rights = [Security.AccessControl.FileSystemRights]'Delete, DeleteSubdirectoriesAndFiles, ChangePermissions, TakeOwnership'
+foreach ($path in 'C:\ProgramData\ferritor\agent.key',
+                  'C:\ProgramData\ferritor\app.toml',
+                  'C:\ProgramData\ferritor\app.env.tmpl') {   # and every other source
+  $dir = Split-Path $path
+  while ($dir) {
+    $acl = Get-Acl $dir
+    $owner = $acl.GetOwner([Security.Principal.SecurityIdentifier]).Value
+    if ($owner -notin $trusted) { "$dir is owned by $owner" }
+    foreach ($ace in $acl.Access) {
+      $sid = $ace.IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value
+      if ($ace.AccessControlType -eq 'Allow' -and $sid -notin $trusted -and
+          -not ($ace.PropagationFlags -band 'InheritOnly') -and ($ace.FileSystemRights -band $rights)) {
+        "$dir lets $($ace.IdentityReference) $($ace.FileSystemRights)"
+      }
+    }
+    $dir = Split-Path $dir
+  }
+}
+```

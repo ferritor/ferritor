@@ -40,12 +40,16 @@ renews itself.
 ```sh
 ferritor-agent once --config /etc/ferritor-agent/app.toml   # render, then exit
 ferritor-agent run  --config /etc/ferritor-agent/app.toml   # render, then keep current
+ferritor-agent exec --config /etc/ferritor-agent/app.toml -- /usr/bin/app --flag   # an environment
 ```
 
 | Mode | Does | Exits |
 |---|---|---|
 | `once` | renders every output once | 0 when every required secret is written; 1 at once if the server refuses a required one for good (permission denied, not found), or after `--wait-secs` (default 60) of transient failures (unreachable, sealed, rate-limited) |
 | `run` | renders, then polls every interval (and watches, below) and rewrites what changed. On Windows also a service's command line, and `--log-file` sends the logs to a file ([Windows](/guides/agent-windows)) | 0 on SIGTERM or SIGINT (Windows: Ctrl+C, Ctrl+Break, the console closing, a shutdown, the service's stop), at once, also in the middle of a round against a server that doesn't answer; the files stay as they are. SIGHUP [reloads the config](#reloading-the-config) |
+| `exec` | renders as `once` (`--wait-secs`), then starts the command after `--` with [`[exec]`'s variables](#environment-variables) in its environment, and keeps them (and any outputs' files) current as `run` does, restarting the command when one changes. Linux and other Unix systems only | with the command's exit code (128 + the signal that ended it); SIGTERM and SIGINT are passed on to it, then it exits with it. 1 if the command can't start, or as `once` if the first values can't be had; 75 after `on_change = "exit"` |
+
+`run` and `once` refuse a config with `[exec]`, and `exec` one without.
 
 `--config` can also come from `FERRITOR_AGENT_CONFIG`. A configuration
 mistake refuses to start, saying what and where (`run` reloads an edited
@@ -127,6 +131,21 @@ share one read, read once a round, refused and backed off once, each file
 following its own `on_revoked`. A different `version` or `detect` is a read
 of its own.
 
+`[[output.template]]`, several secrets rendered into one file
+([templates](#templates)):
+
+| Key | Default | |
+|---|---|---|
+| `file` | (required) | the file's name, by the rules of a secret's `file`; never another secret's or template's in the output |
+| `content` | | the template, inline (a TOML multi-line string, `'''`, takes it as written) |
+| `source` | | or an absolute path to a regular file (a symbolic link to one included) to read it from, at startup and at every reload (an edit to it reloads, as one to the config does). Anything else, a FIFO say, is refused without waiting on it |
+| `mode` | the output's | |
+| `required` | true | the first set isn't written without it, and `once` fails without it |
+| `on_revoked` | the output's | `keep` or `remove`, when one of its inputs is refused for good |
+| `detect` | the top level's | for its inputs |
+
+One of `content` and `source`, at most 1 MiB.
+
 `[metrics]`, how metrics leave the agent ([below](#metrics)), read at
 startup:
 
@@ -146,12 +165,149 @@ transient, and the next try waits at least as long as the server said (an
 exchange rate-limited because many replicas of one identity started
 together: see [workload identity](/guides/workload-identity#the-exchange)).
 
+## Templates
+
+A template renders several secrets into one file (a config file, a `.env`,
+a connection URL): literal text, and a placeholder for each value:
+
+```toml
+[[output.template]]
+file = "app.env"
+mode = 0o400
+content = '''
+DB_USER=app
+DB_PASSWORD={{ secret billing/app/db-password | dotenv }}
+DB_URL=postgres://app:{{ secret billing/app/db-password | url }}@db.internal/app
+'''
+```
+
+**The syntax is that, and only that**: `{{ secret <path> | <filter> }}`,
+spaces and tabs free inside the braces, on one line. No loops, conditions,
+includes or functions. A literal `{{` is written `{{ "{{" }}`; `}}` alone is
+plain text. A mistake (an unknown filter, a bad path, a `{{` not closed on
+its line) refuses the config, naming the template and the line.
+
+**Every placeholder names its encoding**, with no default: a generated
+password with `&`, `#`, `"` or `\` breaks a file that pastes it as it is,
+so the template says once how its file reads a value:
+
+| Filter | Writes | Refuses |
+|---|---|---|
+| `raw` | the bytes as they are, newlines included (a PEM certificate or key inside a config file). The template's author vouches for the context | NUL |
+| `line` | as `raw`, one line | NUL, a newline, a carriage return |
+| `dotenv` | a double-quoted value as [dotenvy](https://crates.io/crates/dotenvy) reads it: `"`, `\` and `$` escaped with `\`, a newline as `\n`. Other dotenv readers differ in quotes, escapes and `$`: check yours reads it back | not UTF-8, NUL, a carriage return |
+| `shell` | a POSIX single-quoted word (`'` as `'\''`), read the same by every POSIX shell: for a file a shell sources, `export`s or `exec`s | not UTF-8, NUL |
+| `url` | percent-encoded but for `A-Z a-z 0-9 - . _ ~`: a URL's user, password or query value | nothing |
+| `json` | a JSON string, quotes included | not UTF-8 |
+| `base64` | standard base64, padded | nothing |
+
+A value its filter refuses leaves that template's file out of the set
+(logged, without the value), the rest written; a required one holds the
+first set back, and `once` fails on it. A rendering longer than 16 MiB is
+left out the same way, found before anything is reserved (a placeholder
+repeated through a long template copies its value each time). A new value
+renders it again.
+
+**Read once either way**: a template's paths are read with the output's
+other secrets, once a round however many files and templates use them, and
+are watched, listed (with `detect = "list"`, their parents join the
+listing) and backed off like any secret. A path a template uses is read one
+way in its output: the latest version, by one `detect`; a secret file of it
+pinning a `version`, or reading it with another `detect`, is refused at
+load.
+
+**Never half rendered**: a template's file is written once every input has
+a value, in the same generation as the other files (a reader resolving
+`..data` once sees one consistent set), and written again only when an
+input's value or version changes, or the template itself. An input refused
+for good: with `on_revoked = "keep"` (the default) the file keeps that
+input's last value, as a secret's file would, while the other inputs still
+update it (a rotated password the identity can still read arrives); with
+`remove` the file goes until every input is readable again.
+A template without placeholders is a static file: written with the set,
+never a read.
+
+## Environment variables
+
+For an application that reads its secrets from its environment only,
+`exec` starts it with them and restarts it when they change:
+
+```toml
+[exec]
+on_change = "restart"      # or "exit", "none"
+grace_secs = 10
+
+[[exec.env]]
+name = "DB_PASSWORD"
+value = "{{ secret billing/app/db-password | line }}"
+
+[[exec.env]]
+name = "DATABASE_URL"
+value = "postgres://app:{{ secret billing/app/db-password | url }}@db.internal/app"
+```
+
+`[exec]`:
+
+| Key | Default | |
+|---|---|---|
+| `on_change` | `restart` | when a variable's value changes (a running process can't take a new environment): `restart` stops the command (SIGTERM, then SIGKILL after `grace_secs`) and starts it again with the new values; `exit` stops it and exits with 75, for a supervisor (Kubernetes, systemd) to start both again; `none` logs it, and the command keeps what it started with |
+| `grace_secs` | 10 | 1 to 600: how long a stopping command has between SIGTERM and SIGKILL |
+| `on_revoked` | `keep` | its variables' default (below) |
+| `list_prefix` | the inputs' parents | with `detect = "list"` |
+
+`[[exec.env]]`, one variable:
+
+| Key | Default | |
+|---|---|---|
+| `name` | (required) | ASCII letters, digits and `_`, not starting with a digit; once each |
+| `value` | (required) | a one-line [template](#templates): literal text and placeholders, each naming its filter (`line` for a value as it is) |
+| `required` | true | the command doesn't start without it, and `exec` fails as `once` does |
+| `on_revoked` | `[exec]`'s | `keep` the refused input's last value, or `remove` the variable at the next restart (the command doesn't get it at all then, not even from the agent's own environment; the same for one not rendered) |
+| `detect` | the top level's | for its inputs |
+
+The variables are added to the agent's own environment, and the command
+gets the agent's standard streams. It runs in a process group of its own
+(unless the agent's stdin is a terminal: then it shares the agent's, so
+it can still read the terminal, and a restart couldn't wait for what it
+started, so `on_change = "restart"` is refused there: use `exit` or
+`none`), and stopping it stops the group: the
+signal (SIGTERM for a restart; for a stop of the agent, the SIGTERM or
+SIGINT it got) to all of it, then `grace_secs` later SIGKILL to whatever's
+left, and no new one starts until the group is gone: a wrapper
+(`sh -c`) and what it started end together, two generations never run at
+once. A command that ends by itself takes its group with it (SIGTERM,
+then SIGKILL). A stop before the first values are in starts nothing. Only
+a value that differs restarts it: a new version with the same bytes
+doesn't, nor does a reload that only reorders `[[exec.env]]`. A stop of
+the agent while a restart waits for the command to go is passed on to it
+too, and nothing new starts. A variable longer than Linux passes to a
+command (128 KiB, name included), or arguments and environment together
+over what it takes at once (a quarter of the stack's limit, `ulimit -s`,
+at most 6 MiB and at least 128 KiB: 2 MiB by default), is refused before anything is stopped: at the first
+start `exec` fails saying which, later the command keeps the values it has
+(an error logged). Values that come while a restart waits for the command
+to go and can't be passed on don't leave it stopped: it starts with the
+ones it was stopped for. Everything else is as for files: read
+once a round however many variables use a path, watched, backed off, and
+[reloaded](#reloading-the-config) with the config (a reload that changes a
+variable's value counts as a change). Outputs' files can sit beside them
+in the same config. The command is the agent's child, so in a container the agent is
+the entrypoint: `["ferritor-agent", "exec", "--config", "…", "--", "/app"]`.
+As a container's PID 1 the agent reaps what the command's process group
+leaves behind when it stops, but not orphans that left the group (a
+daemon that called `setsid`): run it under an init if the command starts
+such (`docker run --init`, `tini`, or the pod's `shareProcessNamespace`).
+
+Prefer files where the application can read them: an environment is
+harder to keep to the application (below), and changing it takes a
+restart.
+
 ## Reloading the config
 
 `run` applies an edited config without a restart: it reads the file every
 5 seconds and reloads when its contents change (through a symlink, so a
-ConfigMap's update counts), and on Linux reloads at SIGHUP too. `once`
-reads it once.
+ConfigMap's update counts), and every template `source` it names, and on
+Linux reloads at SIGHUP too. `once` reads them once.
 
 - **All or nothing.** The new config is checked whole, as at startup, and
   every output it adds or changes is opened as at startup. Anything wrong,
@@ -167,7 +323,8 @@ reads it once.
   back while it lasts. A `not_found` or `invalid` refusal doesn't: with
   another `version` or `detect` the path is asked for at once, so fixing a
   wrong version applies without waiting.
-- **Added, removed or changed secrets, files, modes, `on_revoked`,
+- **Added, removed or changed secrets, templates (or their `source`),
+  files, modes, `on_revoked`,
   `required`, `detect`, `on_change`, `group`, `allow_disk`,
   `interval_secs`, `watch`**: a round follows at once, reads what's new,
   and writes the set again if a file's value, name or mode changes, or the
@@ -188,12 +345,15 @@ reads it once.
   it too if the agent owns it (otherwise a warning: the application must
   still be able to enter it).
 - **`[metrics]` takes a restart**: a change is logged and the rest
-  applied.
+  applied. So do `[exec]`'s `on_change` and `grace_secs` (its variables
+  reload like any template); adding or removing `[exec]` is refused.
 
 Whoever can write the config file chooses what the agent writes where,
 from which secrets, and what it runs on a change, without needing to
-restart it: make it writable by the agent's administrators only, as the
-key is.
+restart it. Whoever can write a template's `source` chooses less, but
+still enough: what its file holds, from any secret the agent may read, and
+when the application is told of a change. Make both writable by the
+agent's administrators only, as the key is.
 
 ## The directory
 
@@ -256,7 +416,9 @@ the files' readers share:
 
 `refused` is `permission_denied`, `not_found` or `invalid` while the
 server refuses that secret for good; `version` is the version in its file,
-if any.
+if any. With templates, a `templates` list follows: each one's `file`,
+whether it's `rendered` in the set, and its `inputs` (`path`, the
+`version` rendered, `refused`), never the rendered content.
 
 ## Telling the application
 
@@ -490,6 +652,15 @@ place of the Unix ones: [Agent on Windows Server](/guides/agent-windows).
   locked against its own account, but not against administrators with `SeDebugPrivilege`
   or SYSTEM, and nothing stops Windows Error Reporting writing a dump if
   it's configured to (`LocalDumps`, off by default).
+- **Environment variables are less private than files** (`exec`). On
+  Linux the command's environment is readable through
+  `/proc/<pid>/environ` by its own user and root (the agent can't make its
+  child undumpable: that ends at `exec`), its children inherit it unless
+  it clears them, and crash reporters, debug pages and logs of the
+  environment show it. Starting the command also copies the values into
+  buffers of the agent's that it can't wipe (Rust's standard process
+  spawning), freed but not overwritten. Use them only for an application
+  that can't read files.
 - **The agent's certificate** grants what its identity's policies grant;
   keep them exact. From files, it's in the agent's container (in
   Kubernetes, a Secret mounted there, and so in etcd). Exchanged, only the
@@ -498,9 +669,7 @@ place of the Unix ones: [Agent on Windows Server](/guides/agent-windows).
 
 ## Not yet
 
-- **Templating**: several secrets in one file (a config file, a combined
-  certificate and key), which would also make matching files one read.
-- **Environment variables** (`exec`: start the application with its
-  secrets in its environment): values fixed for the process's life, so it
-  needs a freshness story of its own.
+- **`exec` on Windows**: Windows has no SIGTERM to stop a command
+  gracefully, and starting one with a new environment needs the process
+  lock's own path (`ferritor-winsec`): Linux and Unix only for now.
 - **Metrics**: the status file and the logs are what there is.

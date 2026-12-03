@@ -43,6 +43,32 @@ enum Command {
         #[arg(long, default_value_t = 60)]
         wait_secs: u64,
     },
+    /// Run a command with secrets in its environment (`[exec]`), restarted
+    /// when they change, and keep any files current too; exits with the
+    /// command's exit code.
+    #[cfg(unix)]
+    Exec {
+        #[arg(long, env = "FERRITOR_AGENT_CONFIG")]
+        config: PathBuf,
+        /// How long to keep retrying an unreachable or unready server
+        /// before the command first starts.
+        #[arg(long, default_value_t = 60)]
+        wait_secs: u64,
+        /// The command and its arguments, after `--`.
+        #[arg(last = true, required = true, num_args = 1..)]
+        command: Vec<std::ffi::OsString>,
+    },
+}
+
+/// What the agent does with its config.
+enum Mode {
+    /// Until stopped.
+    Run,
+    /// Once, retrying a transient failure this long.
+    Once(Duration),
+    /// A command with `[exec]`'s variables, waiting this long for the first.
+    #[cfg(unix)]
+    Exec(Duration, Vec<std::ffi::OsString>),
 }
 
 fn main() -> ExitCode {
@@ -57,7 +83,7 @@ fn main() -> ExitCode {
         #[cfg(not(windows))]
         Command::Run { config } => {
             log_to_stderr();
-            block_on(serve(&config, None))
+            block_on(serve(&config, Mode::Run))
         }
         #[cfg(windows)]
         Command::Run { config, log_file } => {
@@ -73,11 +99,23 @@ fn main() -> ExitCode {
             if let Some(code) = service::run_if_service(&config) {
                 return code;
             }
-            block_on(serve(&config, None))
+            block_on(serve(&config, Mode::Run))
         }
         Command::Once { config, wait_secs } => {
             log_to_stderr();
-            block_on(serve(&config, Some(Duration::from_secs(wait_secs))))
+            block_on(serve(&config, Mode::Once(Duration::from_secs(wait_secs))))
+        }
+        #[cfg(unix)]
+        Command::Exec {
+            config,
+            wait_secs,
+            command,
+        } => {
+            log_to_stderr();
+            block_on(serve(
+                &config,
+                Mode::Exec(Duration::from_secs(wait_secs), command),
+            ))
         }
     }
 }
@@ -138,10 +176,10 @@ fn block_on(future: impl Future<Output = ExitCode>) -> ExitCode {
     }
 }
 
-/// Loads the config and runs the agent: once (`Some(wait)`), or until
-/// stopped by a signal, Ctrl+C or a console's close.
-async fn serve(path: &Path, once: Option<Duration>) -> ExitCode {
-    serve_until(path, once, stopped(), |message| {
+/// Loads the config and runs the agent as `mode` says, until stopped by a
+/// signal, Ctrl+C or a console's close (or, once, done).
+async fn serve(path: &Path, mode: Mode) -> ExitCode {
+    serve_until(path, mode, stopped(), |message| {
         eprintln!("error: {message}")
     })
     .await
@@ -152,12 +190,13 @@ async fn serve(path: &Path, once: Option<Duration>) -> ExitCode {
 /// console; a service has none, so the log).
 async fn serve_until(
     path: &Path,
-    once: Option<Duration>,
+    mode: Mode,
     stop: impl Future<Output = ()>,
     fail: fn(&str),
 ) -> ExitCode {
+    let once = matches!(mode, Mode::Once(_));
     // Before the config is read, so an edit while it's read is a change.
-    let reloading = once.is_none().then(|| reloading(path));
+    let reloading = (!once).then(|| reloading(path));
     let config = match Config::load(path) {
         Ok(config) => config,
         Err(e) => {
@@ -165,6 +204,24 @@ async fn serve_until(
             return ExitCode::FAILURE;
         }
     };
+    let exec = !matches!(mode, Mode::Run | Mode::Once(_));
+    match (exec, config.exec.is_some()) {
+        (false, true) => {
+            fail(&format!(
+                "{}: [exec] is for `ferritor-agent exec`, which runs the command it's for",
+                path.display()
+            ));
+            return ExitCode::FAILURE;
+        }
+        (true, false) => {
+            fail(&format!(
+                "{}: exec needs an [exec] section: the variables to set",
+                path.display()
+            ));
+            return ExitCode::FAILURE;
+        }
+        _ => {}
+    }
     tracing::info!(
         server = config.server.addr(),
         outputs = config.outputs.len(),
@@ -172,26 +229,29 @@ async fn serve_until(
     );
     // Before anything records: the instruments bind to the provider there
     // is at their first use.
-    let metrics = match metrics::start(&config.metrics, "ferritor-agent", once.is_none()).await {
+    let metrics = match metrics::start(&config.metrics, "ferritor-agent", !once).await {
         Ok(metrics) => metrics,
         Err(e) => {
             fail(&format!("metrics: {e}"));
             return ExitCode::FAILURE;
         }
     };
-    let code = run_agent(config, once, reloading, stop, fail).await;
+    let code = run_agent(config, mode, reloading, stop, fail).await;
     metrics.finish().await;
     code
 }
 
-/// Renders once, or keeps the files current until `stop`.
+/// Renders once, keeps the files current until `stop`, or runs `exec`'s
+/// command.
 async fn run_agent(
     config: Config,
-    once: Option<Duration>,
+    mode: Mode,
     reloading: Option<Reloading>,
     stop: impl Future<Output = ()>,
     fail: fn(&str),
 ) -> ExitCode {
+    #[cfg(unix)]
+    let exec = config.exec.clone();
     let mut agent = match Agent::new(config) {
         Ok(agent) => agent,
         Err(e) => {
@@ -199,18 +259,43 @@ async fn run_agent(
             return ExitCode::FAILURE;
         }
     };
-    match once {
-        Some(wait) => match ferritor_agent::run::once(&mut agent, wait).await {
+    match mode {
+        Mode::Once(wait) => match ferritor_agent::run::once(&mut agent, wait).await {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
                 fail(&e.to_string());
                 ExitCode::FAILURE
             }
         },
-        None => {
+        Mode::Run => {
             ferritor_agent::run::run(&mut agent, reloading, stop).await;
             tracing::info!("stopped; the files stay as they are");
             ExitCode::SUCCESS
+        }
+        #[cfg(unix)]
+        Mode::Exec(wait, command) => {
+            let Some(exec) = exec else {
+                return ExitCode::FAILURE;
+            };
+            // Which signal it was, to pass the same on to the command.
+            drop(stop);
+            match ferritor_agent::run::exec(
+                &mut agent,
+                &exec,
+                &command,
+                wait,
+                std::io::stdin().is_terminal(),
+                reloading,
+                stop_signal(),
+            )
+            .await
+            {
+                Ok(code) => ExitCode::from(u8::try_from(code).unwrap_or(1)),
+                Err(e) => {
+                    fail(&error_chain(&e));
+                    ExitCode::FAILURE
+                }
+            }
         }
     }
 }
@@ -225,6 +310,21 @@ fn reloading(path: &Path) -> Reloading {
         tracing::warn!(error = %e, "can't catch SIGHUP: the config reloads when its file changes only");
     }
     reloading
+}
+
+/// SIGTERM or SIGINT, saying which (`exec` passes it on).
+#[cfg(unix)]
+async fn stop_signal() -> ferritor_agent::run::StopSignal {
+    use ferritor_agent::run::StopSignal;
+    let Ok(mut term) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+    else {
+        tokio::signal::ctrl_c().await.ok();
+        return StopSignal::Int;
+    };
+    tokio::select! {
+        _ = term.recv() => StopSignal::Term,
+        _ = tokio::signal::ctrl_c() => StopSignal::Int,
+    }
 }
 
 /// SIGTERM or SIGINT.

@@ -24,6 +24,10 @@ pub enum OnceError {
     /// Required secrets the server refused for good.
     #[error("refused by the server: {}", refused(.0))]
     Refused(Vec<(ferritor_core::path::SecretPath, Revoked)>),
+    /// Required templates a filter refused to render with their inputs'
+    /// values (the reasons are in the log).
+    #[error("templates that can't be rendered with their inputs' values: {}", .0.join(", "))]
+    Unrendered(Vec<String>),
     /// The server didn't let the render finish in time (unreachable,
     /// sealed, rate-limited…); the last failure is in the log.
     #[error("not rendered within {} s (see the log for the last failure)", .0.as_secs())]
@@ -52,6 +56,10 @@ pub async fn once(agent: &mut Agent, wait: Duration) -> Result<(), OnceError> {
         if !refused.is_empty() {
             return Err(OnceError::Refused(refused));
         }
+        let unrendered = agent.unrendered_required();
+        if !unrendered.is_empty() {
+            return Err(OnceError::Unrendered(unrendered));
+        }
         let wake = agent.next_wake(Instant::now()).min(deadline);
         if Instant::now() >= deadline {
             return Err(OnceError::TimedOut(wait));
@@ -64,19 +72,47 @@ pub async fn once(agent: &mut Agent, wait: Duration) -> Result<(), OnceError> {
 /// this, however far apart the rounds are.
 pub const RELOAD_CHECK: Duration = Duration::from_secs(5);
 
-/// The config file's contents now, through a symlink (a ConfigMap's
-/// `..data` swap included); `None` while it can't be read. The contents,
-/// not the file's times or size: an edit that keeps those is a change too.
+/// A file's contents now, through a symlink (a ConfigMap's `..data` swap
+/// included); `None` while it can't be read. The contents, not the file's
+/// times or size: an edit that keeps those is a change too.
 fn contents(path: &Path) -> Option<Vec<u8>> {
     std::fs::read(path).ok()
 }
 
-/// When `run` reloads the config: its file changed (looked at every
-/// [`RELOAD_CHECK`]), or, on Unix, at SIGHUP ([`Reloading::on_hangup`]).
+/// What a reload depends on: the config file, and every template `source`
+/// it names (as its text names them, even when it doesn't load).
+#[derive(PartialEq, Eq)]
+struct Snapshot {
+    config: Option<Vec<u8>>,
+    sources: Vec<(PathBuf, Option<Vec<u8>>)>,
+}
+
+impl Snapshot {
+    fn take(path: &Path) -> Self {
+        let config = contents(path);
+        let sources = config
+            .as_deref()
+            .and_then(|text| std::str::from_utf8(text).ok())
+            .map(crate::config::sources)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|source| {
+                // Bounded: a source grown huge is a change, never read whole.
+                let contents = crate::config::read_source(&source).ok();
+                (source, contents)
+            })
+            .collect();
+        Self { config, sources }
+    }
+}
+
+/// When `run` reloads the config: its file or a template `source` it
+/// names changed (looked at every [`RELOAD_CHECK`]), or, on Unix, at
+/// SIGHUP ([`Reloading::on_hangup`]).
 pub struct Reloading {
     path: PathBuf,
-    /// The file as it was last loaded (or found not to load).
-    contents: Option<Vec<u8>>,
+    /// The files as they were last loaded (or found not to load).
+    snapshot: Snapshot,
     every: Duration,
     /// Kept across waits (a wait is dropped whenever something else
     /// happens first), so a busy watch stream can't keep putting it off.
@@ -86,12 +122,13 @@ pub struct Reloading {
 }
 
 impl Reloading {
-    /// Watches the config file at `path`, as it is now: read before the
-    /// config is loaded from it, so an edit in between is a change.
+    /// Watches the config file at `path` and its template sources, as they
+    /// are now: read before the config is loaded from them, so an edit in
+    /// between is a change.
     pub fn new(path: &Path) -> Self {
         Self {
             path: path.to_owned(),
-            contents: contents(path),
+            snapshot: Snapshot::take(path),
             every: RELOAD_CHECK,
             ticks: None,
             #[cfg(unix)]
@@ -116,8 +153,9 @@ impl Reloading {
         Ok(())
     }
 
-    /// Resolves when a reload is asked for: the file's contents changed, or
-    /// SIGHUP. What's compared is what [`Reloading::reload`] loads.
+    /// Resolves when a reload is asked for: the config file or a template
+    /// source changed, or SIGHUP. What's compared is what
+    /// [`Reloading::reload`] loads.
     async fn asked(&mut self) {
         let every = self.every;
         let ticks = self.ticks.get_or_insert_with(|| {
@@ -139,7 +177,7 @@ impl Reloading {
             let hangup = std::future::pending::<()>();
             tokio::select! {
                 _ = ticks.tick() => {
-                    if contents(&self.path) != self.contents {
+                    if Snapshot::take(&self.path) != self.snapshot {
                         return;
                     }
                 }
@@ -156,14 +194,21 @@ impl Reloading {
     /// force (logged, counted); the next change tries again. Whether it was
     /// applied.
     fn reload(&mut self, agent: &mut Agent, watching: &mut Watching) -> bool {
-        let read = contents(&self.path);
-        let loaded = match &read {
+        let snapshot = Snapshot::take(&self.path);
+        // The sources' bytes as compared, so a source changed back and forth
+        // during the load can't leave a failed load looking current.
+        let read = |path: &Path| match snapshot.sources.iter().find(|(source, _)| source == path) {
+            Some((_, Some(bytes))) => Ok(bytes.clone()),
+            Some((_, None)) => Err(std::io::Error::other("can't be read")),
+            None => crate::config::read_source(path),
+        };
+        let loaded = match &snapshot.config {
             Some(text) => std::str::from_utf8(text)
                 .map_err(|_| "not UTF-8".to_owned())
-                .and_then(|text| Config::parse(text).map_err(|e| error_chain(&e))),
+                .and_then(|text| Config::parse_with(text, &read).map_err(|e| error_chain(&e))),
             None => Config::load(&self.path).map_err(|e| error_chain(&e)),
         };
-        self.contents = read;
+        self.snapshot = snapshot;
         let applied = match loaded {
             Err(error) => {
                 tracing::error!(
@@ -380,5 +425,567 @@ pub async fn run(
                 },
             }
         }
+    }
+}
+
+/// The code `exec` exits with when `[exec] on_change = "exit"` stopped the
+/// command for new values: `EX_TEMPFAIL`, "try again", so a supervisor
+/// that restarts only failures restarts it.
+pub const EXEC_CHANGED: i32 = 75;
+
+/// How long a process group may take to go once sent SIGKILL.
+#[cfg(unix)]
+const KILLED_WITHIN: Duration = Duration::from_secs(5);
+
+/// The longest variable (`NAME=value`) the kernel passes to a command:
+/// Linux's `MAX_ARG_STRLEN`, 32 pages of 4 KiB. A longer one would fail the
+/// command's start, so it's refused before a working command is stopped.
+pub const MAX_VARIABLE_LEN: usize = 128 * 1024;
+
+/// How `exec` was asked to stop: the same signal goes to its command.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StopSignal {
+    Term,
+    Int,
+}
+
+/// Why `exec` couldn't run its command.
+#[derive(Debug, thiserror::Error)]
+pub enum ExecError {
+    /// The first values weren't there (as `once`).
+    #[error(transparent)]
+    Once(#[from] OnceError),
+    #[error("starting {program}")]
+    Start {
+        program: String,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("waiting for the command")]
+    Wait(#[source] std::io::Error),
+    /// Its process group didn't end even after SIGKILL: no new one is
+    /// started beside it.
+    #[error("the command's process group didn't end after SIGKILL")]
+    Stuck,
+    /// A variable too long for the kernel to pass on ([`MAX_VARIABLE_LEN`]).
+    #[error("{0} is longer than the {MAX_VARIABLE_LEN} bytes an environment variable may be")]
+    TooLong(String),
+    /// Arguments and environment together over what the kernel takes at
+    /// once (a quarter of the stack's limit).
+    #[error(
+        "the command's arguments and environment would take {size} bytes; the system takes \
+         {limit} (a quarter of the stack's limit, `ulimit -s`, at most 6 MiB)"
+    )]
+    LaunchTooLarge { size: usize, limit: usize },
+    /// `on_change = "restart"` with stdin a terminal: the command shares
+    /// the agent's process group there, so a restart couldn't tell that
+    /// what it started is gone before starting another.
+    #[error(
+        "on_change = \"restart\" needs stdin not to be a terminal (the command would share the \
+         agent's process group, and a restart couldn't wait for what it started): use \"exit\" \
+         or \"none\", or run it without a terminal"
+    )]
+    InteractiveRestart,
+}
+
+/// The command as `exec` runs it.
+#[cfg(unix)]
+struct Running {
+    child: tokio::process::Child,
+    /// Its process group, its own (signalled whole); `None` when it shares
+    /// the agent's, on an interactive terminal (the terminal's foreground
+    /// group is the agent's: a command in another group couldn't read it).
+    group: Option<rustix::process::Pid>,
+}
+
+/// `ferritor-agent exec`: renders the config's outputs and `[exec]`'s
+/// variables (retrying a transient failure for `wait`, as `once`), then
+/// starts `command` with those variables added to the agent's own
+/// environment, and keeps everything current as `run` does. When a
+/// variable's value changes, `[exec] on_change` says what happens to the
+/// running command (restarted with the new values by default). A stop
+/// (SIGTERM or SIGINT, `stop`) is passed on to the command as that signal;
+/// the agent exits with its exit code once it has ended (`128 + n` for one
+/// ended by signal `n`). A stop before the first values are in starts
+/// nothing. `interactive` (the agent's stdin is a terminal) keeps the
+/// command in the agent's process group, so it can read the terminal, and
+/// refuses `on_change = "restart"` ([`ExecError::InteractiveRestart`]).
+#[cfg(unix)]
+pub async fn exec(
+    agent: &mut Agent,
+    settings: &crate::config::Exec,
+    command: &[std::ffi::OsString],
+    wait: Duration,
+    interactive: bool,
+    reloading: Option<Reloading>,
+    stop: impl std::future::Future<Output = StopSignal>,
+) -> Result<i32, ExecError> {
+    use std::task::Poll;
+    if interactive && settings.on_change == crate::config::ExecChange::Restart {
+        return Err(ExecError::InteractiveRestart);
+    }
+    let mut env = agent.env();
+    tokio::pin!(stop);
+    tokio::select! {
+        // A stop already there wins over values already there.
+        biased;
+        _ = &mut stop => {
+            tracing::info!("stopped before the command started");
+            return Ok(0);
+        }
+        rendered = once(agent, wait) => rendered?,
+    }
+    let Some(set) = env.borrow_and_update().clone() else {
+        // `once` returns only with every output rendered, `[exec]`'s too.
+        return Err(ExecError::Wait(std::io::Error::other(
+            "[exec]'s variables weren't rendered",
+        )));
+    };
+    if let Poll::Ready(signal) =
+        std::future::poll_fn(|cx| Poll::Ready(stop.as_mut().poll(cx))).await
+    {
+        tracing::info!(?signal, "stopped before the command started");
+        return Ok(0);
+    }
+    fits(command, &set)?;
+    let mut running = start(command, &set, interactive)?;
+    let grace = settings.grace;
+    let supervise = async {
+        loop {
+            tokio::select! {
+                status = running.child.wait() => {
+                    let code = exit_code(status.map_err(ExecError::Wait)?);
+                    tracing::info!(code, "the command ended");
+                    // What it left behind in its group goes with it.
+                    end_group(&running, rustix::process::Signal::TERM, grace).await?;
+                    return Ok(code);
+                }
+                changed = env.changed() => {
+                    if changed.is_err() {
+                        // The agent is gone: only `run` returning drops it.
+                        std::future::pending::<()>().await;
+                    }
+                    match settings.on_change {
+                        crate::config::ExecChange::Restart => {
+                            // Never stop a working command for values it
+                            // couldn't be started with.
+                            let Some(checked) = env.borrow().clone() else { continue };
+                            if let Err(e) = fits(command, &checked) {
+                                tracing::error!(
+                                    error = %e,
+                                    "the variables changed but can't be passed on; the command \
+                                     keeps the values it has"
+                                );
+                                continue;
+                            }
+                            tracing::info!("the variables changed; restarting the command");
+                            let (status, asked) =
+                                stop_command(&mut running, StopSignal::Term, grace, Some(stop.as_mut()))
+                                    .await?;
+                            // A stop that came meanwhile (passed on to the
+                            // command): no new generation.
+                            if let Some(signal) = asked {
+                                tracing::info!(?signal, "stopped while restarting");
+                                return Ok(status.map_or(0, exit_code));
+                            }
+                            if let Poll::Ready(signal) =
+                                std::future::poll_fn(|cx| Poll::Ready(stop.as_mut().poll(cx))).await
+                            {
+                                tracing::info!(?signal, "stopped while restarting");
+                                return Ok(status.map_or(0, exit_code));
+                            }
+                            // The latest values, more may have come while it
+                            // stopped; if those can't be passed on, the ones
+                            // checked before it was stopped: never left
+                            // stopped for them.
+                            let latest = env.borrow_and_update().clone();
+                            let set = match latest {
+                                Some(latest) if fits(command, &latest).is_ok() => latest,
+                                Some(_) => {
+                                    tracing::error!(
+                                        "the latest variables can't be passed on; the command \
+                                         starts with the ones before them"
+                                    );
+                                    checked
+                                }
+                                None => checked,
+                            };
+                            running = start(command, &set, interactive)?;
+                        }
+                        crate::config::ExecChange::Exit => {
+                            tracing::info!("the variables changed; stopping the command and exiting");
+                            let (status, asked) =
+                                stop_command(&mut running, StopSignal::Term, grace, Some(stop.as_mut()))
+                                    .await?;
+                            // Asked to stop meanwhile: its code, as for any stop.
+                            if let Some(signal) = asked {
+                                tracing::info!(?signal, "stopped while exiting for new values");
+                                return Ok(status.map_or(0, exit_code));
+                            }
+                            return Ok(EXEC_CHANGED);
+                        }
+                        crate::config::ExecChange::None => {
+                            env.borrow_and_update();
+                            tracing::warn!(
+                                "the variables changed; the command keeps the values it started \
+                                 with until it's restarted"
+                            );
+                        }
+                    }
+                }
+                signal = &mut stop => {
+                    tracing::info!(?signal, "stopping the command");
+                    let (status, _) = stop_command(
+                        &mut running,
+                        signal,
+                        grace,
+                        None::<std::pin::Pin<&mut std::future::Pending<StopSignal>>>,
+                    )
+                    .await?;
+                    return Ok(status.map_or(0, exit_code));
+                }
+            }
+        }
+    };
+    tokio::select! {
+        result = supervise => result,
+        () = run(agent, reloading, std::future::pending()) => Ok(0),
+    }
+}
+
+/// Starts `command` with `set` added to the agent's environment; its
+/// standard streams are the agent's. In a process group of its own unless
+/// stdin is a terminal. Killed if the agent goes first.
+#[cfg(unix)]
+fn start(
+    command: &[std::ffi::OsString],
+    set: &crate::agent::EnvSet,
+    interactive: bool,
+) -> Result<Running, ExecError> {
+    use std::os::unix::ffi::OsStrExt as _;
+    let program = command.first().cloned().unwrap_or_default();
+    let mut process = tokio::process::Command::new(&program);
+    process.args(command.iter().skip(1)).kill_on_drop(true);
+    let own_group = !interactive;
+    if own_group {
+        process.process_group(0);
+    }
+    for name in &set.unset {
+        process.env_remove(name);
+    }
+    for (name, value) in &set.vars {
+        process.env(name, std::ffi::OsStr::from_bytes(value));
+    }
+    let child = process.spawn().map_err(|source| ExecError::Start {
+        program: program.to_string_lossy().into_owned(),
+        source,
+    })?;
+    tracing::info!(
+        pid = child.id(),
+        variables = set.vars.len(),
+        "the command started"
+    );
+    let group = own_group
+        .then(|| child.id().and_then(|id| i32::try_from(id).ok()))
+        .flatten()
+        .and_then(rustix::process::Pid::from_raw);
+    Ok(Running { child, group })
+}
+
+/// Every variable short enough for the kernel to pass on, and the whole
+/// launch (arguments and environment, the agent's own with `set` applied)
+/// within what it takes at once ([`launch_limit`]).
+#[cfg(unix)]
+fn fits(command: &[std::ffi::OsString], set: &crate::agent::EnvSet) -> Result<(), ExecError> {
+    if let Some((name, _)) = set
+        .vars
+        .iter()
+        .find(|(name, value)| name.len() + 1 + value.len() + 1 > MAX_VARIABLE_LEN)
+    {
+        return Err(ExecError::TooLong(name.clone()));
+    }
+    let size = launch_size(command, std::env::vars_os(), set);
+    let limit = launch_limit();
+    if size > limit {
+        return Err(ExecError::LaunchTooLarge { size, limit });
+    }
+    Ok(())
+}
+
+/// The bytes a launch takes of the kernel's limit: every argument and
+/// variable with its NUL and its pointer (Linux's count), the variables
+/// being `inherited` with `set`'s added and its `unset` left out.
+#[cfg(unix)]
+fn launch_size(
+    command: &[std::ffi::OsString],
+    inherited: impl Iterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
+    set: &crate::agent::Env,
+) -> usize {
+    const POINTER: usize = std::mem::size_of::<usize>();
+    let set_here = |name: &std::ffi::OsStr| {
+        set.vars
+            .iter()
+            .any(|(n, _)| std::ffi::OsStr::new(n) == name)
+            || set.unset.iter().any(|n| std::ffi::OsStr::new(n) == name)
+    };
+    let arguments: usize = command.iter().map(|a| a.len() + 1 + POINTER).sum();
+    let kept: usize = inherited
+        .filter(|(name, _)| !set_here(name))
+        .map(|(name, value)| name.len() + 1 + value.len() + 1 + POINTER)
+        .sum();
+    let added: usize = set
+        .vars
+        .iter()
+        .map(|(name, value)| name.len() + 1 + value.len() + 1 + POINTER)
+        .sum();
+    // The pointer arrays' terminating nulls.
+    arguments + kept + added + 2 * POINTER
+}
+
+/// What Linux takes of arguments and environment at once: a quarter of the
+/// stack's soft limit, at most three quarters of 8 MiB, at least 32 pages
+/// ([`MAX_VARIABLE_LEN`]).
+#[cfg(unix)]
+fn launch_limit() -> usize {
+    const MOST: usize = 6 << 20;
+    let soft = rustix::process::getrlimit(rustix::process::Resource::Stack)
+        .current
+        .and_then(|soft| usize::try_from(soft).ok())
+        .unwrap_or(usize::MAX);
+    (soft / 4).clamp(MAX_VARIABLE_LEN, MOST)
+}
+
+/// Stops the command: `signal` to its group (or to it alone, sharing the
+/// agent's), then `grace` later SIGKILL to whatever is left, and waits
+/// until it's gone: never two generations at once. A `stop` coming in the
+/// meantime is passed on to it as well, and returned. Its exit status,
+/// unless waiting for it failed.
+#[cfg(unix)]
+async fn stop_command<F: std::future::Future<Output = StopSignal>>(
+    running: &mut Running,
+    signal: StopSignal,
+    grace: Duration,
+    mut stop: Option<std::pin::Pin<&mut F>>,
+) -> Result<(Option<std::process::ExitStatus>, Option<StopSignal>), ExecError> {
+    use rustix::process::{Pid, Signal, kill_process, kill_process_group};
+    let group = running.group;
+    let pid = running
+        .child
+        .id()
+        .and_then(|id| i32::try_from(id).ok())
+        .and_then(Pid::from_raw);
+    let send = |signal: StopSignal| {
+        let signal = signal_of(signal);
+        match (group, pid) {
+            (Some(group), _) => {
+                kill_process_group(group, signal).ok();
+            }
+            (None, Some(pid)) => {
+                kill_process(pid, signal).ok();
+            }
+            (None, None) => {}
+        }
+    };
+    let deadline = tokio::time::Instant::now() + grace;
+    send(signal);
+    let mut asked = None;
+    let waited = loop {
+        tokio::select! {
+            waited = tokio::time::timeout_at(deadline, running.child.wait()) => break waited,
+            signal = async {
+                match stop.as_mut() {
+                    Some(stop) => stop.await,
+                    None => std::future::pending().await,
+                }
+            }, if asked.is_none() => {
+                tracing::info!(?signal, "passing the stop on to the command");
+                send(signal);
+                asked = Some(signal);
+            }
+        }
+    };
+    let status = match waited {
+        Ok(status) => status.map_err(ExecError::Wait)?,
+        Err(_) => {
+            tracing::warn!(
+                grace_secs = grace.as_secs(),
+                "the command didn't stop in time; killing it"
+            );
+            match group {
+                Some(group) => {
+                    kill_process_group(group, Signal::KILL).ok();
+                }
+                None => {
+                    running.child.start_kill().ok();
+                }
+            }
+            match tokio::time::timeout(KILLED_WITHIN, running.child.wait()).await {
+                Ok(status) => status.map_err(ExecError::Wait)?,
+                Err(_) => return Err(ExecError::Stuck),
+            }
+        }
+    };
+    // What it left in its group goes too; a stop meanwhile reaches that.
+    let cleanup = end_group_by(group, deadline);
+    tokio::pin!(cleanup);
+    loop {
+        tokio::select! {
+            ended = &mut cleanup => {
+                ended?;
+                break;
+            }
+            signal = async {
+                match stop.as_mut() {
+                    Some(stop) => stop.await,
+                    None => std::future::pending().await,
+                }
+            }, if asked.is_none() => {
+                tracing::info!(?signal, "passing the stop on to what the command left");
+                // The group only: the command itself is reaped, its pid free.
+                if let Some(group) = group {
+                    kill_process_group(group, signal_of(signal)).ok();
+                }
+                asked = Some(signal);
+            }
+        }
+    }
+    Ok((Some(status), asked))
+}
+
+/// The signal a stop sends.
+#[cfg(unix)]
+fn signal_of(signal: StopSignal) -> rustix::process::Signal {
+    match signal {
+        StopSignal::Term => rustix::process::Signal::TERM,
+        StopSignal::Int => rustix::process::Signal::INT,
+    }
+}
+
+/// After the command itself ended: `signal` to what's left of its group,
+/// SIGKILL `grace` later, and waits until none is left.
+#[cfg(unix)]
+async fn end_group(
+    running: &Running,
+    signal: rustix::process::Signal,
+    grace: Duration,
+) -> Result<(), ExecError> {
+    if let Some(group) = running.group
+        && rustix::process::test_kill_process_group(group).is_ok()
+    {
+        tracing::info!("stopping what the command left running");
+        rustix::process::kill_process_group(group, signal).ok();
+    }
+    end_group_by(running.group, tokio::time::Instant::now() + grace).await
+}
+
+/// Waits until `group` is empty, SIGKILL at `deadline` to whatever is left,
+/// then [`KILLED_WITHIN`] at most: [`ExecError::Stuck`] if it's still there.
+#[cfg(unix)]
+async fn end_group_by(
+    group: Option<rustix::process::Pid>,
+    deadline: tokio::time::Instant,
+) -> Result<(), ExecError> {
+    use rustix::process::{
+        Signal, WaitOptions, kill_process_group, test_kill_process_group, waitpgid,
+    };
+    let Some(group) = group else { return Ok(()) };
+    // Members that ended and are the agent's to reap (it's their parent, as
+    // a container's PID 1 is of orphans): a zombie answers a probe, but
+    // runs nothing. Called only once the command itself is reaped, so this
+    // never takes its status from it.
+    let reap = move || while let Ok(Some(_)) = waitpgid(group, WaitOptions::NOHANG) {};
+    let gone = move |until: tokio::time::Instant| async move {
+        loop {
+            reap();
+            if test_kill_process_group(group).is_err() {
+                break;
+            }
+            if tokio::time::Instant::now() >= until {
+                return false;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        true
+    };
+    if gone(deadline).await {
+        return Ok(());
+    }
+    tracing::warn!("what the command left running didn't stop in time; killing it");
+    kill_process_group(group, Signal::KILL).ok();
+    if gone(tokio::time::Instant::now() + KILLED_WITHIN).await {
+        Ok(())
+    } else {
+        Err(ExecError::Stuck)
+    }
+}
+
+/// A shell's convention: the exit code, or 128 + the signal that ended it.
+#[cfg(unix)]
+fn exit_code(status: std::process::ExitStatus) -> i32 {
+    use std::os::unix::process::ExitStatusExt as _;
+    status
+        .code()
+        .or_else(|| status.signal().map(|signal| 128 + signal))
+        .unwrap_or(1)
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::ffi::OsString;
+
+    use zeroize::Zeroizing;
+
+    use super::*;
+    use crate::agent::Env;
+
+    const POINTER: usize = std::mem::size_of::<usize>();
+
+    #[test]
+    fn a_launch_counts_its_arguments_and_the_environment_it_gets() {
+        let command: Vec<OsString> = vec!["a".into(), "bc".into()];
+        let inherited = [
+            (OsString::from("X"), OsString::from("1")),
+            (OsString::from("Y"), OsString::from("22")),
+            (OsString::from("Z"), OsString::from("333")),
+        ];
+        let set = Env {
+            vars: vec![("Y".to_owned(), Zeroizing::new(b"4".to_vec()))],
+            unset: vec!["X".to_owned()],
+        };
+        // "a\0" "bc\0", "Z=333\0" kept, "Y=4\0" set, each with its
+        // pointer; X left out, Y's inherited value replaced; two nulls.
+        assert_eq!(
+            launch_size(&command, inherited.into_iter(), &set),
+            (2 + POINTER) + (3 + POINTER) + (6 + POINTER) + (4 + POINTER) + 2 * POINTER
+        );
+        let limit = launch_limit();
+        assert!((MAX_VARIABLE_LEN..=6 << 20).contains(&limit), "{limit}");
+    }
+
+    /// A variable without a value now isn't passed on even if the agent
+    /// has it itself.
+    #[tokio::test]
+    async fn an_unset_variable_isnt_inherited() {
+        let dir = std::env::temp_dir().join(format!("ferritor-run-unset-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let out = dir.join("env");
+        assert!(std::env::var_os("PATH").is_some());
+        let set = std::sync::Arc::new(Env {
+            vars: vec![("FERRITOR_SET".to_owned(), Zeroizing::new(b"v".to_vec()))],
+            unset: vec!["PATH".to_owned()],
+        });
+        let command: Vec<OsString> = vec![
+            "/bin/sh".into(),
+            "-c".into(),
+            "/usr/bin/env > \"$1\" || env > \"$1\"".into(),
+            "sh".into(),
+            out.clone().into(),
+        ];
+        let mut running = start(&command, &set, false).unwrap();
+        running.child.wait().await.unwrap();
+        let seen = std::fs::read_to_string(&out).unwrap();
+        assert!(seen.lines().any(|l| l == "FERRITOR_SET=v"), "{seen}");
+        assert!(!seen.lines().any(|l| l.starts_with("PATH=")), "{seen}");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
