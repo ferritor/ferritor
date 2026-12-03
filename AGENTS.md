@@ -28,7 +28,7 @@ ferritor is a secret management service built on envelope encryption. User-facin
 | `docs/src/content/docs/operations/performance.md`, `bench/` | the hot paths (a put's statements, reads, listings), the pool settings: keep `bench/pg/put.sql` in step with the put's statements, and the results with the code they measured |
 | `docs/src/content/docs/getting-started/quick-start.md`, `README.md`'s quick start | the dev-mode path a newcomer runs first: compose, `.env`, the server's startup, the CLI's commands and what they print, the JSON API, the agent's config: keep it working as written; it was run end to end |
 | `docs/src/content/docs/getting-started/production.md` | anything a deployment step relies on: required settings, certificate requirements, roles and migrations, CLI commands and flags, the first init and namespace |
-| `docs/src/content/docs/getting-started/kubernetes.md` | the same deployment steps in a cluster (manifests, the driver's Helm values, the provider's DaemonSet): keep it working as written; it was run end to end, the images aside |
+| `docs/src/content/docs/getting-started/kubernetes.md`, `deploy/helm/ferritor/` | the same deployment steps in a cluster (manifests, the driver's Helm values, the provider's DaemonSet): keep it working as written; it was run end to end, the images aside. The starter chart renders the same server and provider manifests: a change to one goes in the other. It's a starter, not a release (no CI check, never published, `version` 0.1.0 not bumped by releases) |
 
 ## Crates
 

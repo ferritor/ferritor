@@ -1,0 +1,114 @@
+{{- if .Values.server.enabled }}
+{{- $s := .Values.server }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "ferritor.server" . | quote }}
+  labels:
+    {{- include "ferritor.labels" . | nindent 4 }}
+    app.kubernetes.io/name: ferritor
+spec:
+  replicas: {{ $s.replicas }}
+  strategy: {type: Recreate}   # each new server starts sealed
+  selector:
+    matchLabels:
+      app.kubernetes.io/instance: {{ .Release.Name | quote }}
+      app.kubernetes.io/name: ferritor
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/instance: {{ .Release.Name | quote }}
+        app.kubernetes.io/name: ferritor
+      {{- with $s.podAnnotations }}
+      annotations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+    spec:
+      automountServiceAccountToken: false
+      securityContext: {fsGroup: 10001}   # the Secret's files' group: the server reads them as it
+      containers:
+        - name: ferritor
+          image: {{ include "ferritor.image" (dict "image" $s.image "name" "server") }}
+          imagePullPolicy: {{ $s.image.pullPolicy }}
+          workingDir: /etc/ferritor        # reads ferritor.toml from here
+          ports:
+            - {name: api, containerPort: {{ $s.ports.api }}}
+            {{- if $s.ports.exchange }}
+            - {name: exchange, containerPort: {{ $s.ports.exchange }}}
+            {{- end }}
+            {{- if $s.ports.metrics }}
+            - {name: metrics, containerPort: {{ $s.ports.metrics }}}
+            {{- end }}
+          # Every connection needs a client certificate, which probes don't
+          # have: a TCP check only. A sealed server passes it too.
+          livenessProbe: {tcpSocket: {port: api}, periodSeconds: 20}
+          readinessProbe: {tcpSocket: {port: api}, periodSeconds: 5}
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 10001
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: ["ALL"]}
+          {{- with $s.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          volumeMounts:
+            - {name: config, mountPath: /etc/ferritor, readOnly: true}
+            - {name: audit, mountPath: /var/log/ferritor}
+        {{- if $s.auditSidecar.enabled }}
+        # The audit log's file on this container's stdout; tail's notices
+        # and errors on its stderr. Ship stdout alone, verify from the file.
+        - name: audit
+          image: {{ $s.auditSidecar.image }}
+          command:
+            - sh
+            - -c
+            - until [ -f {{ $s.auditFile }} ]; do sleep 1; done; exec tail -n +1 -F {{ $s.auditFile }}
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 10001                 # the file is the server's, 0600
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: ["ALL"]}
+          volumeMounts:
+            - {name: audit, mountPath: /var/log/ferritor, readOnly: true}
+        {{- end }}
+      volumes:
+        - name: config
+          secret: {secretName: {{ $s.existingSecret | quote }}, defaultMode: 0440}
+        - name: audit
+          emptyDir: {}
+      {{- with $s.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with $s.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with $s.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "ferritor.server" . | quote }}
+  labels:
+    {{- include "ferritor.labels" . | nindent 4 }}
+    app.kubernetes.io/name: ferritor
+spec:
+  selector:
+    app.kubernetes.io/instance: {{ .Release.Name | quote }}
+    app.kubernetes.io/name: ferritor
+  ports:
+    - {name: api, port: {{ $s.ports.api }}, targetPort: api}
+    {{- if $s.ports.exchange }}
+    - {name: exchange, port: {{ $s.ports.exchange }}, targetPort: exchange}
+    {{- end }}
+    {{- if $s.ports.metrics }}
+    - {name: metrics, port: {{ $s.ports.metrics }}, targetPort: metrics}
+    {{- end }}
+{{- end }}

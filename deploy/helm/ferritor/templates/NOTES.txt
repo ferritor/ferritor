@@ -1,0 +1,9 @@
+{{- if .Values.server.enabled }}
+The server starts sealed: unseal it with the shares before anything reads
+(kubectl -n {{ .Release.Namespace }} port-forward deploy/{{ include "ferritor.server" . }} 7070,
+then `ferritor unseal`).
+{{- end }}
+{{- if .Values.csiProvider.enabled }}
+The CSI provider needs the Secrets Store CSI Driver with a token request for
+the audience the server's [identity] issuer expects (the guide's "ferritor").
+{{- end }}

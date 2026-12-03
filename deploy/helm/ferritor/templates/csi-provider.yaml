@@ -1,0 +1,77 @@
+{{- if .Values.csiProvider.enabled }}
+{{- $p := .Values.csiProvider }}
+{{- $configMap := $p.existingConfigMap | default (include "ferritor.provider" .) }}
+{{- $config := "" }}
+{{- if not $p.existingConfigMap }}
+{{- $host := printf "%s.%s.svc" (include "ferritor.server" .) .Release.Namespace }}
+{{- $server := $p.server | default (printf "https://%s:%v" $host .Values.server.ports.api) }}
+{{- $exchange := $p.exchange | default (printf "https://%s:%v" $host .Values.server.ports.exchange) }}
+{{- $config = printf "server = %s\nca = \"/etc/ferritor-csi-provider/ca.pem\"\nexchange = %s\n%s" ($server | quote) ($exchange | quote) $p.extraConfig }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ $configMap | quote }}
+  labels:
+    {{- include "ferritor.labels" . | nindent 4 }}
+    app.kubernetes.io/name: ferritor-csi-provider
+data:
+  ca.pem: |
+    {{- required "csiProvider.ca: the server's CA, PEM (or csiProvider.existingConfigMap)" $p.ca | nindent 4 }}
+  config.toml: |
+    {{- $config | nindent 4 }}
+---
+{{- end }}
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: {{ include "ferritor.provider" . | quote }}
+  labels:
+    {{- include "ferritor.labels" . | nindent 4 }}
+    app.kubernetes.io/name: ferritor-csi-provider
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/instance: {{ .Release.Name | quote }}
+      app.kubernetes.io/name: ferritor-csi-provider
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/instance: {{ .Release.Name | quote }}
+        app.kubernetes.io/name: ferritor-csi-provider
+      annotations:
+        # A changed config restarts the providers (they read it at startup).
+        # Of what the chart renders: a ConfigMap of your own isn't seen.
+        checksum/config: {{ printf "%s\n%s" $p.ca $config | sha256sum }}
+    spec:
+      automountServiceAccountToken: false   # it reads with the pods' identities, never its own
+      containers:
+        - name: provider
+          image: {{ include "ferritor.image" (dict "image" $p.image "name" "csiProvider") }}
+          imagePullPolicy: {{ $p.image.pullPolicy }}
+          args: ["--config", "/etc/ferritor-csi-provider/config.toml"]
+          securityContext:
+            runAsUser: 0                    # the driver's socket directory is root's
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: ["ALL"]}
+          {{- with $p.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          volumeMounts:
+            - {name: providers, mountPath: /var/run/secrets-store-csi-providers}
+            - {name: config, mountPath: /etc/ferritor-csi-provider, readOnly: true}
+      volumes:
+        - name: providers
+          hostPath: {path: /var/run/secrets-store-csi-providers, type: DirectoryOrCreate}
+        - name: config
+          configMap: {name: {{ $configMap | quote }}}
+      {{- with $p.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with $p.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+{{- end }}

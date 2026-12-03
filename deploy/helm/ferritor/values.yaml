@@ -1,0 +1,62 @@
+# A starter, not a released chart: read the templates, copy the chart and
+# adapt it. The Kubernetes guide (docs/.../getting-started/kubernetes.md)
+# explains every piece; the databases, the certificates and keys, and the
+# Secrets Store CSI Driver itself are yours to set up as it says.
+
+server:
+  enabled: true
+  # Pin the image: a version (`tag`) or, better, the digest cosign verified
+  # (`digest`, which wins). Nothing is assumed: one of them is required.
+  image:
+    repository: ghcr.io/ferritor/ferritor-server
+    tag: ""
+    digest: ""
+    pullPolicy: IfNotPresent
+  # Each new pod starts sealed and is unsealed on its own: `Recreate` keeps a
+  # rollout from replacing an unsealed pod with sealed ones one by one.
+  replicas: 1
+  # The Secret holding everything the server reads (ferritor.toml, its
+  # certificate and key, the client CA, the audit signing key, jwks.json),
+  # mounted at /etc/ferritor; created by you, never by the chart.
+  existingSecret: ferritor-server
+  ports:
+    api: 7070
+    # [identity] listen_addr, for the token exchange (workload identity,
+    # the CSI provider): drop it from the Service with `null`.
+    exchange: 7071
+    # [metrics] listen_addr, if set in ferritor.toml (TLS with a client
+    # CA: see the guide's "Metrics").
+    metrics: null
+  # The audit log's file streamed to this container's stdout, for the
+  # cluster's log collector. Off with `[audit_otlp]` and no `audit_file`.
+  auditSidecar:
+    enabled: true
+    image: docker.io/library/busybox:1.37
+  # The settings' audit_file, inside the emptyDir at /var/log/ferritor.
+  auditFile: /var/log/ferritor/audit.log
+  resources: {}
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+  podAnnotations: {}
+
+csiProvider:
+  enabled: true
+  image:
+    repository: ghcr.io/ferritor/ferritor-csi-provider
+    tag: ""
+    digest: ""
+    pullPolicy: IfNotPresent
+  # The provider's config.toml. `server` and `exchange` default to this
+  # release's Service; `ca` is the server's CA (PEM), required unless
+  # `existingConfigMap` names a ConfigMap of your own holding config.toml
+  # and ca.pem.
+  server: ""
+  exchange: ""
+  ca: ""
+  # More config.toml lines, as written (refusal_backoff_secs, watch, …).
+  extraConfig: ""
+  existingConfigMap: ""
+  resources: {}
+  nodeSelector: {}
+  tolerations: []
