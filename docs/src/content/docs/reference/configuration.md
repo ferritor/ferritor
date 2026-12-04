@@ -115,13 +115,13 @@ short-lived client certificates in exchange for a platform's tokens.
 | Key | Default | |
 |---|---|---|
 | `listen_addr` | (required) | The exchange's own listener (TLS with the server's certificate, no client certificate asked); not `listen_addr`'s. Read at startup only. |
-| `lifetime_secs` | 3600 | How long an issued certificate lives, 60 to 86,400, never past its token's `exp`. Read at startup only. |
+| `lifetime_secs` | 3600 | How long an issued certificate lives, 60 to 86,400, never past its token's `exp` (a `login` issuer's may be). The issuers' default; each may set its own. Read at startup only. |
 
 `[[identity.issuer]]`, one trusted token issuer (at least one):
 
 | Key | Default | |
 |---|---|---|
-| `name` | (required) | One path segment: the first segment of every identity it maps to, reserved for it (no `[[policy]]` may name an identity under it). Unique. |
+| `name` | (required) | One path segment: the first segment of every identity it maps to, reserved for it (no `[[policy]]` may name an identity under it, unless it's a `login` issuer). Unique. |
 | `issuer` | (required) | Its tokens' `iss`, exactly. Unique. |
 | `audience` | (required) | What their `aud` must contain. |
 | `jwks_file`, `jwks_url` | (one required) | Its public keys (a JWKS): a file, or an `https://` URL fetched every 10 minutes. |
@@ -129,11 +129,14 @@ short-lived client certificates in exchange for a platform's tokens.
 | `max_token_age_secs` | 86400 | The oldest token accepted, by `iat`: 1 to 31 days. |
 | `exchange_burst` | 10 | Exchanges per identity at once, refilled at one a second: 1 to 10,000. Raise it to a deployment's replica count when many share an identity and start together ([workload identity](/guides/workload-identity#the-exchange)). |
 | `not_before` | (none) | RFC 3339: refuse its certificates issued before this. |
+| `login` | false | People signing in ([`ferritor login --oidc`](/guides/sso-login)), not workloads: `[[policy]]` rules may name its identities, admin actions included, and its certificates live `lifetime_secs` even past the token's `exp`. |
+| `lifetime_secs` | `[identity]`'s, 7200 for `login` | How long its certificates live, 60 to 86,400. |
 
 `[[identity.issuer.map]]`, at least one per issuer, in order (the first
 whose `require` holds decides): `identity`, a template starting with the
 issuer's `name` and `/`, with `{claim}` placeholders that each fill a
-whole segment (`/` or the end on both sides); `require`, a list of `{ claim = "…", one_of = ["…"] }`.
+whole segment (`/` or the end on both sides); `require`, a list of `{ claim = "…", one_of = ["…"] }`,
+each claim text or a list of texts (a person's `groups`: any item may be one of them), each claim at most once.
 
 `[[identity.revoke]]`: `identity` (under a configured issuer) and
 `not_before` (RFC 3339): its certificates issued before are refused.
@@ -256,7 +259,8 @@ server refuses to start.
 A misspelled key in `ferritor.toml` refuses to start (unknown top-level keys,
 and unknown keys inside `[tls]`, `[rate_limit]`, `[identity]`, `[seal]`, `[metrics]`, `[[policy]]` and `[[generate_profile]]`). Environment variables get
 no such check: the CLI's `FERRITOR_ADDR`, `FERRITOR_CA`, `FERRITOR_CERT`,
-`FERRITOR_KEY`, `FERRITOR_TOKEN_FILE` and `FERRITOR_EXCHANGE` share the prefix and may be set in the same shell, so a
+`FERRITOR_KEY`, `FERRITOR_TOKEN_FILE`, `FERRITOR_EXCHANGE` and
+`FERRITOR_OIDC_*` share the prefix and may be set in the same shell, so a
 misspelled `FERRITOR_…` variable is silently ignored.
 
 ## A secured setup

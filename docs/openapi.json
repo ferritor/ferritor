@@ -32,7 +32,7 @@
           {
             "name": "identity",
             "in": "query",
-            "description": "Only this identity's grants (the `<name>` of `ferritor://<name>`).",
+            "description": "Only the grants naming this identity (the `<name>` of\n`ferritor://<name>`; patterns covering it included), or this exact\n`<prefix>/*` pattern.",
             "required": false,
             "schema": {
               "type": "string"
@@ -283,7 +283,7 @@
           {
             "name": "identity",
             "in": "query",
-            "description": "Only this identity's rules.",
+            "description": "Only the rules naming this identity (patterns covering it\nincluded), or this exact `<prefix>/*` pattern.",
             "required": false,
             "schema": {
               "type": "string"
@@ -1151,7 +1151,7 @@
           },
           "identity": {
             "type": "string",
-            "description": "The `<name>` of a `ferritor://<name>` identity."
+            "description": "The `<name>` of a `ferritor://<name>` identity, or `<prefix>/*` for\nevery identity below the prefix."
           },
           "name": {
             "type": "string",
@@ -1519,7 +1519,7 @@
           },
           "identity": {
             "type": "string",
-            "description": "The `<name>` of a `ferritor://<name>` identity."
+            "description": "The `<name>` of a `ferritor://<name>` identity, or `<prefix>/*`."
           },
           "name": {
             "type": "string",
@@ -1616,7 +1616,7 @@
           },
           "identity": {
             "type": "string",
-            "description": "The `<name>` of a `ferritor://<name>` identity."
+            "description": "The `<name>` of a `ferritor://<name>` identity, or `<prefix>/*` for\nevery identity below the prefix."
           },
           "paths": {
             "type": "array",

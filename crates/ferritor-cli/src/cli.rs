@@ -50,13 +50,9 @@ pub struct Cli {
     pub token_file: Option<PathBuf>,
 
     /// The server's token exchange (its `[identity] listen_addr`), an
-    /// https:// address. Verified with --ca.
-    #[arg(
-        long,
-        global = true,
-        env = "FERRITOR_EXCHANGE",
-        requires = "token_file"
-    )]
+    /// https:// address, for --token-file or `login --oidc`. Verified with
+    /// --ca.
+    #[arg(long, global = true, env = "FERRITOR_EXCHANGE")]
     pub exchange: Option<String>,
 
     #[command(subcommand)]
@@ -157,9 +153,10 @@ pub enum Command {
     /// `ferritor status`.
     #[command(subcommand)]
     Schedule(ScheduleCommand),
-    /// Exchange --token-file at --exchange for a short-lived client
-    /// certificate, and write it and its key for later commands (--cert,
-    /// --key): one exchange for a CI job's many commands.
+    /// Exchange a token at --exchange for a short-lived client certificate,
+    /// and write it and its key for later commands (--cert, --key): with
+    /// --token-file, one exchange for a CI job's many commands; with
+    /// --oidc, sign in at your organization's identity provider first.
     Login {
         /// Where to write the certificate (PEM).
         #[arg(long)]
@@ -168,6 +165,36 @@ pub enum Command {
         /// Windows: you, SYSTEM and Administrators, whatever the folder).
         #[arg(long)]
         key_out: PathBuf,
+        /// Sign in at the identity provider (OpenID Connect, the device
+        /// flow: open the address shown, in any browser, and enter the
+        /// code), then exchange its ID token. Instead of --token-file.
+        #[arg(
+            long,
+            conflicts_with = "token_file",
+            requires_all = ["oidc_issuer", "oidc_client_id"]
+        )]
+        oidc: bool,
+        /// The identity provider's issuer (its tokens' `iss`, exactly), an
+        /// https:// address.
+        #[arg(long, env = "FERRITOR_OIDC_ISSUER")]
+        oidc_issuer: Option<String>,
+        /// The CLI's client at the identity provider: public, the device
+        /// flow allowed. The server's issuer expects it as the audience.
+        #[arg(long, env = "FERRITOR_OIDC_CLIENT_ID")]
+        oidc_client_id: Option<String>,
+        /// A CA certificate (PEM) to verify the identity provider with;
+        /// default: the public web PKI roots, built in (not the system's
+        /// store).
+        #[arg(long, env = "FERRITOR_OIDC_CA")]
+        oidc_ca: Option<PathBuf>,
+        /// A scope to ask for past `openid` (repeatable): `profile`, or what
+        /// your provider puts the groups claim under.
+        #[arg(
+            long = "oidc-scope",
+            env = "FERRITOR_OIDC_SCOPES",
+            value_delimiter = ' '
+        )]
+        oidc_scopes: Vec<String>,
     },
     /// Work with an audit log offline (no server involved).
     #[command(subcommand)]
@@ -419,7 +446,8 @@ pub enum NamespaceCommand {
 pub enum PolicyCommand {
     /// List the config rules and the stored policies.
     List {
-        /// Only this identity's rules.
+        /// Only the rules naming this identity (patterns covering it
+        /// included), or this exact `<prefix>/*` pattern.
         #[arg(long)]
         identity: Option<String>,
     },
@@ -432,7 +460,8 @@ pub enum PolicyCommand {
     Put {
         /// The policy's name (secret-path rules, e.g. apps/billing-read).
         name: String,
-        /// The identity it grants to (the `<name>` of `ferritor://<name>`).
+        /// The identity it grants to (the `<name>` of `ferritor://<name>`),
+        /// or `<prefix>/*` for every identity below the prefix.
         #[arg(long)]
         identity: String,
         /// A secret action to grant (repeatable): read, write, delete,
@@ -488,7 +517,8 @@ pub enum PolicyCommand {
     /// --partial. The config rules are this server's: review each server
     /// whose config may differ (the config fingerprint tells them apart).
     Review {
-        /// Only this identity's grants.
+        /// Only the grants naming this identity (patterns covering it
+        /// included), or this exact `<prefix>/*` pattern.
         #[arg(long)]
         identity: Option<String>,
         /// Only the grants on this secret or prefix (or an enclosing one, or

@@ -55,6 +55,11 @@ pub enum ExchangeError {
     Token(TokenError),
     #[error("the token was refused: {0}")]
     Map(MapError),
+    /// A `login` issuer's token issued before a cutoff for its identity or
+    /// its issuer: a person cut off can't sign in again with a token from
+    /// before it.
+    #[error("the token was refused: it was issued before a cutoff for its identity or issuer")]
+    Cutoff,
     #[error("the token's issuer's keys aren't available (its JWKS didn't load); retry later")]
     KeysUnavailable,
     #[error("{}", ferritor_core::messages::SEALED)]
@@ -90,6 +95,7 @@ impl ExchangeError {
             },
             Self::Map(MapError::NoMapping) => "no_mapping",
             Self::Map(_) => "mapping",
+            Self::Cutoff => "revoked",
             Self::KeysUnavailable => "keys_unavailable",
             Self::Sealed => "sealed",
             Self::NoIssuingKey => "no_issuing_key",
@@ -350,6 +356,21 @@ impl Exchange {
         let name = Some(issuer.name.clone());
         let mapped = mapping::map(&issuer.mappings, &verified.claims)
             .map_err(|e| (name.clone(), ExchangeError::Map(e)))?;
+        // A cutoff refuses the certificates issued before it, which a
+        // workload's next exchange replaces. A person's certificate outlives
+        // the token, so a token from before the cutoff (the groups they had
+        // then) mustn't buy a new one: theirs is refused by its `iat`.
+        if issuer.login {
+            let cut = |cutoff: i64| verified.issued < cutoff;
+            let identity_cut = state
+                .identity
+                .revoked
+                .iter()
+                .any(|(revoked, cutoff)| *revoked == mapped.identity && cut(*cutoff));
+            if identity_cut || issuer.not_before.is_some_and(cut) {
+                return Err((name, ExchangeError::Cutoff));
+            }
+        }
         self.gate
             .exchange_admitted(
                 mapped.identity.as_str(),
@@ -365,11 +386,19 @@ impl Exchange {
             .active
             .clone()
             .ok_or((name.clone(), ExchangeError::NoIssuingKey))?;
-        let lifetime =
-            time::Duration::try_from(state.identity.lifetime).unwrap_or(time::Duration::HOUR);
+        let lifetime = time::Duration::try_from(issuer.lifetime(state.identity.lifetime))
+            .unwrap_or(time::Duration::HOUR);
         let expires = OffsetDateTime::from_unix_timestamp(verified.expires)
             .map_err(|_| (name.clone(), ExchangeError::Token(TokenError::Expired)))?;
-        let not_after = (now + lifetime).min(expires);
+        // A workload's certificate never outlives its token; a person's
+        // (a `login` issuer's) does: an ID token lives minutes, a working
+        // session hours. The token was valid just now (`verify`), and the
+        // revocations below apply to it as to any other.
+        let not_after = if issuer.login {
+            now + lifetime
+        } else {
+            (now + lifetime).min(expires)
+        };
         if not_after <= now {
             return Err((name, ExchangeError::Token(TokenError::Expired)));
         }

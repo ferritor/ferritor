@@ -81,7 +81,7 @@ environment variable:
 | `--ca` | `FERRITOR_CA` | | the CA certificate (PEM) to verify the server with; with `https://` |
 | `--cert`, `--key` | `FERRITOR_CERT`, `FERRITOR_KEY` | | your client certificate (carrying your `ferritor://<name>` identity) and its key, PEM; both or neither, required with `https://` |
 | `--token-file` | `FERRITOR_TOKEN_FILE` | | [workload identity](/guides/workload-identity#the-cli) instead of `--cert` and `--key`: a platform token exchanged for a short-lived certificate first, kept in memory for this one command |
-| `--exchange` | `FERRITOR_EXCHANGE` | | with `--token-file`: the server's token exchange (its `[identity] listen_addr`), `https://`, verified with `--ca` |
+| `--exchange` | `FERRITOR_EXCHANGE` | | with `--token-file` or `login --oidc`: the server's token exchange (its `[identity] listen_addr`), `https://`, verified with `--ca` |
 
 ```sh
 export FERRITOR_ADDR=https://ferritor.internal:7070 FERRITOR_CA=ca.pem \
@@ -192,7 +192,7 @@ for short-lived certificates.
 | `ferritor identity init` | | create the issuing CA, once |
 | `ferritor identity rotate` | `--now` | a new issuing key; the old one's certificates stay trusted until they expire, unless `--now` |
 | `ferritor identity status` | | every issuing key and its state |
-| `ferritor login` | `--cert-out`, `--key-out` | exchange `--token-file` at `--exchange` once, and write the certificate and its key (yours alone: `0600`, on Windows a protected access list) for later commands ([the CLI](/guides/workload-identity#the-cli)) |
+| `ferritor login` | `--cert-out`, `--key-out`, `--oidc`, `--oidc-issuer`, `--oidc-client-id`, `--oidc-ca`, `--oidc-scope` (repeatable) | exchange a token at `--exchange` once, and write the certificate and its key (yours alone: `0600`, on Windows a protected access list) for later commands: `--token-file`'s ([the CLI](/guides/workload-identity#the-cli)), or with `--oidc` the ID token of a sign-in at your identity provider, by the device flow ([operator sign-in](/guides/sso-login)) |
 
 ### Audit log
 

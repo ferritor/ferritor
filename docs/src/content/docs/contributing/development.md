@@ -334,7 +334,8 @@ or in dev mode.
 | `test` | the two Postgres servers as in `compose.yaml`; the migrations; `cargo sqlx prepare --check` in both store crates; `cargo test --workspace` |
 | `fuzz` | the fuzz crate's fmt and clippy; that `fuzz/Cargo.lock` has Cargo.lock's version of every crate both name; then every target (see "Fuzzing") for 30 s, daily 5 minutes, from its seeds and the corpus the previous run left (cached). Every target runs even after one crashes; a crash's input is kept as the run's `fuzz-artifacts` |
 | `cluster` | `e2e/cluster.sh` (above), after a release build of the CLI: the server's and the provider's images built, the CSI provider with the real driver and kubelet in k3s, k3d pinned and its download checked; then the agent's and the CLI's images, so every target builds |
-| `cli-cross` | the CLI for `aarch64-apple-darwin`, `x86_64-apple-darwin` and `x86_64-pc-windows-gnu`, as a release builds it: clippy `-D warnings` on its library and binary, then the release build, both through `cargo-zigbuild` (Zig as C compiler and linker, no Apple or Microsoft SDK), so code that only compiles on Unix fails here. Not its tests, which run the server, Unix-only. Then clippy on every target of `ferritor-agent` for both macOS targets (not released there, but its Unix code builds there). Then the agent for Windows: clippy on every target of `ferritor-agent` and `ferritor-winsec`, and their tests built for Windows (release profile, uploaded as `windows-tests`) |
+| `cli-cross` | the CLI for `x86_64-pc-windows-gnu`, as a release builds it: clippy `-D warnings` on its library and binary, then the release build, both through `cargo-zigbuild` (Zig as C compiler and linker, no Microsoft SDK), so code that only compiles on Unix fails here. Not its tests, which run the server, Unix-only. Then clippy on every target of `ferritor-agent` for both macOS targets (not released there, but its Unix code builds there; a check, nothing linked). Then the agent for Windows: clippy on every target of `ferritor-agent` and `ferritor-winsec`, and their tests built for Windows (release profile, uploaded as `windows-tests`) |
+| `cli-macos` | on a macOS runner (`macos-15`, Apple silicon) with Apple's SDK: the CLI for `aarch64-apple-darwin` and `x86_64-apple-darwin`, as a release builds it (macOS 11 and later): clippy `-D warnings` on its library and binary, the release build, and the Apple silicon binary run. Natively, not cross-built: the CLI's dependencies link Apple's frameworks (CoreFoundation, through `openidconnect`'s `chrono`), which `cargo-zigbuild` can't without the SDK |
 | `agent-windows` | on a Windows runner (`windows-2025`, whose user is an administrator, holding the link privilege): every test program `cli-cross` built for Windows, run: the output directory's links, access lists and held-open files, the config's Windows refusals, `ferritor-winsec`'s calls. The tests that run a server are `cfg(unix)` and build empty |
 | `advisories` | `cargo deny check advisories sources` (`deny.toml`; `--workspace` for the main one, whose root is a package), for both lockfiles: a RUSTSEC vulnerability, an unmaintained crate, a yanked version, or a crate from anywhere but crates.io fails the build. Also daily, since new advisories land without a change here. For the main lockfile `licenses` too: a dependency under a license not in `deny.toml`'s list fails it (the fuzz crate is never distributed) |
 
@@ -348,8 +349,8 @@ to GitHub Pages, <https://ferritor.dev>: the only job that may, with the
 repository's Pages source set to "GitHub Actions" and the custom domain
 in its Pages settings. A pull request's build is never published.
 
-A pull request is checked before it merges only if these nine jobs (the
-eight above and the docs' `build`) are
+A pull request is checked before it merges only if these ten jobs (the
+nine above and the docs' `build`) are
 required status checks on `main` (branch protection); a push straight
 to `main` is checked after it has landed. To run the same checks locally:
 
@@ -366,9 +367,11 @@ cargo test --workspace --locked
 cargo deny --workspace check advisories sources licenses
 cargo fetch --locked && cargo about generate --frozen --workspace about.hbs -o THIRD-PARTY-LICENSES.txt && git diff --exit-code THIRD-PARTY-LICENSES.txt
 cargo deny --manifest-path fuzz/Cargo.toml check advisories sources
-for t in aarch64-apple-darwin x86_64-apple-darwin x86_64-pc-windows-gnu; do   # needs zig, cargo-zigbuild and the targets
-  SQLX_OFFLINE=true cargo-zigbuild clippy -p ferritor-cli --lib --bins --locked --target $t -- -D warnings &&
-  SQLX_OFFLINE=true cargo zigbuild --release --locked -p ferritor-cli --target $t
+SQLX_OFFLINE=true cargo-zigbuild clippy -p ferritor-cli --lib --bins --locked --target x86_64-pc-windows-gnu -- -D warnings   # needs zig, cargo-zigbuild and the target
+SQLX_OFFLINE=true cargo zigbuild --release --locked -p ferritor-cli --target x86_64-pc-windows-gnu
+for t in aarch64-apple-darwin x86_64-apple-darwin; do   # on a Mac only: the CLI links Apple's frameworks
+  SQLX_OFFLINE=true cargo clippy -p ferritor-cli --lib --bins --locked --target $t -- -D warnings &&
+  SQLX_OFFLINE=true MACOSX_DEPLOYMENT_TARGET=11.0 cargo build --release --locked -p ferritor-cli --target $t
 done
 SQLX_OFFLINE=true cargo-zigbuild clippy -p ferritor-agent -p ferritor-winsec --all-targets --locked --target x86_64-pc-windows-gnu -- -D warnings
 SQLX_OFFLINE=true cargo zigbuild --release --tests --locked -p ferritor-agent -p ferritor-winsec --target x86_64-pc-windows-gnu   # then run target/x86_64-pc-windows-gnu/release/deps/*.exe on Windows
@@ -400,8 +403,12 @@ each deliberately, and fix what the new version finds in the same change:
   `cli-archives`: `ZIG_VERSION` with `ZIG_SHA256` (the `shasum` of
   `zig-x86_64-linux-<version>.tar.xz` in ziglang.org's
   `download/index.json`) and `CARGO_ZIGBUILD_VERSION`, the same in both
-  workflows. A new Zig can change how the macOS binaries are linked and
-  signed: run one on a Mac and the `.exe` on Windows before bumping.
+  workflows. A new Zig can change how the Windows binaries are linked:
+  run the `.exe` on Windows before bumping.
+- **The macOS runner**, for `cli-macos` and the release's `cli-macos`:
+  `macos-15` in both, and `MACOSX_DEPLOYMENT_TARGET` (`11.0`), the oldest
+  macOS the CLI runs on. protoc and GNU tar come from Homebrew, unpinned:
+  neither changes what's built.
 - **Nightly and cargo-fuzz**, for `fuzz` only: `toolchain:` (a dated
   nightly) and `CARGO_FUZZ_VERSION`.
 - **release-plz**: the action's commit and its `version:` (`0.4.2`) in
@@ -436,7 +443,7 @@ Also:
   Re-enable it under Actions, or the advisory check silently stops.
 - **Checkouts keep no token** (`persist-credentials: false`): nothing here
   pushes, and every build script and proc-macro runs in these jobs.
-- **Time limits**: 30 minutes for `test`, 45 for `cli-cross`, 15 for
+- **Time limits**: 30 minutes for `test`, 45 for `cli-cross` and `cli-macos`, 15 for
   `agent-windows`, 90 for `fuzz`, 40 for `cluster`, 20 for the rest,
   so a hung test or database doesn't hold a runner for six hours.
 
@@ -486,16 +493,18 @@ come from git tags (`git_only`).
 - **The agent for Windows** (`cli-archives` too):
   `ferritor-agent-<version>-x86_64-pc-windows-gnu.zip`, `ferritor-agent.exe`
   with the three license files, packed as the CLI's zip.
-- **The CLI for macOS and Windows** (`cli-archives`):
+- **The CLI for macOS and Windows** (`cli-macos`, `cli-archives`):
   `ferritor-cli-<version>-aarch64-apple-darwin.tar.gz`, the
   `x86_64-apple-darwin` one and `ferritor-cli-<version>-x86_64-pc-windows-gnu.zip`,
   each the CLI alone with the same three license files, packed the same
-  reproducible way (the zip with the commit's time on every entry).
-  Cross-built on Linux with `cargo-zigbuild`, as CI's `cli-cross` does:
-  no Apple or Microsoft SDK, so the macOS binaries are ad-hoc signed by
-  Zig's linker (Apple silicon runs nothing unsigned) and nothing is
-  notarized or signed by a publisher; Gatekeeper and SmartScreen treat a
-  browser download as unknown. Checksummed and signed with the rest.
+  reproducible way (the zip with the commit's time on every entry, the
+  tarballs with GNU tar on macOS too). The macOS ones are built on a macOS
+  runner with Apple's SDK, as CI's `cli-macos` does (the CLI links Apple's
+  frameworks), ad-hoc signed by Apple's linker (Apple silicon runs nothing
+  unsigned); the Windows one cross-built on Linux with `cargo-zigbuild`,
+  as CI's `cli-cross` does, no Microsoft SDK. Nothing is notarized or
+  signed by a publisher; Gatekeeper and SmartScreen treat a browser
+  download as unknown. Checksummed and signed with the rest.
 - **Images**: a release then builds the [images](#images) from the
   released commit, each architecture on its own runner (`images`, amd64 on
   `ubuntu-24.04`, arm64 on `ubuntu-24.04-arm`: natively, since Rust under

@@ -19,7 +19,7 @@ use std::sync::Arc;
 
 use ferritor_core::crypto::{PolicyKey, RootKey};
 use ferritor_core::path::SecretPath;
-use ferritor_core::policy::{self, RowFields, Scope, SecretAction, SetEntry};
+use ferritor_core::policy::{self, IdentityPattern, RowFields, Scope, SecretAction, SetEntry};
 use ferritor_datastore::Datastore;
 use ferritor_keystore::{PolicySnapshot, StoredPolicy};
 use time::OffsetDateTime;
@@ -154,7 +154,7 @@ impl fmt::Display for Unverified {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Verified {
     pub name: String,
-    pub identity: SecretPath,
+    pub identity: IdentityPattern,
     /// The secret actions it grants this binary knows.
     pub actions: BTreeSet<SecretAction>,
     pub scope: Scope,
@@ -170,7 +170,12 @@ pub struct StoredSet {
     pub revision: u64,
     /// By name.
     pub policies: Vec<Verified>,
+    /// The policies naming one identity, by it.
     by_identity: HashMap<SecretPath, Vec<usize>>,
+    /// The policies naming every identity below a prefix (`a/b/*`), by the
+    /// prefix: an identity looks up each of its ancestors, so a check costs
+    /// its depth, never the number of patterns.
+    below: HashMap<SecretPath, Vec<usize>>,
     /// The set's MAC, as a fingerprint for the audit log.
     pub fingerprint: String,
 }
@@ -178,16 +183,19 @@ pub struct StoredSet {
 impl StoredSet {
     fn new(revision: u64, policies: Vec<Verified>, fingerprint: String) -> Self {
         let mut by_identity: HashMap<SecretPath, Vec<usize>> = HashMap::new();
+        let mut below: HashMap<SecretPath, Vec<usize>> = HashMap::new();
         for (index, policy) in policies.iter().enumerate() {
-            by_identity
-                .entry(policy.identity.clone())
-                .or_default()
-                .push(index);
+            let (map, key) = match &policy.identity {
+                IdentityPattern::Exact(identity) => (&mut by_identity, identity),
+                IdentityPattern::Below(prefix) => (&mut below, prefix),
+            };
+            map.entry(key.clone()).or_default().push(index);
         }
         Self {
             revision,
             policies,
             by_identity,
+            below,
             fingerprint,
         }
     }
@@ -204,12 +212,20 @@ impl StoredSet {
             Target::All => matches!(scope, Scope::All),
             Target::System => false,
         };
-        let matching: Vec<&Verified> = self
+        let ancestors = identity.ancestors().filter_map(|a| self.below.get(&a));
+        let mut indices: Vec<usize> = self
             .by_identity
             .get(identity)
             .into_iter()
+            .chain(ancestors)
             .flatten()
-            .filter_map(|&index| self.policies.get(index))
+            .copied()
+            .collect();
+        // By name, as `policies` is.
+        indices.sort_unstable();
+        let matching: Vec<&Verified> = indices
+            .into_iter()
+            .filter_map(|index| self.policies.get(index))
             .filter(|p| p.actions.contains(&action) && covers(&p.scope))
             .collect();
         matching.into_iter()
@@ -328,7 +344,7 @@ pub fn verify(
 /// which fails safe; anything else unparsable is an integrity failure.
 fn parse_row(row: &StoredPolicy) -> Result<Verified, Unverified> {
     let broken = || Unverified::Row(row.name.clone());
-    let identity = SecretPath::parse(&row.identity).map_err(|_| broken())?;
+    let identity = IdentityPattern::parse(&row.identity).map_err(|_| broken())?;
     let mut actions = BTreeSet::new();
     for name in &row.actions {
         match SecretAction::parse(name) {
@@ -401,6 +417,56 @@ pub fn sealed_row(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn verified(name: &str, identity: &str, paths: &[&str]) -> Verified {
+        Verified {
+            name: name.to_owned(),
+            identity: IdentityPattern::parse(identity).unwrap(),
+            actions: [SecretAction::Read].into(),
+            scope: Scope::Paths(
+                paths
+                    .iter()
+                    .map(|p| SecretPath::parse(p).unwrap())
+                    .collect(),
+            ),
+            description: String::new(),
+            version: 1,
+            created_at: OffsetDateTime::UNIX_EPOCH,
+            updated_at: OffsetDateTime::UNIX_EPOCH,
+        }
+    }
+
+    /// A stored policy naming `<prefix>/*` grants every identity below the
+    /// prefix, found through the identity's ancestors; the grants come in
+    /// name order, exact and pattern alike.
+    #[test]
+    fn a_stored_pattern_grants_every_identity_below_it() {
+        let set = StoredSet::new(
+            7,
+            vec![
+                verified("a-group", "sso/admins/*", &["app"]),
+                verified("b-person", "sso/admins/alice", &["app"]),
+                verified("c-wide", "sso/*", &["app"]),
+                verified("d-other", "sso/readers/*", &["app"]),
+            ],
+            String::new(),
+        );
+        let path = SecretPath::parse("app/db").unwrap();
+        let names = |who: &str| -> Vec<String> {
+            set.granting(
+                &SecretPath::parse(who).unwrap(),
+                SecretAction::Read,
+                Target::Path(&path),
+            )
+            .map(|p| p.name.clone())
+            .collect()
+        };
+        assert_eq!(names("sso/admins/alice"), ["a-group", "b-person", "c-wide"]);
+        assert_eq!(names("sso/admins/bob"), ["a-group", "c-wide"]);
+        assert_eq!(names("sso/admins"), ["c-wide"]);
+        assert!(names("ssox/admins/alice").is_empty());
+        assert!(names("sso").is_empty());
+    }
 
     /// One condition, one key: another row or another revision is another
     /// alarm, another database error isn't.

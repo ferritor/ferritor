@@ -77,30 +77,84 @@ fn token_source(cli: &Cli) -> anyhow::Result<Option<TokenSource>> {
 }
 
 async fn exchange(source: &TokenSource) -> anyhow::Result<Issued> {
-    ferritor_client::exchange::exchange(source)
-        .await
-        .map_err(|e| match e {
-            // The server's refusal, findable by `hint`.
-            ExchangeError::Refused { addr, source } => anyhow::Error::new(*source)
-                .context(format!("the token exchange at {addr} gave no certificate")),
-            other => anyhow::Error::new(other),
-        })
+    exchange_answer(ferritor_client::exchange::exchange(source).await)
+}
+
+async fn exchange_token(
+    exchange_addr: &str,
+    ca: &std::path::Path,
+    token: &str,
+) -> anyhow::Result<Issued> {
+    exchange_answer(ferritor_client::exchange::exchange_token(exchange_addr, ca, token).await)
+}
+
+/// Tells a person signing in where to go, on stderr (stdout is for the
+/// result).
+struct StderrPrompt;
+
+impl crate::oidc::Prompt for StderrPrompt {
+    fn show(&mut self, verification_uri: &str, user_code: &str, complete: Option<&str>) {
+        match complete {
+            Some(complete) => eprintln!(
+                "To sign in, open {complete}\n(or {verification_uri} and enter the code \
+                 {user_code}).\nWaiting for the sign-in to be approved…"
+            ),
+            None => eprintln!(
+                "To sign in, open {verification_uri} and enter the code {user_code}.\n\
+                 Waiting for the sign-in to be approved…"
+            ),
+        }
+    }
+}
+
+fn exchange_answer(answer: Result<Issued, ExchangeError>) -> anyhow::Result<Issued> {
+    answer.map_err(|e| match e {
+        // The server's refusal, findable by `hint`.
+        ExchangeError::Refused { addr, source } => anyhow::Error::new(*source)
+            .context(format!("the token exchange at {addr} gave no certificate")),
+        other => anyhow::Error::new(other),
+    })
 }
 
 /// `ferritor login`: one exchange, its certificate and key written (the key
-/// created readable by the user alone, replacing any file there).
+/// created readable by the user alone, replacing any file there). The
+/// token is --token-file's, or with `provider` (`--oidc`) the ID token of a
+/// sign-in there.
 async fn login(
     cli: &Cli,
+    provider: Option<&crate::oidc::Provider>,
     cert_out: &std::path::Path,
     key_out: &std::path::Path,
     out: &mut impl Write,
 ) -> anyhow::Result<()> {
-    let Some(source) = token_source(cli)? else {
-        anyhow::bail!(
-            "login needs --token-file and --exchange (or FERRITOR_TOKEN_FILE and FERRITOR_EXCHANGE)"
-        );
+    let issued = match provider {
+        Some(provider) => {
+            let (Some(exchange_addr), Some(ca)) = (&cli.exchange, &cli.ca) else {
+                anyhow::bail!(
+                    "login --oidc needs --exchange and --ca (or FERRITOR_EXCHANGE and \
+                     FERRITOR_CA): the server's token exchange and the CA to verify it with"
+                );
+            };
+            if !exchange_addr.starts_with("https://") {
+                anyhow::bail!(
+                    "--exchange {exchange_addr:?}: the server's token exchange, an https:// address"
+                );
+            }
+            let token = crate::oidc::sign_in(provider, &mut StderrPrompt)
+                .await
+                .context("signing in at the identity provider")?;
+            exchange_token(exchange_addr, ca, &token).await?
+        }
+        None => {
+            let Some(source) = token_source(cli)? else {
+                anyhow::bail!(
+                    "login needs --token-file and --exchange (or FERRITOR_TOKEN_FILE and \
+                     FERRITOR_EXCHANGE), or --oidc"
+                );
+            };
+            exchange(&source).await?
+        }
     };
-    let issued = exchange(&source).await?;
     write_private(key_out, issued.key().as_bytes())
         .with_context(|| format!("writing {}", key_out.display()))?;
     std::fs::write(cert_out, &issued.certificate)
@@ -421,7 +475,30 @@ pub async fn run(cli: &Cli) -> anyhow::Result<()> {
         Command::Rekey(rekey) => {
             rekey_command(system_client(&addr().await?).await?, rekey, out).await
         }
-        Command::Login { cert_out, key_out } => login(cli, cert_out, key_out, out).await,
+        Command::Login {
+            cert_out,
+            key_out,
+            oidc,
+            oidc_issuer,
+            oidc_client_id,
+            oidc_ca,
+            oidc_scopes,
+        } => {
+            let provider = match (oidc, oidc_issuer, oidc_client_id) {
+                (true, Some(issuer), Some(client_id)) => Some(crate::oidc::Provider {
+                    issuer: issuer.clone(),
+                    client_id: client_id.clone(),
+                    ca: oidc_ca.clone(),
+                    scopes: oidc_scopes.clone(),
+                }),
+                (true, ..) => anyhow::bail!(
+                    "login --oidc needs --oidc-issuer and --oidc-client-id (or \
+                     FERRITOR_OIDC_ISSUER and FERRITOR_OIDC_CLIENT_ID)"
+                ),
+                (false, ..) => None,
+            };
+            login(cli, provider.as_ref(), cert_out, key_out, out).await
+        }
         Command::Report {
             since,
             until,
@@ -1692,6 +1769,12 @@ pub fn hint(command: &Command, error: &anyhow::Error) -> Option<&'static str> {
         _ if unaudited => Some(
             "nothing was done: the server refuses requests it can't record in its audit log \
              (its stdout). Its operator must fix that; then retry.",
+        ),
+        (_, Command::Login { oidc: true, .. }) if reason == Some(reason::TOKEN_REFUSED) => Some(
+            "the server's token exchange refused your sign-in (the message says why): check \
+             that its [identity] has a login issuer for this identity provider (the ID token's \
+             iss, the client ID as audience), and that one of its mappings accepts your \
+             groups and username: you may be in none of the groups it maps.",
         ),
         _ if reason == Some(reason::TOKEN_REFUSED) => Some(
             "the server's token exchange refused the token (the message says why): check that \

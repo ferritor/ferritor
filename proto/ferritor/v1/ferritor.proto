@@ -880,7 +880,8 @@ enum SecretAction {
 message PolicySpec {
   // Secret-path rules, e.g. apps/billing-read (never `config:…`).
   string name = 1;
-  // The `<name>` of a `ferritor://<name>` client certificate identity.
+  // The `<name>` of a `ferritor://<name>` client certificate identity, or
+  // `<prefix>/*` for every identity below that prefix (whole segments).
   string identity = 2;
   repeated SecretAction actions = 3;
   // Path prefixes (whole segments); exactly one of paths and all_paths.
@@ -946,7 +947,8 @@ message GetPolicyResponse {
 }
 
 message ListPoliciesRequest {
-  // Only this identity's rules; empty: all.
+  // Only the rules naming this identity (a `<prefix>/*` rule names those
+  // below it), or this exact pattern; empty: all.
   string identity = 1;
   // 0: the default (100); capped at 1000.
   uint32 page_size = 2;
@@ -1019,7 +1021,8 @@ message CheckAccessResponse {
 }
 
 message ReviewAccessRequest {
-  // Only this identity's grants; empty: everyone's.
+  // Only the grants naming this identity (a `<prefix>/*` rule names those
+  // below it), or this exact pattern; empty: everyone's.
   string identity = 1;
   // Only the grants on this secret or prefix, or below it; empty: every
   // grant.
@@ -1055,6 +1058,7 @@ enum AccessRelation {
 
 // One grant: `identity` may do `action` on the scope, by `granted_by`.
 message AccessGrant {
+  // An identity, or a `<prefix>/*` pattern.
   string identity = 1;
   string action = 2;
   AccessScope scope = 3;

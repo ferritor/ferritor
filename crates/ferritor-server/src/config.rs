@@ -340,6 +340,15 @@ pub struct IssuerSettings {
     /// Exchanges per identity at once (refilled at one a second): raise it
     /// for a deployment of many replicas sharing an identity. Default 10.
     pub exchange_burst: Option<u32>,
+    /// People logging in (`ferritor login --oidc`), not workloads: config
+    /// rules (`[[policy]]`) may name its identities, admin actions
+    /// included, and its certificates live `lifetime_secs` whatever the
+    /// token's `exp`. Default false.
+    #[serde(default)]
+    pub login: bool,
+    /// How long its certificates live. Default `[identity] lifetime_secs`,
+    /// or 7200 for a `login` issuer; at least 60, at most 86400.
+    pub lifetime_secs: Option<u64>,
     #[serde(default)]
     pub map: Vec<MapSettings>,
 }
@@ -968,18 +977,42 @@ fn issuer(raw: &IssuerSettings) -> Result<identity::Issuer, String> {
                 )
             })?,
     };
+    let lifetime = raw
+        .lifetime_secs
+        .map(std::time::Duration::from_secs)
+        .map(|lifetime| {
+            if (identity::MIN_LIFETIME..=identity::MAX_LIFETIME).contains(&lifetime) {
+                Ok(lifetime)
+            } else {
+                Err(format!(
+                    "lifetime_secs must be between {} and {}",
+                    identity::MIN_LIFETIME.as_secs(),
+                    identity::MAX_LIFETIME.as_secs()
+                ))
+            }
+        })
+        .transpose()?;
     if raw.map.is_empty() {
         return Err("no [[identity.issuer.map]]: its tokens would map to nothing".to_owned());
     }
     let mut mappings = Vec::with_capacity(raw.map.len());
     for map in &raw.map {
         let template = identity::mapping::Template::parse(&map.identity, &raw.name)?;
-        let mut require = Vec::with_capacity(map.require.len());
+        let mut require: Vec<(String, Vec<String>)> = Vec::with_capacity(map.require.len());
         for r in &map.require {
             if r.claim.is_empty() || r.one_of.is_empty() {
                 return Err(format!(
                     "{:?}: a require needs a claim and at least one value",
                     map.identity
+                ));
+            }
+            // The audit entry records one value per claim: a second
+            // require on it (two groups) would leave one unrecorded.
+            if require.iter().any(|(claim, _)| *claim == r.claim) {
+                return Err(format!(
+                    "{:?}: claim {:?} is required twice: one require per claim (its one_of \
+                     lists every value that will do)",
+                    map.identity, r.claim
                 ));
             }
             require.push((r.claim.clone(), r.one_of.clone()));
@@ -992,6 +1025,8 @@ fn issuer(raw: &IssuerSettings) -> Result<identity::Issuer, String> {
         audience: raw.audience.clone(),
         max_token_age,
         exchange_burst,
+        login: raw.login,
+        lifetime,
         jwks,
         mappings,
         not_before,
@@ -1161,8 +1196,9 @@ impl Settings {
     /// `[identity]`, checked: `None` if it's absent. Secured mode only. Each
     /// issuer's name is the first segment of every identity it maps to, so
     /// names are unique and none may be the first segment of a config
-    /// rule's identity (an operator's): an issuer can't mint an operator's
-    /// name, nor another issuer's.
+    /// rule's identity (an operator's) unless it's a `login` issuer, whose
+    /// people the config rules are for: a workload issuer can't mint an
+    /// operator's name, and no issuer another issuer's.
     pub fn identity(&self) -> Result<Option<identity::Identity>, String> {
         let Some(raw) = &self.identity else {
             return Ok(None);
@@ -1197,11 +1233,11 @@ impl Settings {
         for issuer in &raw.issuer {
             let issuer = self::issuer(issuer)
                 .map_err(|e| format!("identity.issuer {:?}: {e}", issuer.name))?;
-            if operators.contains(&issuer.name.as_str()) {
+            if !issuer.login && operators.contains(&issuer.name.as_str()) {
                 return Err(format!(
                     "identity.issuer {:?}: a config rule ([[policy]]) names an identity under {:?}: \
                      an issuer's name is reserved for the identities it maps, so it could \
-                     mint an operator's",
+                     mint an operator's (unless it's a `login` issuer, for people)",
                     issuer.name, issuer.name
                 ));
             }
@@ -1589,6 +1625,13 @@ mod tests {
                 "at least one value",
             ),
             (
+                base.replace(
+                    "require = [{ claim = \"kubernetes.io.namespace\", one_of = [\"billing\"] }]",
+                    "require = [{ claim = \"groups\", one_of = [\"a\"] }, { claim = \"groups\", one_of = [\"b\"] }]",
+                ),
+                "required twice",
+            ),
+            (
                 base.replace("audience = \"ferritor\"", "audience = \"\""),
                 "must be set",
             ),
@@ -1618,6 +1661,77 @@ mod tests {
                     "{base}\n[[identity.revoke]]\nidentity = \"ops/alice\"\nnot_before = \"2026-10-24T12:00:00Z\"\n"
                 ),
                 "not under any issuer",
+            ),
+        ] {
+            let error = parse(&text).map(drop).unwrap_err();
+            assert!(error.contains(says), "{says}: {error}");
+        }
+    }
+
+    /// A `login` issuer is for people: a config rule may name its
+    /// identities (by a pattern too), its lifetime defaults to two hours,
+    /// and its own `lifetime_secs` holds to the same bounds. A workload
+    /// issuer's prefix stays out of the config rules.
+    #[test]
+    fn a_login_issuers_people_may_be_operators() {
+        let login = IDENTITY
+            .replace("name = \"k8s\"", "name = \"sso\"")
+            .replace("identity = \"k8s/", "identity = \"sso/")
+            .replace(
+                "max_token_age_secs = 3600",
+                "max_token_age_secs = 3600\nlogin = true",
+            );
+        let admins = "[[policy]]\nidentity = \"sso/admins/*\"\nactions = [\"seal\", \"policy\"]\n";
+        let settings = parse(&format!("{TLS}\n{POLICY}\n{admins}\n{login}")).unwrap();
+        let identity = settings.identity().unwrap().unwrap();
+        let issuer = &identity.issuers[0];
+        assert!(issuer.login);
+        assert_eq!(issuer.lifetime, None);
+        assert_eq!(
+            issuer.lifetime(identity.lifetime),
+            Duration::from_secs(7200)
+        );
+
+        let own = login.replace("login = true", "login = true\nlifetime_secs = 900");
+        let settings = parse(&format!("{TLS}\n{POLICY}\n{admins}\n{own}")).unwrap();
+        let identity = settings.identity().unwrap().unwrap();
+        assert_eq!(
+            identity.issuers[0].lifetime(identity.lifetime),
+            Duration::from_secs(900)
+        );
+        // A workload issuer's own lifetime, `[identity]`'s by default.
+        let workload = IDENTITY.replace(
+            "max_token_age_secs = 3600",
+            "max_token_age_secs = 3600\nlifetime_secs = 600",
+        );
+        let settings = parse(&format!("{TLS}\n{POLICY}\n{workload}")).unwrap();
+        let identity = settings.identity().unwrap().unwrap();
+        assert_eq!(
+            identity.issuers[0].lifetime(identity.lifetime),
+            Duration::from_secs(600)
+        );
+
+        for (text, says) in [
+            (
+                format!(
+                    "{TLS}\n{POLICY}\n{admins}\n{}",
+                    login.replace("\nlogin = true", "")
+                ),
+                "reserved",
+            ),
+            (
+                format!(
+                    "{TLS}\n{POLICY}\n{admins}\n{}",
+                    login.replace("login = true", "login = true\nlifetime_secs = 59")
+                ),
+                "lifetime_secs must be between 60 and 86400",
+            ),
+            (
+                format!(
+                    "{TLS}\n{POLICY}\n{admins}\n{}",
+                    login.replace("login = true", "login = true\nlifetime_secs = 86401")
+                ),
+                "lifetime_secs must be between 60 and 86400",
             ),
         ] {
             let error = parse(&text).map(drop).unwrap_err();

@@ -7,8 +7,10 @@ seo:
 
 In secured mode two kinds of rules decide every request. Each grants one
 identity (the `<name>` of a `ferritor://<name>` client certificate, see
-[TLS](/guides/tls)) a list of actions, and for secret actions, the paths they
-apply to. What a caller may do is the union of both.
+[TLS](/guides/tls)), or every identity below a prefix
+([patterns](#identity-patterns)), a list of actions, and for secret
+actions, the paths they apply to. What a caller may do is the union of
+both.
 
 | | config rules (`ferritor.toml`) | stored policies (keys database) |
 |---|---|---|
@@ -43,10 +45,35 @@ without the stored policies (a monitoring identity's `status`: stored
 grants don't apply while sealed, which is exactly when monitoring
 matters).
 
+A config rule may name the people of a `login` issuer, a group of them by
+a pattern: operators who [sign in with SSO](/guides/sso-login). It may never
+name a workload issuer's identities (the server refuses to start): a
+platform token must never buy an admin.
+
+## Identity patterns
+
+A rule's `identity` is one identity, exactly, or `<prefix>/*`: every
+identity below the prefix, by whole segments, at any depth. For a group of
+people each signing in as themselves:
+
+```toml
+[[policy]]
+name = "admins"
+identity = "sso/admins/*"   # sso/admins/alice, sso/admins/bob; never sso/admins, nor sso/adminsx/…
+actions = ["status", "seal", "unseal", "policy"]
+```
+
+Config rules and stored policies take them alike. Without `/*` a rule is
+the one identity it names: `ops/alice` never covers `ops/alice/x`. `*`
+appears only as the last segment, after a prefix of at least one: `*`
+alone, `sso/*/x` and `sso/a*` are refused. Every audit entry still names
+the caller (`sso/admins/alice`), never the pattern; `policy check` and
+`policy review` name the rule that granted it.
+
 ## Stored policies
 
-Named policies, each one identity, secret actions, a scope (path prefixes,
-or every path) and a description:
+Named policies, each one identity (or a [pattern](#identity-patterns)),
+secret actions, a scope (path prefixes, or every path) and a description:
 
 ```sh
 ferritor policy put apps/billing-read --identity apps/billing \
@@ -157,7 +184,7 @@ say) asks for.
 
 ```sh
 ferritor policy review                              # every grant
-ferritor policy review --identity apps/billing      # what one identity may do
+ferritor policy review --identity apps/billing      # what one identity may do (patterns naming it included)
 ferritor policy review --path billing/db            # who may do what to one secret
 ferritor policy review --format csv > access.csv    # for a spreadsheet
 ferritor policy review --format json > access.json  # with what it was computed from

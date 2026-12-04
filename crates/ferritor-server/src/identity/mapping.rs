@@ -10,6 +10,11 @@
 //! `a-b` + `c` and `a` + `b-c` to the same identity. Its value must be text
 //! that fits in one segment: no `/`, so a claim can't add segments, and the
 //! whole is then checked as a path, so it can't be `.` or `..`.
+//!
+//! A `require` reads a claim that's text, or a list of texts (`groups`, as
+//! an IdP sends a person's LDAP or directory groups): a list holds when any
+//! of its items is one of the values. A template's claims are text only: a
+//! list has no one value to name an identity by.
 
 use std::collections::BTreeMap;
 
@@ -33,7 +38,8 @@ pub struct Template {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Mapping {
     pub template: Template,
-    /// Claims that must hold one of the listed values, by dotted path.
+    /// Claims that must hold one of the listed values, by dotted path (a
+    /// list claim: any of its items).
     pub require: Vec<(String, Vec<String>)>,
 }
 
@@ -44,7 +50,8 @@ pub struct Mapped {
     /// Which mapping (from 0).
     pub mapping: usize,
     /// The claims the mapping read, with their values (for the audit log:
-    /// they're what made the identity, never secret).
+    /// they're what made the identity, never secret). A list claim's is
+    /// the item that met its `require`, never the whole list.
     pub claims: BTreeMap<String, String>,
 }
 
@@ -157,10 +164,10 @@ impl Template {
     }
 }
 
-/// A claim by dotted path, as text. Claim names may contain dots
-/// themselves (`kubernetes.io`), so at each level the longest key that
-/// matches the path's next dotted pieces is taken.
-pub fn claim<'a>(claims: &'a Map<String, Value>, path: &str) -> Option<&'a str> {
+/// A claim by dotted path. Claim names may contain dots themselves
+/// (`kubernetes.io`), so at each level the longest key that matches the
+/// path's next dotted pieces is taken.
+fn find<'a>(claims: &'a Map<String, Value>, path: &str) -> Option<&'a Value> {
     let pieces: Vec<&str> = path.split('.').collect();
     let mut object = claims;
     let mut at = 0;
@@ -170,11 +177,33 @@ pub fn claim<'a>(claims: &'a Map<String, Value>, path: &str) -> Option<&'a str> 
             .find_map(|end| object.get(&pieces[at..end].join(".")).map(|v| (end, v)));
         let (end, value) = found?;
         if end == pieces.len() {
-            return value.as_str();
+            return Some(value);
         }
         object = value.as_object()?;
         at = end;
     }
+}
+
+/// A claim by dotted path (longest key first at each level), as text.
+pub fn claim<'a>(claims: &'a Map<String, Value>, path: &str) -> Option<&'a str> {
+    find(claims, path)?.as_str()
+}
+
+/// A claim by dotted path (as [`claim`] finds it), as its texts: one for text, each
+/// text item for a list (others skipped), none otherwise.
+pub fn claim_texts<'a>(claims: &'a Map<String, Value>, path: &str) -> Vec<&'a str> {
+    match find(claims, path) {
+        Some(Value::String(text)) => vec![text.as_str()],
+        Some(Value::Array(items)) => items.iter().filter_map(Value::as_str).collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// The first of `claim`'s texts that's one of `allowed`.
+fn meets<'a>(claims: &'a Map<String, Value>, name: &str, allowed: &[String]) -> Option<&'a str> {
+    claim_texts(claims, name)
+        .into_iter()
+        .find(|value| allowed.iter().any(|a| a == value))
 }
 
 /// Maps `claims` by `mappings`, in order.
@@ -183,14 +212,15 @@ pub fn map(mappings: &[Mapping], claims: &Map<String, Value>) -> Result<Mapped, 
         .iter()
         .enumerate()
         .find(|(_, mapping)| {
-            mapping.require.iter().all(|(name, allowed)| {
-                claim(claims, name).is_some_and(|value| allowed.iter().any(|a| a == value))
-            })
+            mapping
+                .require
+                .iter()
+                .all(|(name, allowed)| meets(claims, name, allowed).is_some())
         })
         .ok_or(MapError::NoMapping)?;
     let mut used = BTreeMap::new();
-    for (name, _) in &mapping.require {
-        if let Some(value) = claim(claims, name) {
+    for (name, allowed) in &mapping.require {
+        if let Some(value) = meets(claims, name, allowed) {
             used.insert(name.clone(), value.to_owned());
         }
     }
@@ -228,6 +258,7 @@ mod tests {
             "kubernetes.io": {"namespace": "billing", "serviceaccount": {"name": "api"}},
             "repository": "acme/shop",
             "repository_owner": "acme",
+            "groups": ["staff", "ferritor-admins", 7],
             "dots": "..",
             "dot": ".",
             "number": 7,
@@ -290,6 +321,37 @@ mod tests {
                 "kubernetes.io.namespace",
                 "kubernetes.io.serviceaccount.name"
             ]
+        );
+    }
+
+    /// A list claim (a person's groups) holds a `require` when any of its
+    /// text items is one of the values; the audit log gets that item, not
+    /// the list. A template can't name a list.
+    #[test]
+    fn a_require_on_a_list_claim_takes_any_item() {
+        let admins = mapping(
+            "k8s/admins/{repository_owner}",
+            &[("groups", &["ferritor-admins"])],
+        );
+        let mapped = map(std::slice::from_ref(&admins), &claims()).unwrap();
+        assert_eq!(mapped.identity.as_str(), "k8s/admins/acme");
+        assert_eq!(mapped.claims["groups"], "ferritor-admins");
+        // Neither another group, nor a number in the list, nor a list item
+        // spelled differently.
+        for wanted in ["ops", "7", "Ferritor-Admins"] {
+            let other = mapping("k8s/x/{repository_owner}", &[("groups", &[wanted])]);
+            assert_eq!(
+                map(&[other], &claims()),
+                Err(MapError::NoMapping),
+                "{wanted}"
+            );
+        }
+        // The first mapping whose groups hold decides, in config order.
+        let staff = mapping("k8s/staff/{repository_owner}", &[("groups", &["staff"])]);
+        assert_eq!(map(&[staff, admins], &claims()).unwrap().mapping, 0);
+        assert_eq!(
+            map(&[mapping("k8s/{groups}", &[])], &claims()),
+            Err(MapError::Missing("groups".to_owned()))
         );
     }
 

@@ -1139,7 +1139,7 @@ struct PolicyBody {
     /// position.
     name: String,
     source: PolicySource,
-    /// The `<name>` of a `ferritor://<name>` identity.
+    /// The `<name>` of a `ferritor://<name>` identity, or `<prefix>/*`.
     identity: String,
     /// Action names (a config rule may hold admin actions).
     actions: Vec<String>,
@@ -1191,7 +1191,8 @@ fn policy_body(entry: policies::Entry) -> Result<PolicyBody, ApiError> {
 #[into_params(parameter_in = Query)]
 #[serde(deny_unknown_fields, default)]
 struct ListPoliciesQuery {
-    /// Only this identity's rules.
+    /// Only the rules naming this identity (patterns covering it
+    /// included), or this exact `<prefix>/*` pattern.
     identity: Option<String>,
     /// 0 or absent: 100; capped at 1000.
     page_size: u32,
@@ -1302,7 +1303,8 @@ enum SecretActionName {
 #[derive(Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 struct PutPolicyBody {
-    /// The `<name>` of a `ferritor://<name>` identity.
+    /// The `<name>` of a `ferritor://<name>` identity, or `<prefix>/*` for
+    /// every identity below the prefix.
     identity: String,
     #[schema(value_type = Vec<SecretActionName>, min_items = 1)]
     actions: Vec<ferritor_core::policy::SecretAction>,
@@ -1412,7 +1414,8 @@ async fn delete_policy(
 struct ApplyPolicy {
     /// Secret-path rules, e.g. `apps/billing-read` (never `config:…`).
     name: String,
-    /// The `<name>` of a `ferritor://<name>` identity.
+    /// The `<name>` of a `ferritor://<name>` identity, or `<prefix>/*` for
+    /// every identity below the prefix.
     identity: String,
     #[schema(value_type = Vec<SecretActionName>, min_items = 1)]
     actions: Vec<ferritor_core::policy::SecretAction>,
@@ -1591,7 +1594,9 @@ async fn check_access(
 #[into_params(parameter_in = Query)]
 #[serde(deny_unknown_fields)]
 struct ReviewQuery {
-    /// Only this identity's grants (the `<name>` of `ferritor://<name>`).
+    /// Only the grants naming this identity (the `<name>` of
+    /// `ferritor://<name>`; patterns covering it included), or this exact
+    /// `<prefix>/*` pattern.
     identity: Option<String>,
     /// Only the grants on this secret or prefix, or below it.
     path: Option<String>,

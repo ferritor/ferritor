@@ -39,6 +39,7 @@
 use std::collections::HashSet;
 
 use ferritor_core::path::{PathError, SecretPath};
+use ferritor_core::policy::IdentityPattern;
 use serde::{Deserialize, Serialize};
 
 use crate::authz::{Action, Authorizer, Caller, Denied, Target};
@@ -51,7 +52,8 @@ pub struct Rule {
     /// `config:<n>`, by position from 1). Secret-path rules, unique.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
-    /// The `<name>` of a `ferritor://<name>` client certificate identity.
+    /// The `<name>` of a `ferritor://<name>` client certificate identity,
+    /// or `<prefix>/*` for every identity below it.
     pub identity: String,
     pub actions: Vec<Action>,
     /// Path prefixes (whole segments) the secret actions apply to.
@@ -64,7 +66,10 @@ pub struct Rule {
 
 #[derive(Debug, thiserror::Error)]
 pub enum PolicyError {
-    #[error("policy rule {index}: identity `{identity}` is not a valid name")]
+    #[error(
+        "policy rule {index}: identity `{identity}` is not a valid name (`a/b`, or `a/b/*` for \
+         every identity below it)"
+    )]
     BadIdentity {
         index: usize,
         identity: String,
@@ -123,7 +128,7 @@ impl Scope {
 struct Grant {
     /// `config:<name>`, or `config:<n>`.
     name: String,
-    identity: SecretPath,
+    identity: IdentityPattern,
     actions: HashSet<Action>,
     scope: Scope,
 }
@@ -189,7 +194,7 @@ impl Policy {
                     }
                     None => format!("{CONFIG_PREFIX}{}", index + 1),
                 };
-                let identity = SecretPath::parse(&rule.identity).map_err(|source| {
+                let identity = IdentityPattern::parse(&rule.identity).map_err(|source| {
                     PolicyError::BadIdentity {
                         index,
                         identity: rule.identity.clone(),
@@ -271,7 +276,7 @@ impl Policy {
 
 impl Grant {
     fn grants(&self, identity: &SecretPath, action: Action, target: Target<'_>) -> bool {
-        self.identity == *identity
+        self.identity.matches(identity)
             && self.actions.contains(&action)
             && match target {
                 // Admin actions are about the server; paths don't apply.
@@ -342,6 +347,61 @@ mod tests {
         actions = ["read", "write", "delete", "list"]
         all_paths = true
     "#;
+
+    /// `<prefix>/*` grants every identity below the prefix by whole
+    /// segments (a group's people), never the prefix itself nor a sibling
+    /// sharing its text; without `/*` a rule is one identity exactly.
+    #[test]
+    fn a_pattern_grants_every_identity_below_it() {
+        let rules = policy(
+            r#"
+            [[policy]]
+            name = "admins"
+            identity = "sso/admins/*"
+            actions = ["seal", "read"]
+            all_paths = true
+
+            [[policy]]
+            identity = "ops/alice"
+            actions = ["seal"]
+            "#,
+        )
+        .unwrap();
+        for person in ["sso/admins/alice", "sso/admins/a/b"] {
+            assert!(
+                allowed(&rules, &who(person), Action::Seal, Target::System),
+                "{person}"
+            );
+            assert!(allowed(
+                &rules,
+                &who(person),
+                Action::Read,
+                Target::Path(&p("x/y"))
+            ));
+        }
+        for other in [
+            "sso/admins",
+            "sso/adminsx/alice",
+            "sso/readers/bob",
+            "ops/alice/x",
+        ] {
+            assert!(
+                !allowed(&rules, &who(other), Action::Seal, Target::System),
+                "{other}"
+            );
+        }
+        assert_eq!(
+            rules.granting(&p("sso/admins/alice"), Action::Seal, Target::System),
+            ["config:admins"]
+        );
+        for bad in ["*", "sso/*/x", "sso/a*"] {
+            let error = policy(&format!(
+                "[[policy]]\nidentity = \"{bad}\"\nactions = [\"seal\"]"
+            ))
+            .unwrap_err();
+            assert!(error.contains("not a valid name"), "{bad}: {error}");
+        }
+    }
 
     #[test]
     fn grants_follow_identity_action_and_whole_segment_prefixes() {

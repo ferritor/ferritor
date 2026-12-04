@@ -4,8 +4,9 @@
 //!
 //! A stored policy grants **secret actions only** ([`SecretAction`]): admin
 //! actions are granted in `ferritor.toml` alone, so the API can never create an
-//! admin. Each policy names one identity, its actions and its scope (path
-//! prefixes, whole segments, or every path), plus a description.
+//! admin. Each policy names one identity, or every identity below a prefix
+//! ([`IdentityPattern`]), its actions and its scope (path prefixes, whole
+//! segments, or every path), plus a description.
 //!
 //! Integrity: every stored row carries an HMAC (under the policy key, see
 //! `crypto::PolicyKey`) over [`row_message`], and the set one over
@@ -32,6 +33,57 @@ pub const MAX_APPLY: usize = MAX_STORED;
 /// limits are sized from. 10 000 typical policies (a few hundred bytes each)
 /// fit easily.
 pub const MAX_APPLY_BYTES: usize = 16 * 1024 * 1024;
+
+/// Whom a rule (a config rule or a stored policy) grants: one identity
+/// (`ops/alice`), or every identity below a prefix by whole segments
+/// (`sso/admins/*`: `sso/admins/alice`, `sso/admins/a/b`, never
+/// `sso/admins` itself nor `sso/adminsx/…`). Explicit, so a rule naming
+/// `ops/alice` never covers `ops/alice/x`. Its text is what's stored and
+/// MACed, unchanged.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum IdentityPattern {
+    Exact(SecretPath),
+    Below(SecretPath),
+}
+
+/// What marks a pattern: `/*` at the end.
+pub const BELOW_SUFFIX: &str = "/*";
+
+impl IdentityPattern {
+    /// `a/b` or `a/b/*`; the prefix a valid identity itself (so never `*`
+    /// alone, nor a `*` anywhere else).
+    pub fn parse(text: &str) -> Result<Self, PathError> {
+        match text.strip_suffix(BELOW_SUFFIX) {
+            Some(prefix) => SecretPath::parse(prefix).map(Self::Below),
+            None => SecretPath::parse(text).map(Self::Exact),
+        }
+    }
+
+    /// Whether `identity` is one this pattern names.
+    pub fn matches(&self, identity: &SecretPath) -> bool {
+        match self {
+            Self::Exact(exact) => identity == exact,
+            Self::Below(prefix) => identity.is_under(prefix),
+        }
+    }
+
+    /// The identity, or the prefix: its first segment is the issuer (or the
+    /// operators' PKI) the pattern's identities come from.
+    pub fn path(&self) -> &SecretPath {
+        match self {
+            Self::Exact(path) | Self::Below(path) => path,
+        }
+    }
+}
+
+impl fmt::Display for IdentityPattern {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Exact(path) => write!(f, "{path}"),
+            Self::Below(prefix) => write!(f, "{prefix}{BELOW_SUFFIX}"),
+        }
+    }
+}
 
 /// What a stored policy may grant: the secret actions, spelled as in
 /// `ferritor.toml` and the audit log.
@@ -120,7 +172,8 @@ pub struct PolicySpec {
     /// Secret-path rules (`apps/billing-read`); never `config:…`, which names
     /// the config rules.
     pub name: String,
-    /// The `<name>` of a `ferritor://<name>` client certificate identity.
+    /// The `<name>` of a `ferritor://<name>` client certificate identity,
+    /// or `<prefix>/*` for every identity below it ([`IdentityPattern`]).
     pub identity: String,
     pub actions: Vec<SecretAction>,
     /// Path prefixes (whole segments); exactly one of `paths` and
@@ -155,7 +208,7 @@ impl Scope {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Policy {
     pub name: SecretPath,
-    pub identity: SecretPath,
+    pub identity: IdentityPattern,
     pub actions: BTreeSet<SecretAction>,
     pub scope: Scope,
     pub description: String,
@@ -169,7 +222,9 @@ pub enum PolicyError {
         #[source]
         source: PathError,
     },
-    #[error("identity `{identity}` is not a valid name")]
+    #[error(
+        "identity `{identity}` is not a valid name (`a/b`, or `a/b/*` for every identity below it)"
+    )]
     BadIdentity {
         identity: String,
         #[source]
@@ -212,7 +267,7 @@ impl PolicySpec {
             source,
         })?;
         let identity =
-            SecretPath::parse(&self.identity).map_err(|source| PolicyError::BadIdentity {
+            IdentityPattern::parse(&self.identity).map_err(|source| PolicyError::BadIdentity {
                 identity: self.identity.clone(),
                 source,
             })?;
@@ -370,6 +425,41 @@ mod tests {
             all_paths: false,
             description: "billing app, read only".to_owned(),
         }
+    }
+
+    /// `/*` names every identity below a prefix, by whole segments, never
+    /// the prefix itself; anything else is one identity, exactly.
+    #[test]
+    fn identity_patterns_match_whole_segments() {
+        let id = |s: &str| SecretPath::parse(s).unwrap();
+        let below = IdentityPattern::parse("sso/admins/*").unwrap();
+        assert!(below.matches(&id("sso/admins/alice")));
+        assert!(below.matches(&id("sso/admins/a/b")));
+        assert!(!below.matches(&id("sso/admins")));
+        assert!(!below.matches(&id("sso/adminsx/alice")));
+        assert!(!below.matches(&id("sso/other/alice")));
+        let exact = IdentityPattern::parse("ops/alice").unwrap();
+        assert!(exact.matches(&id("ops/alice")));
+        assert!(!exact.matches(&id("ops/alice/x")));
+        for text in ["sso/admins/*", "ops/alice", "a/*"] {
+            assert_eq!(IdentityPattern::parse(text).unwrap().to_string(), text);
+        }
+        for text in [
+            "*",
+            "/*",
+            "sso/*/x",
+            "sso/a*",
+            "sso/admins/**",
+            "sso//*",
+            "sso/admins/*/",
+        ] {
+            assert!(IdentityPattern::parse(text).is_err(), "{text}");
+        }
+        let mut spec = spec();
+        spec.identity = "sso/admins/*".to_owned();
+        let policy = spec.validate().unwrap();
+        assert_eq!(policy.identity, below);
+        assert_eq!(policy.spec().identity, "sso/admins/*");
     }
 
     #[test]
