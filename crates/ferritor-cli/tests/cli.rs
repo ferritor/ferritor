@@ -85,6 +85,15 @@ impl Server {
     /// With TLS and the token exchange: tokens from `issuer` for
     /// `ci/{repository_owner}/job`.
     async fn start_exchanging(ca: &Ca, issuer: &TokenIssuer) -> TestResult<Self> {
+        Self::start_exchanging_with(ca, issuer, |_| Ok(())).await
+    }
+
+    /// As [`Server::start_exchanging`], its issuer changed by `configure`.
+    async fn start_exchanging_with(
+        ca: &Ca,
+        issuer: &TokenIssuer,
+        configure: impl FnOnce(&mut Issuer) -> TestResult<()>,
+    ) -> TestResult<Self> {
         let pem = ca.server()?;
         let tls = tls::server_tls(
             pem.cert.as_bytes(),
@@ -102,6 +111,8 @@ impl Server {
                 audience: AUDIENCE.to_owned(),
                 max_token_age: DEFAULT_MAX_TOKEN_AGE,
                 exchange_burst: DEFAULT_EXCHANGE_BURST,
+                login: false,
+                lifetime: None,
                 jwks: JwksSource::File(issuer.jwks.clone()),
                 mappings: vec![Mapping {
                     template: Template::parse("ci/{repository_owner}/job", "ci")?,
@@ -111,6 +122,10 @@ impl Server {
             }],
             revoked: Vec::new(),
         };
+        let mut identity = identity;
+        if let Some(issuer) = identity.issuers.first_mut() {
+            configure(issuer)?;
+        }
         Self::start_with(Some(tls), Arc::new(AllowAll), Some(identity), None).await
     }
 
@@ -2296,6 +2311,281 @@ async fn a_token_file_stands_in_for_a_certificate() {
     assert!(!refused.success);
     assert!(
         refused.stderr.contains("token exchange refused the token"),
+        "{}",
+        refused.stderr
+    );
+    server.stop().await.unwrap();
+}
+
+/// A stand-in identity provider on loopback: OpenID Connect discovery (its
+/// keys `jwks`), the device authorization endpoint, and a token endpoint
+/// that answers `authorization_pending` once, then `token`. What it was
+/// sent, in order.
+async fn identity_provider(
+    token: String,
+    jwks: String,
+) -> TestResult<(String, Arc<std::sync::Mutex<Vec<String>>>)> {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let base = format!("http://127.0.0.1:{}", listener.local_addr()?.port());
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let (url, log) = (base.clone(), Arc::clone(&seen));
+    tokio::spawn(async move {
+        let mut polls = 0;
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let mut request = Vec::new();
+            let mut buf = [0; 4096];
+            // Headers, then a body of Content-Length.
+            let (head, body) = loop {
+                let Ok(n) = stream.read(&mut buf).await else {
+                    break (String::new(), String::new());
+                };
+                if n == 0 {
+                    break (String::new(), String::new());
+                }
+                request.extend_from_slice(&buf[..n]);
+                let text = String::from_utf8_lossy(&request).into_owned();
+                if let Some(end) = text.find("\r\n\r\n") {
+                    let length = text[..end]
+                        .lines()
+                        .find_map(|l| {
+                            l.to_ascii_lowercase()
+                                .strip_prefix("content-length:")
+                                .map(|v| v.trim().parse::<usize>().unwrap_or(0))
+                        })
+                        .unwrap_or(0);
+                    if request.len() >= end + 4 + length {
+                        break (
+                            text[..end].to_owned(),
+                            text[end + 4..end + 4 + length].to_owned(),
+                        );
+                    }
+                }
+            };
+            let line = head.lines().next().unwrap_or_default().to_owned();
+            log.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(format!("{line} {body}"));
+            let (status, answer) = if line.starts_with("GET /.well-known/openid-configuration") {
+                (
+                    200,
+                    serde_json::json!({
+                        "issuer": url,
+                        "authorization_endpoint": format!("{url}/auth"),
+                        "token_endpoint": format!("{url}/token"),
+                        "device_authorization_endpoint": format!("{url}/device"),
+                        "jwks_uri": format!("{url}/jwks"),
+                        "response_types_supported": ["code"],
+                        "subject_types_supported": ["public"],
+                        "id_token_signing_alg_values_supported": ["EdDSA"],
+                    }),
+                )
+            } else if line.starts_with("GET /jwks") {
+                (200, serde_json::from_str(&jwks).unwrap_or_default())
+            } else if line.starts_with("POST /device") {
+                (
+                    200,
+                    serde_json::json!({
+                        "device_code": "the-device-code",
+                        "user_code": "WDJB-MJHT",
+                        "verification_uri": format!("{url}/device/verify"),
+                        "verification_uri_complete": format!("{url}/device/verify?user_code=WDJB-MJHT"),
+                        "expires_in": 60,
+                        "interval": 1,
+                    }),
+                )
+            } else if line.starts_with("POST /token") {
+                polls += 1;
+                if polls == 1 {
+                    (400, serde_json::json!({"error": "authorization_pending"}))
+                } else {
+                    (
+                        200,
+                        serde_json::json!({"id_token": token, "access_token": "unused", "token_type": "Bearer"}),
+                    )
+                }
+            } else {
+                (404, serde_json::json!({}))
+            };
+            let body = answer.to_string();
+            let response = format!(
+                "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(response.as_bytes()).await.ok();
+        }
+    });
+    Ok((base, seen))
+}
+
+/// A person signs in with `ferritor login --oidc`: the device flow at the
+/// identity provider (told where to go and the code, on stderr), its ID
+/// token exchanged at a `login` issuer, whose groups mapping names the
+/// person; the certificate lives two hours whatever the token's `exp`.
+/// The token itself never reaches stdout or stderr.
+#[tokio::test]
+async fn a_person_signs_in_with_the_device_flow() {
+    let ca = Ca::new().unwrap();
+    let files = TlsFiles::new(&ca, &ca.client("ops/alice").unwrap()).unwrap();
+    let issuer = TokenIssuer::new(&files.dir).unwrap();
+    let now = time::OffsetDateTime::now_utc().unix_timestamp();
+    let id_token = issuer
+        .token(&serde_json::json!({
+            "sub": "3f2c9a1e-alice",
+            "preferred_username": "alice",
+            "groups": ["staff", "ferritor-admins"],
+            "exp": now + 300,
+        }))
+        .unwrap();
+    let jwks = std::fs::read_to_string(&issuer.jwks).unwrap();
+    let (idp, seen) = identity_provider(id_token.clone(), jwks).await.unwrap();
+    let server = Server::start_exchanging_with(&ca, &issuer, |issuer| {
+        issuer.name = "sso".to_owned();
+        issuer.login = true;
+        issuer.mappings = vec![Mapping {
+            template: Template::parse("sso/admins/{preferred_username}", "sso")?,
+            require: vec![("groups".to_owned(), vec!["ferritor-admins".to_owned()])],
+        }];
+        Ok(())
+    })
+    .await
+    .unwrap();
+    let paths = files.paths();
+    let init = server
+        .ferritor(
+            &files.args(&["init", "--shares", "3", "--threshold", "2"], &paths),
+            &[],
+        )
+        .await
+        .unwrap();
+    for share in &shares(&init)[..2] {
+        server
+            .ferritor(&files.args(&["unseal"], &paths), &line(share))
+            .await
+            .unwrap();
+    }
+    let created = server
+        .ferritor(&files.args(&["identity", "init"], &paths), &[])
+        .await
+        .unwrap();
+    assert!(created.success, "{}", created.stderr);
+
+    let exchange = server.exchange.clone().unwrap();
+    let (cert, key) = (files.path("me.pem"), files.path("me-key.pem"));
+    let login = server
+        .ferritor(
+            &[
+                "--ca",
+                &paths[0],
+                "--exchange",
+                &exchange,
+                "login",
+                "--oidc",
+                "--oidc-issuer",
+                &idp,
+                "--oidc-client-id",
+                "ferritor-cli",
+                "--oidc-scope",
+                "profile",
+                "--cert-out",
+                &cert,
+                "--key-out",
+                &key,
+            ],
+            &[],
+        )
+        .await
+        .unwrap();
+    assert!(login.success, "{}", login.stderr);
+    assert!(
+        login
+            .out()
+            .starts_with("identity: sso/admins/alice\nexpires: "),
+        "{}",
+        login.out()
+    );
+    assert!(login.stderr.contains("WDJB-MJHT"), "{}", login.stderr);
+    assert!(
+        login.stderr.contains(&format!("{idp}/device/verify")),
+        "{}",
+        login.stderr
+    );
+    let signature = id_token.rsplit('.').next().unwrap();
+    assert!(!login.out().contains(signature) && !login.stderr.contains(signature));
+
+    // Two hours, not the token's five minutes.
+    let expires = login
+        .out()
+        .lines()
+        .nth(1)
+        .unwrap()
+        .trim_start_matches("expires: ")
+        .to_owned();
+    let expires =
+        time::OffsetDateTime::parse(&expires, &time::format_description::well_known::Rfc3339)
+            .unwrap();
+    let left = expires.unix_timestamp() - now;
+    assert!((7100..=7300).contains(&left), "{left}");
+
+    // The provider saw discovery (the document, its keys), the device
+    // request with `openid` and `profile` for this client, and the polls
+    // with the device code: one pending, one answered.
+    let seen = seen.lock().unwrap().clone();
+    assert_eq!(seen.len(), 5, "{seen:?}");
+    assert!(
+        seen[0].starts_with("GET /.well-known/openid-configuration"),
+        "{seen:?}"
+    );
+    assert!(seen[1].starts_with("GET /jwks"), "{seen:?}");
+    assert!(
+        seen[2].starts_with("POST /device")
+            && seen[2].contains("client_id=ferritor-cli")
+            && seen[2].contains("scope=openid+profile"),
+        "{seen:?}"
+    );
+    assert!(
+        seen[3..].iter().all(|s| s.starts_with("POST /token")
+            && s.contains("device_code=the-device-code")
+            && s.contains("client_id=ferritor-cli")),
+        "{seen:?}"
+    );
+
+    let status = server
+        .ferritor(
+            &["--ca", &paths[0], "--cert", &cert, "--key", &key, "status"],
+            &[],
+        )
+        .await
+        .unwrap();
+    assert!(status.success, "{}", status.stderr);
+
+    // Without the provider's settings, or with one that isn't https.
+    let refused = server
+        .ferritor(
+            &[
+                "--ca",
+                &paths[0],
+                "--exchange",
+                &exchange,
+                "login",
+                "--oidc",
+                "--oidc-issuer",
+                "http://idp.example",
+                "--oidc-client-id",
+                "x",
+                "--cert-out",
+                &cert,
+                "--key-out",
+                &key,
+            ],
+            &[],
+        )
+        .await
+        .unwrap();
+    assert!(!refused.success);
+    assert!(
+        refused.stderr.contains("must be https://"),
         "{}",
         refused.stderr
     );

@@ -12,7 +12,8 @@ own issuing CA. It then uses that certificate on the main listener like
 any other: the same `ferritor://<name>` identity, the same per-request checks,
 the same policies. No PKI to run for applications, no certificate to
 renew by hand. Operators keep their certificates from the operators' PKI
-(`client_ca`): an exchanged certificate is never an admin.
+(`client_ca`), or [sign in with SSO](/guides/sso-login) through a `login`
+issuer: a workload's exchanged certificate is never an admin.
 
 Secured mode only.
 
@@ -115,9 +116,10 @@ then fails). A template is literal text with `{claim}` placeholders:
 
 - it must start with the issuer's `name` and a `/`, literally, so an
   issuer only ever mints names under its own prefix. No `[[policy]]` may
-  name an identity under an issuer's prefix, and no two issuers share a
-  name, so a token can never become an operator or another issuer's
-  workload;
+  name an identity under a workload issuer's prefix (only a
+  [`login` issuer's](/guides/sso-login)), and no two issuers share a
+  name, so a platform token can never become an operator or another
+  issuer's workload;
 - a claim is found by its dotted path (`kubernetes.io.namespace` reads
   `{"kubernetes.io": {"namespace": …}}`, and a key that itself has dots
   too); it must be a string;
@@ -132,7 +134,11 @@ then fails). A template is literal text with `{claim}` placeholders:
   `/` (`"repository": "acme/web"`) maps to nothing rather than to two
   segments, so use claims that are single names (`repository_owner`, a
   namespace) or require exact values;
-- `require`: each listed claim must equal one of `one_of` exactly.
+- `require`: each listed claim must equal one of `one_of` exactly; a
+  claim that's a list of texts (a person's `groups`) holds when any of its
+  items does. The audit entry records the item that matched, not the
+  whole list, so a claim is required once at most (`one_of` lists every
+  value that will do). A template can't name a list claim.
 
 The claims a mapping read are in the audit entry of every exchange, so the
 log tells why a certificate got the name it did.
@@ -146,7 +152,9 @@ certificate has an empty subject, one URI SAN `ferritor://<identity>`,
 `clientAuth` only, a random serial, and lives `lifetime_secs` (an hour by
 default, never past the token's `exp`), backdated by 30 seconds for clock
 skew. Clients renew it two thirds into its life by exchanging their
-(current) token again.
+(current) token again. An issuer's own `lifetime_secs` overrides
+`[identity]`'s for its certificates; a `login` issuer's live theirs even
+past the token's `exp` ([operator sign-in](/guides/sso-login)).
 
 ## Revoking
 

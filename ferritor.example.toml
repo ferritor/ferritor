@@ -216,11 +216,13 @@ data_database_url = "postgres://ferritor:ferritor@localhost:5434/ferritor_data"
 # cluster's service account tokens, a CI system's OIDC tokens. Secured mode
 # only; see https://ferritor.dev/guides/workload-identity. Each issuer's name is the first segment of
 # every identity it maps to (`k8s-prod/billing/api`), reserved for it: no
-# config rule may name an identity under it. Reloaded on SIGHUP but for
-# listen_addr and lifetime_secs.
+# config rule may name an identity under it, but a `login` issuer's (people
+# signing in with `ferritor login --oidc`, see
+# https://ferritor.dev/guides/sso-login). Reloaded on SIGHUP but for
+# listen_addr and [identity]'s lifetime_secs.
 #[identity]
 #listen_addr = "0.0.0.0:7071"   # the exchange's own listener: TLS, no client certificate asked
-#lifetime_secs = 3600           # 60 to 86400; never past the token's own exp
+#lifetime_secs = 3600           # 60 to 86400; never past the token's own exp (but a login issuer's)
 #
 #[[identity.issuer]]
 #name = "k8s-prod"
@@ -232,6 +234,8 @@ data_database_url = "postgres://ferritor:ferritor@localhost:5434/ferritor_data"
 #not_before = "2026-10-24T12:00:00Z"                       # emergency: refuse its certificates issued before
 #max_token_age_secs = 86400                                # the oldest token (by iat)
 #exchange_burst = 10                                       # exchanges per identity at once, then one a second
+#login = false                                             # true: people, not workloads (config rules may name them)
+#lifetime_secs = 3600                                      # its certificates' (default [identity]'s; 7200 for login)
 #
 # The first mapping whose requirements hold decides; each claim fills a
 # whole path segment (`/` or the end on both sides: never `{a}-{b}`).

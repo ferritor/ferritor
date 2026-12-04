@@ -325,6 +325,8 @@ impl Env {
                         audience: AUDIENCE.to_owned(),
                         max_token_age: DEFAULT_MAX_TOKEN_AGE,
                         exchange_burst: DEFAULT_EXCHANGE_BURST,
+                        login: false,
+                        lifetime: None,
                         jwks: JwksSource::File(issuer.jwks.clone()),
                         mappings: vec![Mapping {
                             template: Template::parse(

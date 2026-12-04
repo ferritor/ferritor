@@ -27,7 +27,17 @@ unmaintained = "all"
 yanked = "deny"
 # Each entry needs a reason and a date to look at it again, e.g.
 # { id = "RUSTSEC-0000-0000", reason = "only reachable via X, which ferritor never calls; recheck 2027-01" }
-ignore = []
+ignore = [
+    # openidconnect (the CLI's `login --oidc`) depends on rsa, with no fixed
+    # release. The attack needs RSA private-key operations (decrypting,
+    # signing); openidconnect holds providers' public keys only, and the CLI
+    # never calls its ID-token verification (the server verifies). Accepted
+    # until rsa or openidconnect ships a fix.
+    { id = "RUSTSEC-2023-0071", reason = "rsa via openidconnect: public keys only, no private-key operation; recheck 2027-03" },
+    # chrono, through openidconnect and oauth2 (token timestamps): reported
+    # unmaintained, no known vulnerability.
+    { id = "RUSTSEC-2026-0543", reason = "chrono via openidconnect/oauth2: unmaintained, no vulnerability; recheck 2027-03" },
+]
 
 [sources]
 # crates.io only: no git dependencies, no other registries.

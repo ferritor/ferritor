@@ -68,6 +68,8 @@ fn identity(issuing: &TokenIssuer, listen_addr: SocketAddr) -> TestResult<Identi
             audience: AUDIENCE.to_owned(),
             max_token_age: DEFAULT_MAX_TOKEN_AGE,
             exchange_burst: DEFAULT_EXCHANGE_BURST,
+            login: false,
+            lifetime: None,
             jwks: JwksSource::File(issuing.jwks.clone()),
             mappings: vec![Mapping {
                 template: Template::parse("ci/{repository_owner}/deploy", "ci")?,
@@ -98,6 +100,7 @@ struct Env {
 }
 
 /// A workload's certificate and key, PEM.
+#[derive(Debug)]
 struct Workload {
     cert: String,
     key: String,
@@ -869,6 +872,144 @@ async fn an_issuers_exchange_burst_is_configurable() {
     assert!(
         retry.is_some_and(|wait| wait <= Duration::from_secs(1)),
         "{retry:?}"
+    );
+    env.destroy().await.unwrap();
+}
+
+/// The `not_after` of a certificate the exchange answered, from now.
+fn lasts(workload: &Workload) -> TestResult<i64> {
+    let (_, pem) = x509_parser::pem::parse_x509_pem(workload.cert.as_bytes())?;
+    let cert = pem.parse_x509()?;
+    Ok(cert.validity().not_after.timestamp() - OffsetDateTime::now_utc().unix_timestamp())
+}
+
+/// A workload's certificate never outlives its token; a person's (a
+/// `login` issuer's) lives its lifetime, two hours by default, or its own
+/// `lifetime_secs`: an ID token lives minutes.
+#[tokio::test]
+async fn a_login_issuers_certificate_outlives_the_token() {
+    let env = Env::start().await.unwrap();
+    let now = OffsetDateTime::now_utc().unix_timestamp();
+    let token = env
+        .issuing
+        .token(&json!({"repository_owner": "acme", "exp": now + 300}))
+        .unwrap();
+    let workload = env.exchange(&token).await.unwrap().unwrap();
+    let left = lasts(&workload).unwrap();
+    assert!((250..=300).contains(&left), "{left}");
+
+    let mut config = identity(&env.issuing, env.exchange_addr).unwrap();
+    config.issuers[0].login = true;
+    env.exchange.reload(Some(config.clone())).await.unwrap();
+    let person = env.exchange(&token).await.unwrap().unwrap();
+    let left = lasts(&person).unwrap();
+    assert!((7100..=7200).contains(&left), "{left}");
+
+    config.issuers[0].lifetime = Some(Duration::from_secs(1800));
+    env.exchange.reload(Some(config)).await.unwrap();
+    let person = env.exchange(&token).await.unwrap().unwrap();
+    let left = lasts(&person).unwrap();
+    assert!((1700..=1800).contains(&left), "{left}");
+    // An expired token is still refused: only its use is checked, not the
+    // certificate's end.
+    let expired = env
+        .issuing
+        .token(&json!({"repository_owner": "acme", "iat": now - 400, "exp": now - 100}))
+        .unwrap();
+    let refused = env.exchange(&expired).await.unwrap().unwrap_err();
+    assert_eq!(refused.code(), Code::Unauthenticated, "{refused:?}");
+    env.destroy().await.unwrap();
+}
+
+/// A person's groups pick their identity: the first mapping whose group
+/// they're in, with their own name below it, so every audit entry names
+/// the person.
+#[tokio::test]
+async fn a_group_maps_a_person_to_an_identity_of_their_own() {
+    let env = Env::start().await.unwrap();
+    let mut config = identity(&env.issuing, env.exchange_addr).unwrap();
+    config.issuers[0].login = true;
+    config.issuers[0].mappings = vec![
+        Mapping {
+            template: Template::parse("ci/admins/{preferred_username}", "ci").unwrap(),
+            require: vec![("groups".to_owned(), vec!["ferritor-admins".to_owned()])],
+        },
+        Mapping {
+            template: Template::parse("ci/readers/{preferred_username}", "ci").unwrap(),
+            require: vec![("groups".to_owned(), vec!["ferritor-readers".to_owned()])],
+        },
+    ];
+    env.exchange.reload(Some(config)).await.unwrap();
+    let person = |name: &str, groups: &[&str]| {
+        env.issuing
+            .token(&json!({"preferred_username": name, "groups": groups}))
+            .unwrap()
+    };
+    let alice = person("alice", &["staff", "ferritor-admins"]);
+    let alice = env.exchange(&alice).await.unwrap().unwrap();
+    assert_eq!(alice.identity, "ci/admins/alice");
+    let bob = person("bob", &["ferritor-readers"]);
+    assert_eq!(
+        env.exchange(&bob).await.unwrap().unwrap().identity,
+        "ci/readers/bob"
+    );
+    let eve = person("eve", &["staff"]);
+    let refused = env.exchange(&eve).await.unwrap().unwrap_err();
+    assert_eq!(refused.code(), Code::Unauthenticated, "{refused:?}");
+    let issued = env.entries("exchange", 1).await.unwrap();
+    let first = issued
+        .iter()
+        .find(|e| e["identity"] == "ci/admins/alice")
+        .unwrap();
+    assert_eq!(first["claims"]["groups"], "ferritor-admins");
+    assert_eq!(first["claims"]["preferred_username"], "alice");
+    env.destroy().await.unwrap();
+}
+
+/// A person cut off (`[[identity.revoke]]`, or their issuer's
+/// `not_before`) can't sign in again with a token from before the cutoff,
+/// whose groups may be the ones they've since lost: a `login` issuer's
+/// token is refused by its `iat`. One issued after works; a workload's
+/// issuer still exchanges (its cutoff refuses the old certificates).
+#[tokio::test]
+async fn a_cutoff_refuses_a_persons_earlier_token() {
+    let env = Env::start().await.unwrap();
+    let now = OffsetDateTime::now_utc().unix_timestamp();
+    let before = env
+        .issuing
+        .token(&json!({"repository_owner": "acme", "iat": now - 120}))
+        .unwrap();
+    let after = env
+        .issuing
+        .token(&json!({"repository_owner": "acme", "iat": now}))
+        .unwrap();
+    let mut config = identity(&env.issuing, env.exchange_addr).unwrap();
+    config.revoked = vec![(SecretPath::parse("ci/acme/deploy").unwrap(), now - 60)];
+    env.exchange.reload(Some(config.clone())).await.unwrap();
+    assert!(env.exchange(&before).await.unwrap().is_ok(), "a workload");
+
+    config.issuers[0].login = true;
+    env.exchange.reload(Some(config.clone())).await.unwrap();
+    let refused = env.exchange(&before).await.unwrap().unwrap_err();
+    assert_eq!(refused.code(), Code::Unauthenticated, "{refused:?}");
+    assert!(refused.message().contains("cutoff"), "{refused:?}");
+    assert_eq!(
+        env.exchange(&after).await.unwrap().unwrap().identity,
+        "ci/acme/deploy"
+    );
+
+    // The issuer's own cutoff, the same way.
+    config.revoked.clear();
+    config.issuers[0].not_before = Some(now - 60);
+    env.exchange.reload(Some(config)).await.unwrap();
+    assert!(env.exchange(&before).await.unwrap().is_err());
+    assert!(env.exchange(&after).await.unwrap().is_ok());
+    // Three issued, two refused (queued, so waited for).
+    let refusals = env.entries("exchange", 5).await.unwrap();
+    assert!(
+        refusals.iter().any(|e| e["outcome"] == "refused"
+            && e["reason"].as_str().is_some_and(|r| r.contains("cutoff"))),
+        "{refusals:?}"
     );
     env.destroy().await.unwrap();
 }

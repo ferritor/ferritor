@@ -28,7 +28,7 @@ use std::sync::Arc;
 use ferritor_core::crypto::{CryptoError, PolicyKey};
 use ferritor_core::path::SecretPath;
 use ferritor_core::policy::{
-    self, MAX_APPLY, MAX_STORED, Policy, PolicyError, PolicySpec, Scope, SetEntry,
+    self, IdentityPattern, MAX_APPLY, MAX_STORED, Policy, PolicyError, PolicySpec, Scope, SetEntry,
 };
 use ferritor_keystore::{KeystoreError, NewPolicy, PolicyChanges};
 use serde_json::json;
@@ -381,6 +381,16 @@ enum WriteResult {
 pub struct Policies {
     seal: Arc<Seal>,
     gate: Arc<Gate>,
+}
+
+/// Whether a rule naming `rule` (an identity or a pattern) is one a filter
+/// for `wanted` keeps: the same text (a pattern finds itself), or a pattern
+/// that names the identity `wanted` (`sso/admins/*` for `sso/admins/alice`).
+fn names(rule: &str, wanted: &str) -> bool {
+    rule == wanted
+        || SecretPath::parse(wanted).is_ok_and(|identity| {
+            IdentityPattern::parse(rule).is_ok_and(|pattern| pattern.matches(&identity))
+        })
 }
 
 /// Whether a verified stored policy grants exactly what `policy` does.
@@ -890,7 +900,7 @@ impl Policies {
             PolicyView::Sealed => StoredState::Sealed,
             PolicyView::Unverified(_) => StoredState::Unverified,
         };
-        entries.retain(|entry| identity.is_none_or(|wanted| entry.identity == wanted));
+        entries.retain(|entry| identity.is_none_or(|wanted| names(&entry.identity, wanted)));
         entries.sort_by(|a, b| a.name.cmp(&b.name));
         let mut page: Vec<Entry> = entries
             .into_iter()
@@ -989,12 +999,11 @@ impl Policies {
         page_token: &str,
     ) -> Result<Review> {
         self.authorize(caller).await?;
-        let identity = filter
-            .identity
-            .filter(|i| !i.is_empty())
-            .map(SecretPath::parse)
-            .transpose()
-            .map_err(|e| PoliciesError::Request(format!("identity: {e}")))?;
+        let identity = filter.identity.filter(|i| !i.is_empty());
+        if let Some(identity) = identity {
+            IdentityPattern::parse(identity)
+                .map_err(|e| PoliciesError::Request(format!("identity: {e}")))?;
+        }
         let path = filter
             .path
             .filter(|p| !p.is_empty())
@@ -1058,11 +1067,7 @@ impl Policies {
         {
             return Err(PoliciesError::ReviewChanged);
         }
-        entries.retain(|entry| {
-            identity
-                .as_ref()
-                .is_none_or(|wanted| entry.identity == wanted.as_str())
-        });
+        entries.retain(|entry| identity.is_none_or(|wanted| names(&entry.identity, wanted)));
         entries.sort_by(|a, b| a.name.cmp(&b.name));
         let mut grants = Vec::new();
         let mut next_page_token = String::new();
@@ -1259,6 +1264,19 @@ fn decode_token(token: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A filter for an identity keeps the rules naming it, patterns that
+    /// cover it included; a filter for a pattern keeps that pattern.
+    #[test]
+    fn a_filter_finds_the_patterns_naming_an_identity() {
+        assert!(names("sso/admins/alice", "sso/admins/alice"));
+        assert!(names("sso/admins/*", "sso/admins/alice"));
+        assert!(names("sso/*", "sso/admins/alice"));
+        assert!(names("sso/admins/*", "sso/admins/*"));
+        assert!(!names("sso/admins/*", "sso/admins"));
+        assert!(!names("sso/admins/alice", "sso/admins/*"));
+        assert!(!names("sso/readers/*", "sso/admins/alice"));
+    }
 
     /// A config rule naming an action or a path twice is one grant each, in
     /// the rule's order; an admin action is the server's, whatever paths.

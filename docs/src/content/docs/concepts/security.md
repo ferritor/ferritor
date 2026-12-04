@@ -48,6 +48,7 @@ accordingly.
 | The server host (root, or the server's user) | the process's memory; `ferritor.toml` with both database URLs and their passwords (write access to both databases); the server's TLS key; the audit signing key | **everything**: see "What it doesn't defend against" |
 | The client CA's key holder | the ability to mint any `ferritor://<name>` | **everything**: an identity named in an admin config rule is an admin |
 | A trusted token issuer (`[[identity.issuer]]`), and whoever can make it sign a token with ferritor's audience (a cluster's admins create service accounts; a CI repository's maintainers run workflows) | certificates for the identities its mappings allow ([workload identity](/guides/workload-identity)) | what stored policies grant identities under its name, nothing more: never an admin, an operator's name or another issuer's |
+| A `login` issuer (an organization's identity provider, [operator sign-in](/guides/sso-login)), its admins, and whoever can change a person's groups there | certificates for the people its mappings allow, two hours at a time | what config rules and stored policies grant identities under its name, **admin actions included**: as much as the client CA's key holder for the operators it maps |
 | A threshold of share holders | the root key, together | every secret, given the databases |
 | Operators, one at a time | one share; their admin identity's actions | what their config rules grant; a share alone reveals nothing |
 | Holders of `policy` | the stored policies | any secret action for **any identity, their own included**: in effect, reading every secret (never an admin action) |
@@ -218,6 +219,21 @@ a certificate until its `exp`, and the certificate for its lifetime after
 that: cut either off with a cutoff ([revoking](/guides/workload-identity#revoking)).
 Grant issuers' identities what their workloads need, under narrow
 prefixes.
+
+**A `login` issuer** (operators signing in with SSO): the one issuer
+config rules may name, so whoever can sign its tokens, or decide its
+mappings' claims, is an operator: the identity provider's admins, whoever
+can add a person to a group a mapping requires, and whoever controls its
+keys as above. That's the trade for no long-lived operator keys; keep
+admin groups small, the provider's own sign-in strong (multi-factor),
+and its keys from `jwks_url` over a CA you trust. Its certificates
+outlive the ID token (two hours by default, `lifetime_secs`): a person
+removed at the provider keeps theirs until it expires, unless cut off
+with `[[identity.revoke]]` (SIGHUP), which applies to open connections at
+once and refuses their ID tokens issued before it, so an unexpired one
+can't sign them in again. Each person signs in as themselves
+(`sso/admins/alice`), so the audit log names who did what, as long as the
+mapping uses a claim the provider never reassigns.
 
 **A threshold of share holders acting together**, with the databases: that
 is the root key, by design.
@@ -464,7 +480,9 @@ What a deployment must get right for the above to hold
 - with `[identity]`: issuers whose tokens only the workloads they name can
   get, mappings from claims those workloads can't choose, their keys from a
   source only the issuer controls, and their identities granted no more
-  than the workloads need;
+  than the workloads need; a `login` issuer only for an identity provider
+  you'd trust with the operators, its admin groups small, its sign-in
+  multi-factor;
 - the audit signing key readable by the server's user only, and the audit
   log shipped off the host as it's written, then verified;
 - config rules for operators only, applications' grants in stored policies

@@ -204,9 +204,12 @@ jobs:
           docker build -q --target agent .
           docker build -q --target cli .
 
-  # The CLI for macOS and Windows, as a release builds it (release-plz.yml's
+  # The CLI for Windows, as a release builds it (release-plz.yml's
   # `cli-archives`): cross-built with cargo-zigbuild, so code that only
   # compiles on Unix fails here, not at a release. Zig pinned and checked.
+  # The agent's macOS lint too (a check, nothing linked). The macOS CLI is
+  # `cli-macos`'s: it links Apple's frameworks, which a cross-build can't.
+  # Its name is a required check's (the ruleset on `main`): keep it.
   cli-cross:
     name: CLI and agent for macOS and Windows (cross-built)
     if: github.event_name != 'schedule'
@@ -239,14 +242,10 @@ jobs:
       # lint can fire only where a cfg is (a Unix-only import unused on
       # Windows). The library and binary only: the tests run the server,
       # which is Unix-only.
-      - name: Clippy and build, each target
+      - name: The CLI for Windows, clippy and build
         run: |
-          for triple in aarch64-apple-darwin x86_64-apple-darwin x86_64-pc-windows-gnu; do
-            echo "::group::$triple"
-            cargo-zigbuild clippy -p ferritor-cli --lib --bins --locked --target "$triple" -- -D warnings
-            cargo zigbuild --release --locked -p ferritor-cli --target "$triple"
-            echo "::endgroup::"
-          done
+          cargo-zigbuild clippy -p ferritor-cli --lib --bins --locked --target x86_64-pc-windows-gnu -- -D warnings
+          cargo zigbuild --release --locked -p ferritor-cli --target x86_64-pc-windows-gnu
       # The agent isn't released for macOS, but its Unix code builds there
       # (a libc type differs: statfs's f_type is u32), so it's linted.
       - name: The agent for macOS, clippy
@@ -276,6 +275,40 @@ jobs:
           path: ${{ runner.temp }}/windows-tests
           if-no-files-found: error
           retention-days: 1
+
+  # The CLI for macOS, as a release builds it (release-plz.yml's
+  # `cli-macos`): on macOS with Apple's SDK, both architectures from one
+  # Apple silicon runner, for macOS 11 and later. Clippy for each, the
+  # library and binary only (the tests run the server, which is
+  # Linux-only), then a release build, and the Apple silicon one run.
+  cli-macos:
+    name: CLI for macOS
+    if: github.event_name != 'schedule'
+    runs-on: macos-15
+    timeout-minutes: 45
+    env:
+      SQLX_OFFLINE: "true"
+      MACOSX_DEPLOYMENT_TARGET: "11.0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install protoc
+        run: brew install protobuf
+      - uses: dtolnay/rust-toolchain@9522411a9bce8484da960823fc2f46e52f981f71 # 1.100.0
+        with:
+          targets: aarch64-apple-darwin, x86_64-apple-darwin
+          components: clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Clippy and build, each target
+        run: |
+          for triple in aarch64-apple-darwin x86_64-apple-darwin; do
+            echo "::group::$triple"
+            cargo clippy -p ferritor-cli --lib --bins --locked --target "$triple" -- -D warnings
+            cargo build --release --locked -p ferritor-cli --target "$triple"
+            echo "::endgroup::"
+          done
+          target/aarch64-apple-darwin/release/ferritor --version
 
   # The agent's tests on Windows, as cross-built by `cli-cross`: the
   # output directory's links, access lists and held-open files, the

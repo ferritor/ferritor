@@ -1797,7 +1797,7 @@ impl pb::identity_service_server::IdentityService for Identity {
                 identity: issued.identity,
                 not_after_unix: issued.not_after.unix_timestamp(),
             })),
-            Err(e @ (E::Token(_) | E::Map(_))) => Err(with_reason(
+            Err(e @ (E::Token(_) | E::Map(_) | E::Cutoff)) => Err(with_reason(
                 Code::Unauthenticated,
                 error_chain(&e),
                 reason::TOKEN_REFUSED,

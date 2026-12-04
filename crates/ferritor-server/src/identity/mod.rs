@@ -24,6 +24,8 @@ use mapping::Mapping;
 /// The longest an issued certificate may live, and the default.
 pub const MAX_LIFETIME: Duration = Duration::from_secs(86_400);
 pub const DEFAULT_LIFETIME: Duration = Duration::from_secs(3600);
+/// A `login` issuer's default: a working session for a person.
+pub const DEFAULT_LOGIN_LIFETIME: Duration = Duration::from_secs(7200);
 /// The shortest: a certificate is renewed at two thirds of its life, and
 /// each renewal is an audited exchange.
 pub const MIN_LIFETIME: Duration = Duration::from_secs(60);
@@ -62,10 +64,27 @@ pub struct Issuer {
     pub max_token_age: Duration,
     /// Exchanges per identity at once, refilled at one a second.
     pub exchange_burst: NonZeroU32,
+    /// People, not workloads: config rules may name its identities, and its
+    /// certificates outlive the token (an ID token lives minutes).
+    pub login: bool,
+    /// Its own lifetime, if set (else [`Issuer::lifetime`]'s default).
+    pub lifetime: Option<Duration>,
     pub jwks: JwksSource,
     pub mappings: Vec<Mapping>,
     /// Its certificates issued before this (unix seconds) are refused.
     pub not_before: Option<i64>,
+}
+
+impl Issuer {
+    /// How long its certificates live: its own `lifetime_secs`, else
+    /// [`DEFAULT_LOGIN_LIFETIME`] for a `login` issuer, else `[identity]`'s.
+    pub fn lifetime(&self, identity: Duration) -> Duration {
+        match (self.lifetime, self.login) {
+            (Some(own), _) => own,
+            (None, true) => DEFAULT_LOGIN_LIFETIME,
+            (None, false) => identity,
+        }
+    }
 }
 
 /// `[identity]`, checked: where the exchange listens, how long issued

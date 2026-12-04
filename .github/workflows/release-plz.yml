@@ -276,14 +276,13 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
-  # The CLI for macOS (Apple silicon and Intel) and Windows (x86_64), and
-  # the agent for Windows, cross-built on Linux with cargo-zigbuild (Zig as the C compiler and linker,
-  # without Apple's or Microsoft's SDKs; the macOS binaries ad-hoc signed by
-  # Zig's linker, which Apple silicon requires), as CI's `cli-cross` builds
-  # them. One archive per platform, the CLI alone: the Linux archives
-  # (`images`) carry it with the other binaries.
+  # The CLI for Windows (x86_64), and the agent for Windows, cross-built on
+  # Linux with cargo-zigbuild (Zig as the C compiler and linker, without
+  # Microsoft's SDK), as CI's `cli-cross` builds them. One archive per
+  # platform, the CLI alone: the Linux archives (`images`) carry it with the
+  # other binaries. macOS's are `cli-macos`'s.
   cli-archives:
-    name: CLI archives (macOS, Windows), the Windows agent
+    name: CLI archive (Windows), the Windows agent
     needs: release
     if: needs.release.outputs.version != ''
     runs-on: ubuntu-24.04
@@ -303,7 +302,7 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends protobuf-compiler zip
       - uses: dtolnay/rust-toolchain@9522411a9bce8484da960823fc2f46e52f981f71 # 1.100.0
         with:
-          targets: aarch64-apple-darwin, x86_64-apple-darwin, x86_64-pc-windows-gnu
+          targets: x86_64-pc-windows-gnu
       - name: Install Zig and cargo-zigbuild
         run: |
           curl -fsSL -o "$RUNNER_TEMP/zig.tar.xz" "https://ziglang.org/download/$ZIG_VERSION/zig-x86_64-linux-$ZIG_VERSION.tar.xz"
@@ -311,39 +310,24 @@ jobs:
           tar -C "$RUNNER_TEMP" -xJf "$RUNNER_TEMP/zig.tar.xz"
           echo "$RUNNER_TEMP/zig-x86_64-linux-$ZIG_VERSION" >>"$GITHUB_PATH"
           cargo install cargo-zigbuild --locked --version "$CARGO_ZIGBUILD_VERSION"
-      - name: Build, and archive each platform's
+      - name: Build, and archive
         env:
           VERSION: ${{ needs.release.outputs.version }}
         run: |
           mkdir -p "$RUNNER_TEMP/assets"
           mtime=$(git log -1 --format=%ct)
-          for triple in aarch64-apple-darwin x86_64-apple-darwin x86_64-pc-windows-gnu; do
-            cargo zigbuild --release --locked -p ferritor-cli --target "$triple"
-            name="ferritor-cli-$VERSION-$triple"
-            mkdir "$RUNNER_TEMP/$name"
-            case "$triple" in
-              *-windows-*) cp "target/$triple/release/ferritor.exe" "$RUNNER_TEMP/$name/" ;;
-              *) cp "target/$triple/release/ferritor" "$RUNNER_TEMP/$name/" ;;
-            esac
-            cp LICENSE-MIT LICENSE-APACHE THIRD-PARTY-LICENSES.txt "$RUNNER_TEMP/$name/"
-            chmod 0755 "$RUNNER_TEMP/$name"
-            # Reproducible, as the Linux archives: entries sorted, the
-            # commit's time, no owner names. Windows gets a zip (Explorer
-            # opens it), macOS a tar.gz.
-            case "$triple" in
-              *-windows-*)
-                find "$RUNNER_TEMP/$name" -exec touch -h -d "@$mtime" {} +
-                (cd "$RUNNER_TEMP" && find "$name" | LC_ALL=C sort | TZ=UTC zip -X -q -9 -@ "$RUNNER_TEMP/assets/$name.zip")
-                unzip -l "$RUNNER_TEMP/assets/$name.zip"
-                ;;
-              *)
-                tar -C "$RUNNER_TEMP" --sort=name --mtime="@$mtime" \
-                  --owner=0 --group=0 --numeric-owner -cf - "$name" \
-                  | gzip -n -9 >"$RUNNER_TEMP/assets/$name.tar.gz"
-                tar -tzvf "$RUNNER_TEMP/assets/$name.tar.gz"
-                ;;
-            esac
-          done
+          triple=x86_64-pc-windows-gnu
+          cargo zigbuild --release --locked -p ferritor-cli --target "$triple"
+          name="ferritor-cli-$VERSION-$triple"
+          mkdir "$RUNNER_TEMP/$name"
+          cp "target/$triple/release/ferritor.exe" LICENSE-MIT LICENSE-APACHE \
+            THIRD-PARTY-LICENSES.txt "$RUNNER_TEMP/$name/"
+          chmod 0755 "$RUNNER_TEMP/$name"
+          # Reproducible, as the Linux archives: entries sorted, the
+          # commit's time, no owner names. A zip: Explorer opens it.
+          find "$RUNNER_TEMP/$name" -exec touch -h -d "@$mtime" {} +
+          (cd "$RUNNER_TEMP" && find "$name" | LC_ALL=C sort | TZ=UTC zip -X -q -9 -@ "$RUNNER_TEMP/assets/$name.zip")
+          unzip -l "$RUNNER_TEMP/assets/$name.zip"
           # The agent for Windows: its own zip, packed the same way (the
           # Linux archives carry the Linux agent).
           triple=x86_64-pc-windows-gnu
@@ -359,6 +343,61 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: assets-cli
+          path: ${{ runner.temp }}/assets
+          if-no-files-found: error
+          retention-days: 1
+
+  # The CLI for macOS (Apple silicon and Intel), built on macOS with Apple's
+  # SDK: its dependencies link Apple's frameworks (CoreFoundation, through
+  # openidconnect's chrono), which a cross-build on Linux can't. Both from
+  # one Apple silicon runner, Intel's through the SDK, each ad-hoc signed by
+  # Apple's linker (Apple silicon requires it), for macOS 11 and later. As
+  # CI's `cli-macos` builds them.
+  cli-macos:
+    name: CLI archives (macOS)
+    needs: release
+    if: needs.release.outputs.version != ''
+    runs-on: macos-15
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "11.0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.workflow_run.head_sha }}
+          persist-credentials: false
+      # protoc for the build; GNU tar for archives packed exactly as the
+      # Linux ones (macOS's own tar has no --sort or --mtime).
+      - name: Install protoc and GNU tar
+        run: brew install protobuf gnu-tar
+      - uses: dtolnay/rust-toolchain@9522411a9bce8484da960823fc2f46e52f981f71 # 1.100.0
+        with:
+          targets: aarch64-apple-darwin, x86_64-apple-darwin
+      - name: Build, and archive each platform's
+        env:
+          VERSION: ${{ needs.release.outputs.version }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/assets"
+          mtime=$(git log -1 --format=%ct)
+          for triple in aarch64-apple-darwin x86_64-apple-darwin; do
+            cargo build --release --locked -p ferritor-cli --target "$triple"
+            name="ferritor-cli-$VERSION-$triple"
+            mkdir "$RUNNER_TEMP/$name"
+            cp "target/$triple/release/ferritor" LICENSE-MIT LICENSE-APACHE \
+              THIRD-PARTY-LICENSES.txt "$RUNNER_TEMP/$name/"
+            chmod 0755 "$RUNNER_TEMP/$name"
+            # Reproducible, as the Linux archives: entries sorted, the
+            # commit's time, no owner names.
+            gtar -C "$RUNNER_TEMP" --sort=name --mtime="@$mtime" \
+              --owner=0 --group=0 --numeric-owner -cf - "$name" \
+              | gzip -n -9 >"$RUNNER_TEMP/assets/$name.tar.gz"
+            gtar -tzvf "$RUNNER_TEMP/assets/$name.tar.gz"
+          done
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: assets-cli-macos
           path: ${{ runner.temp }}/assets
           if-no-files-found: error
           retention-days: 1
@@ -432,7 +471,7 @@ jobs:
   # release stays a draft, and re-running this job completes it.
   release-assets:
     name: release assets, publish
-    needs: [release, images, image-tags, cli-archives]
+    needs: [release, images, image-tags, cli-archives, cli-macos]
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:

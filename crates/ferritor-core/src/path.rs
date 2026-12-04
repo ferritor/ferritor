@@ -76,6 +76,14 @@ impl SecretPath {
             .is_some_and(|rest| rest.starts_with('/'))
     }
 
+    /// Every path `self` [`is_under`](Self::is_under), nearest first:
+    /// `a/b/c` gives `a/b`, then `a`.
+    pub fn ancestors(&self) -> impl Iterator<Item = SecretPath> + '_ {
+        self.0
+            .rmatch_indices('/')
+            .map(|(at, _)| SecretPath(self.0[..at].to_owned()))
+    }
+
     /// Half-open byte range `[lo, hi)` holding exactly the paths [`is_under`]
     /// `self`: `self/` up to `self0`, `0` being the byte after `/`. For
     /// listing with `path >= lo AND path < hi`, which uses the index on
@@ -153,6 +161,19 @@ mod tests {
     use proptest::prelude::*;
 
     use super::*;
+
+    /// Exactly the paths `is_under` holds for, nearest first.
+    #[test]
+    fn ancestors_are_what_a_path_is_under() {
+        let path = SecretPath::parse("a/b.c/d").unwrap();
+        let ancestors: Vec<SecretPath> = path.ancestors().collect();
+        assert_eq!(
+            ancestors.iter().map(SecretPath::as_str).collect::<Vec<_>>(),
+            ["a/b.c", "a"]
+        );
+        assert!(ancestors.iter().all(|a| path.is_under(a)));
+        assert_eq!(SecretPath::parse("solo").unwrap().ancestors().count(), 0);
+    }
 
     #[test]
     fn a_namespace_is_the_first_segment_and_one_segment() {

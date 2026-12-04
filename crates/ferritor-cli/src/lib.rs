@@ -4,6 +4,7 @@
 
 pub mod cli;
 mod input;
+mod oidc;
 mod policy;
 mod report;
 mod run;

@@ -85,6 +85,7 @@ export default defineConfig({
 						{ label: 'Policy', slug: 'guides/policy' },
 						{ label: 'TLS and identity', slug: 'guides/tls' },
 						{ label: 'Workload identity', slug: 'guides/workload-identity' },
+						{ label: 'Operator sign-in (SSO)', slug: 'guides/sso-login' },
 						{
 							label: 'Linux',
 							items: [

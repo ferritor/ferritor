@@ -6,7 +6,9 @@
 
 use arbitrary::Arbitrary;
 use ferritor_core::path::SecretPath;
-use ferritor_core::policy::{MAX_DESCRIPTION, MAX_PATHS, PolicySpec, Scope, SecretAction};
+use ferritor_core::policy::{
+    IdentityPattern, MAX_DESCRIPTION, MAX_PATHS, PolicySpec, Scope, SecretAction,
+};
 use libfuzzer_sys::fuzz_target;
 use serde::Deserialize;
 
@@ -77,7 +79,15 @@ fn check(spec: &PolicySpec) {
     let Ok(policy) = spec.validate() else {
         return;
     };
-    assert!(SecretPath::parse(&spec.name).is_ok() && SecretPath::parse(&spec.identity).is_ok());
+    assert!(SecretPath::parse(&spec.name).is_ok());
+    // An identity, or `<prefix>/*`: written back exactly as given, and a
+    // pattern never names its own prefix.
+    let identity = IdentityPattern::parse(&spec.identity).unwrap();
+    assert_eq!(identity.to_string(), spec.identity);
+    assert_eq!(policy.identity, identity);
+    if let IdentityPattern::Below(prefix) = &identity {
+        assert!(!identity.matches(prefix));
+    }
     assert!(!spec.actions.is_empty());
     assert!(spec.paths.len() <= MAX_PATHS);
     assert_ne!(spec.all_paths, !spec.paths.is_empty());
