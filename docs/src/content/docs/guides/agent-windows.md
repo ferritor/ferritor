@@ -65,8 +65,10 @@ read the files under it.
 
 ## Getting it
 
-Each release has `ferritor-agent-<version>-x86_64-pc-windows-gnu.zip`
-(the agent alone, x86_64), verified like the CLI's archives
+Each release has `ferritor-agent-<version>-x86_64-pc-windows-msvc.zip`
+(the agent alone, x86_64; releases up to 1.2.0:
+`…-x86_64-pc-windows-gnu.zip`), with nothing else to install (the C
+runtime is linked in), verified like the CLI's archives
 ([production](/getting-started/production#1-the-binaries)). It isn't signed by a
 publisher, so SmartScreen asks first for a browser's download; on Windows
 Server there's nothing else in the way.

@@ -204,85 +204,15 @@ jobs:
           docker build -q --target agent .
           docker build -q --target cli .
 
-  # The CLI for Windows, as a release builds it (release-plz.yml's
-  # `cli-archives`): cross-built with cargo-zigbuild, so code that only
-  # compiles on Unix fails here, not at a release. Zig pinned and checked.
-  # The agent's macOS lint too (a check, nothing linked). The macOS CLI is
-  # `cli-macos`'s: it links Apple's frameworks, which a cross-build can't.
-  # Its name is a required check's (the ruleset on `main`): keep it.
-  cli-cross:
-    name: CLI and agent for macOS and Windows (cross-built)
-    if: github.event_name != 'schedule'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 45
-    env:
-      SQLX_OFFLINE: "true"
-      ZIG_VERSION: "0.17.1"
-      ZIG_SHA256: 3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a
-      CARGO_ZIGBUILD_VERSION: "0.24.1"
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Install protoc
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends protobuf-compiler
-      - uses: dtolnay/rust-toolchain@9522411a9bce8484da960823fc2f46e52f981f71 # 1.100.0
-        with:
-          targets: aarch64-apple-darwin, x86_64-apple-darwin, x86_64-pc-windows-gnu
-          components: clippy
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - name: Install Zig and cargo-zigbuild
-        run: |
-          curl -fsSL -o "$RUNNER_TEMP/zig.tar.xz" "https://ziglang.org/download/$ZIG_VERSION/zig-x86_64-linux-$ZIG_VERSION.tar.xz"
-          echo "$ZIG_SHA256  $RUNNER_TEMP/zig.tar.xz" | sha256sum -c -
-          tar -C "$RUNNER_TEMP" -xJf "$RUNNER_TEMP/zig.tar.xz"
-          echo "$RUNNER_TEMP/zig-x86_64-linux-$ZIG_VERSION" >>"$GITHUB_PATH"
-          cargo install cargo-zigbuild --locked --version "$CARGO_ZIGBUILD_VERSION"
-      # Clippy too, through cargo-zigbuild (ring compiles C for the target): a
-      # lint can fire only where a cfg is (a Unix-only import unused on
-      # Windows). The library and binary only: the tests run the server,
-      # which is Unix-only.
-      - name: The CLI for Windows, clippy and build
-        run: |
-          cargo-zigbuild clippy -p ferritor-cli --lib --bins --locked --target x86_64-pc-windows-gnu -- -D warnings
-          cargo zigbuild --release --locked -p ferritor-cli --target x86_64-pc-windows-gnu
-      # The agent isn't released for macOS, but its Unix code builds there
-      # (a libc type differs: statfs's f_type is u32), so it's linted.
-      - name: The agent for macOS, clippy
-        run: |
-          for triple in aarch64-apple-darwin x86_64-apple-darwin; do
-            cargo-zigbuild clippy -p ferritor-agent --all-targets --locked --target "$triple" -- -D warnings
-          done
-      # The agent on Windows, as a release builds it: clippy on every target
-      # (the files' tests have Windows cases of their own), then its tests
-      # and ferritor-winsec's built for Windows here, with the release's
-      # toolchain, and run by `agent-windows` on a Windows runner. The tests
-      # that run a server are Unix-only (`cfg(unix)`): they build empty.
-      - name: The agent for Windows, clippy and its tests
-        run: |
-          cargo-zigbuild clippy -p ferritor-agent -p ferritor-winsec --all-targets --locked \
-            --target x86_64-pc-windows-gnu -- -D warnings
-          mkdir -p "$RUNNER_TEMP/windows-tests"
-          cargo zigbuild --release --tests --locked -p ferritor-agent -p ferritor-winsec \
-            --target x86_64-pc-windows-gnu --message-format=json \
-            | jq -r 'select(.reason == "compiler-artifact" and .profile.test and .executable != null)
-                     | "\(.target.name) \(.executable)"' \
-            | while read -r name exe; do cp "$exe" "$RUNNER_TEMP/windows-tests/$name.exe"; done
-          ls -l "$RUNNER_TEMP/windows-tests"
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: windows-tests
-          path: ${{ runner.temp }}/windows-tests
-          if-no-files-found: error
-          retention-days: 1
-
   # The CLI for macOS, as a release builds it (release-plz.yml's
   # `cli-macos`): on macOS with Apple's SDK, both architectures from one
   # Apple silicon runner, for macOS 11 and later. Clippy for each, the
   # library and binary only (the tests run the server, which is
-  # Linux-only), then a release build, and the Apple silicon one run.
+  # Linux-only), then a release build, and the Apple silicon one run. The
+  # agent isn't released for macOS, but its Unix code builds there (a libc
+  # type differs: statfs's f_type is u32), so it's linted for both too.
   cli-macos:
-    name: CLI for macOS
+    name: CLI and agent for macOS
     if: github.event_name != 'schedule'
     runs-on: macos-15
     timeout-minutes: 45
@@ -300,44 +230,77 @@ jobs:
           targets: aarch64-apple-darwin, x86_64-apple-darwin
           components: clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - name: Clippy and build, each target
+      - name: Clippy and build, each target; the agent's clippy
         run: |
           for triple in aarch64-apple-darwin x86_64-apple-darwin; do
             echo "::group::$triple"
             cargo clippy -p ferritor-cli --lib --bins --locked --target "$triple" -- -D warnings
             cargo build --release --locked -p ferritor-cli --target "$triple"
+            cargo clippy -p ferritor-agent --all-targets --locked --target "$triple" -- -D warnings
             echo "::endgroup::"
           done
           target/aarch64-apple-darwin/release/ferritor --version
 
-  # The agent's tests on Windows, as cross-built by `cli-cross`: the
-  # output directory's links, access lists and held-open files, the
-  # config's Windows refusals, ferritor-winsec's calls. The runner's user
-  # is an administrator, so it holds the link privilege.
-  agent-windows:
-    name: agent on Windows
+  # The CLI and the agent for Windows, as a release builds them
+  # (release-plz.yml's `windows-binaries`): natively, the msvc target with
+  # the C runtime linked in (`+crt-static`, .cargo/config.toml), so they
+  # need nothing but Windows. Clippy on the CLI's library and binary (its
+  # tests run the server, Unix-only) and on every target of the agent and
+  # ferritor-winsec, their tests (the runner's user is an administrator,
+  # holding the link privilege: the output directory's links, access lists
+  # and held-open files, the config's Windows refusals, ferritor-winsec's
+  # calls; the tests that run a server are `cfg(unix)` and build empty),
+  # then the release build, checked to import no C runtime DLL.
+  windows:
+    name: CLI and agent on Windows
     if: github.event_name != 'schedule'
-    needs: cli-cross
     runs-on: windows-2025
-    timeout-minutes: 15
+    timeout-minutes: 45
+    defaults:
+      run:
+        # bash, not pwsh: a failing command mid-step fails the step.
+        shell: bash
+    env:
+      SQLX_OFFLINE: "true"
+      PROTOC_VERSION: "36.2"
+      PROTOC_SHA256: f0c128dc0d8492eceece83bb459a4c0e316764b929ffbf1aa416357fd644edd3
     steps:
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          name: windows-tests
-          path: windows-tests
-      - name: Run each test program
+          persist-credentials: false
+      - name: Install protoc
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/protoc.zip" \
+            "https://github.com/protocolbuffers/protobuf/releases/download/v$PROTOC_VERSION/protoc-$PROTOC_VERSION-win64.zip"
+          echo "$PROTOC_SHA256  $RUNNER_TEMP/protoc.zip" | sha256sum -c -
+          unzip -q "$RUNNER_TEMP/protoc.zip" -d "$RUNNER_TEMP/protoc"
+          cygpath -w "$RUNNER_TEMP/protoc/bin" >>"$GITHUB_PATH"
+      - uses: dtolnay/rust-toolchain@9522411a9bce8484da960823fc2f46e52f981f71 # 1.100.0
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Clippy
+        run: |
+          cargo clippy -p ferritor-cli --lib --bins --locked -- -D warnings
+          cargo clippy -p ferritor-agent -p ferritor-winsec --all-targets --locked -- -D warnings
+      - name: Tests, the agent and ferritor-winsec
+        run: cargo test --locked -p ferritor-agent -p ferritor-winsec
+      - name: Release build
+        run: |
+          cargo build --release --locked -p ferritor-cli -p ferritor-agent
+          target/release/ferritor.exe --version
+          target/release/ferritor-agent.exe --version
+      # The archives must run on a Windows with no Visual C++ runtime.
+      - name: No C runtime DLL imported
         shell: pwsh
         run: |
-          $failed = @()
-          foreach ($exe in Get-ChildItem windows-tests -Filter *.exe) {
-            Write-Host "::group::$($exe.Name)"
-            & $exe.FullName
-            if ($LASTEXITCODE -ne 0) { $failed += $exe.Name }
-            Write-Host "::endgroup::"
-          }
-          if ($failed) {
-            Write-Host "::error::failed: $($failed -join ', ')"
-            exit 1
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath
+          $dumpbin = Get-ChildItem "$vs\VC\Tools\MSVC\*\bin\Hostx64\x64\dumpbin.exe" | Select-Object -First 1
+          foreach ($exe in 'ferritor.exe', 'ferritor-agent.exe') {
+            $imports = & $dumpbin.FullName /dependents "target\release\$exe" | Out-String
+            if ($LASTEXITCODE -ne 0) { throw "dumpbin $exe failed" }
+            if ($imports -match '(?i)vcruntime|msvcp|api-ms-win-crt') { throw "$exe imports the C runtime:`n$imports" }
+            "$exe imports no C runtime DLL"
           }
 
   fuzz:
