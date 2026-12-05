@@ -206,6 +206,9 @@ the pods' events and the logs:
 - sealed: a new pod waits, never `Running` with an empty volume, a running
   pod keeps its files, and the new pod starts once unsealed;
 - a revoked grant, the value kept (`onRevoked = "keep"`);
+- `secretObjects`: a file and a rendered `.dockerconfigjson` synced into
+  Secrets, a new version reaching them, both deleted with a pod of its
+  own, kept by a Deployment scaled to zero (owned by its ReplicaSet);
 - the exchange refusing a pod's default token and mapping a `ferritor` one.
 
 A run takes about ten minutes, mostly the refreshes it waits for.

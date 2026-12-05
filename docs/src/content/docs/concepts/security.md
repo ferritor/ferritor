@@ -363,8 +363,9 @@ Its socket is the boundary: whatever reaches it can mount any volume with
 any token it holds, so it's root's (`0600`, in the driver's provider
 directory) and no workload may mount that directory. The driver's sync
 into Kubernetes Secrets (`secretObjects`) copies values into etcd, outside
-ferritor's audit log; the provider can't see it, so keep it off by admission
-policy.
+ferritor's audit log; the provider can't see it, so keep it off unless
+something can read only a Secret object, and then allow it only in the
+classes that need it, by admission policy.
 
 **The audit log's limits.** A whole chain (one server run) removed from a
 file holding several can't be detected, and a cut at the end of the last,

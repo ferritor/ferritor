@@ -334,6 +334,106 @@ Logs go to stderr (`FERRITOR_CSI_PROVIDER_LOG`, an `EnvFilter`, default
 Like the server and the agent, it marks itself undumpable before reading
 anything.
 
+## Syncing to a Kubernetes Secret
+
+Some things read only a Kubernetes `Secret` object, never a file: the
+kubelet's `imagePullSecrets`, an Ingress controller's `kubernetes.io/tls`
+Secret, operators and charts that take a Secret's name. For those, the
+driver can copy files from a mounted volume into a Secret
+(`secretObjects`, the driver's [sync
+feature](https://secrets-store-csi-driver.sigs.k8s.io/topics/sync-as-kubernetes-secret.html)).
+It's the driver's, not the provider's: the provider never sees it, and
+ferritor needs nothing more for it. Use it only for such consumers: an
+application that reads files should mount the volume, and one that wants
+environment variables should get them from the [agent's
+`exec`](/guides/agent#environment-variables) (a Secret's value in `env` is read when the
+container starts, never again).
+
+**What it costs** (the reasons it's off unless needed):
+
+- The values land in etcd, readable by anyone who may read Secrets in the
+  namespace and by whatever reads etcd or its backups, outside ferritor's
+  audit log: the server records the pod's identity reading, never who read
+  the Secret after. Turn on [encryption at
+  rest](https://kubernetes.io/docs/tasks/administer-cluster/encrypt-data/)
+  for Secrets.
+- The driver's chart then gives the driver write access to Secrets in
+  every namespace (`syncSecret.enabled=true`).
+- Any `SecretProviderClass` in a namespace can sync, so allow
+  `secretObjects` only in the classes that need it, by admission policy (a
+  `ValidatingAdmissionPolicy`, Kyverno, Gatekeeper).
+
+**Turning it on**, in the driver's chart (with the [prerequisites'
+settings](#running-it)):
+
+```sh
+helm upgrade csi-secrets-store secrets-store-csi-driver/secrets-store-csi-driver \
+  --namespace kube-system --reuse-values \
+  --set syncSecret.enabled=true
+```
+
+**A class** names, for each Secret, the files and the keys they become
+(`objectName` is a file in the volume: an object's `file`, a template's,
+or a name below a `prefix`). A template renders formats a Secret type
+wants, such as a registry's `.dockerconfigjson` with the `json` filter:
+
+```yaml
+apiVersion: secrets-store.csi.x-k8s.io/v1
+kind: SecretProviderClass
+metadata:
+  name: registry
+  namespace: billing
+spec:
+  provider: ferritor
+  parameters:
+    objects: |
+      - path: billing/api/registry-password
+    templates: |
+      - file: dockerconfig.json
+        content: |
+          {"auths": {"registry.example": {"username": "api", "password": {{ secret billing/api/registry-password | json }}}}}
+  secretObjects:
+    - secretName: registry-pull
+      type: kubernetes.io/dockerconfigjson
+      data:
+        - {objectName: dockerconfig.json, key: .dockerconfigjson}
+    - secretName: registry-password
+      type: Opaque
+      data:
+        - {objectName: registry-password, key: password}
+```
+
+**How long it lives.** The driver creates the Secrets when a pod mounts
+the volume, and updates them at every refresh while one does (a new
+version arrives as in the volume, [above](#refreshing)). It makes each
+Secret owned by the pod's owner: a Deployment's ReplicaSets, a
+StatefulSet, a DaemonSet; for a pod of its own, the volume, which goes
+with the pod. So a Secret lives as long as an owner does, not its pods: a
+Deployment scaled to zero keeps it, with its last values and nothing
+refreshing them, as long as one of the ReplicaSets whose pods mounted the
+class is kept. A rollout while it has no pods makes a ReplicaSet that
+never mounts it, and once the older ones are pruned (past
+`revisionHistoryLimit`, 10 by default; at once with 0) the Secret is
+deleted with them if no other workload's pods mounted the class, the
+Deployment still there; the next mount creates it
+again. A Secret deleted while pods still mount the class is created again
+(the driver looks every five minutes).
+
+A Secret another workload depends on is best held by a small Deployment
+of its own (two replicas, a `pause` container) whose service account is
+the identity that reads, mounting the class and nothing else, and kept
+running: while its pods mount the class, the Secret stays and is
+refreshed. Its consumers reference the Secret by name; until
+its first mount, they wait as for any missing Secret. Give the class one
+service account: pods of two identities mounting it would write one
+Secret by turns.
+
+**Refusals** follow the volume: a first mount refused creates nothing
+(the pod waits). A grant revoked later doesn't take a value out of a
+Secret: the provider never touches Secrets. To remove one, delete the
+workload mounting the class (the Deployment, not only its pods), then the
+Secret if it's still there.
+
 ## Metrics
 
 `[metrics]` in the provider's config chooses how its metrics leave it, as
@@ -358,14 +458,14 @@ volumes), what to alert on, a `PodMonitor` and a Grafana dashboard:
   chart's, root's; the driver also looks in
   `/etc/kubernetes/secrets-store-csi-providers`); no workload may mount
   that directory.
-- **Don't sync to Kubernetes Secrets.** The driver can copy mounted files
-  into Kubernetes `Secret` objects (`secretObjects` in the
-  `SecretProviderClass`), which puts the values in etcd, readable by
-  anyone who may read Secrets in the namespace, outside ferritor's audit log.
-  A template's rendered file is no exception: it lands there like any
-  other. The provider can't see or stop it (the driver doesn't pass it
-  on), so don't enable it, and keep it out of `SecretProviderClass`es by
-  admission policy.
+- **Syncing to Kubernetes Secrets** (`secretObjects`) is off unless the
+  driver is installed with it, and should stay off unless something can
+  read only a Secret object: it copies the values into etcd, readable by
+  anyone who may read Secrets in the namespace, outside ferritor's audit
+  log, and the provider can't see or stop it (the driver doesn't pass it
+  on). A template's rendered file is no exception. Where it's on, allow it
+  only in the classes that need it, by admission policy
+  ([syncing](#syncing-to-a-kubernetes-secret)).
 - **The files in the pod** are what any file delivery gives: readable by
   whatever runs in the pod with the right user (the driver's `0644` by
   default: any user in the pod), in a tmpfs (memory; swap only if the node
@@ -381,7 +481,10 @@ non-root user at the driver's `0644`; a new version and a new secret
 arriving at a refresh; a denied path keeping its pod in
 `ContainerCreating`, the server asked once through the kubelet's retries;
 a sealed server leaving running pods' volumes as they were and new pods
-waiting, until unsealed; a grant revoked, the value kept (`keep`); a
+waiting, until unsealed; a grant revoked, the value kept (`keep`); a file
+and a rendered `.dockerconfigjson` synced into Secrets (`secretObjects`),
+a new version reaching them, both deleted with a pod of its own and kept
+by a Deployment scaled to zero; a
 provider restart, the volumes unchanged. It found the empty-volume
 masking above, the per-volume tokens, the refresh latency, and the
 chart's provider directory. The provider's own tests drive it over its

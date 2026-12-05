@@ -456,6 +456,10 @@ helm install csi-secrets-store secrets-store-csi-driver/secrets-store-csi-driver
   --set 'tokenRequests[0].audience=ferritor'
 ```
 
+Syncing files into Kubernetes Secrets (`syncSecret.enabled`) stays off:
+turn it on only for something that can read only a Secret object
+([CSI provider](/guides/csi#syncing-to-a-kubernetes-secret)).
+
 The provider, one per node, with the server's CA and addresses:
 
 ```sh
