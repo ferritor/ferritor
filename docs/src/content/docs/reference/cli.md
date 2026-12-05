@@ -25,7 +25,7 @@ from each say how they fit together.
 On macOS:
 
 ```sh
-version=1.2.0
+version=1.3.0
 f=ferritor-cli-$version-aarch64-apple-darwin.tar.gz   # Intel Macs: x86_64-apple-darwin
 for a in "$f" "$f.sigstore.json" SHA256SUMS; do
   curl -fsSLO "https://github.com/ferritor/ferritor/releases/download/v$version/$a"
@@ -44,9 +44,8 @@ installs under Program Files; without one, use a folder of your own, such
 as `$env:LOCALAPPDATA\Programs\ferritor`, in its place:
 
 ```powershell
-$version = "1.2.0"
-$target = "x86_64-pc-windows-gnu"   # releases after 1.2.0: x86_64-pc-windows-msvc
-$f = "ferritor-cli-$version-$target.zip"
+$version = "1.3.0"
+$f = "ferritor-cli-$version-x86_64-pc-windows-msvc.zip"   # up to 1.2.0: x86_64-pc-windows-gnu
 foreach ($a in $f, "$f.sigstore.json", "SHA256SUMS") {
   Invoke-WebRequest "https://github.com/ferritor/ferritor/releases/download/v$version/$a" -OutFile $a
 }
@@ -57,9 +56,9 @@ if ($LASTEXITCODE -ne 0) { throw "the signature doesn't verify" }
 $want = (Select-String -Path SHA256SUMS -SimpleMatch " $f").Line.Split(" ")[0]
 if ((Get-FileHash $f).Hash -ne $want) { throw "the checksum doesn't match" }   # -ne ignores case
 $out = New-Item -ItemType Directory (Join-Path $env:TEMP "ferritor-cli-$([guid]::NewGuid())")   # fresh, empty
-Expand-Archive $f -DestinationPath $out -ErrorAction Stop   # …\ferritor-cli-$version-$target\ferritor.exe
+Expand-Archive $f -DestinationPath $out -ErrorAction Stop   # …\ferritor-cli-$version-x86_64-pc-windows-msvc\ferritor.exe
 New-Item -ItemType Directory "$env:ProgramFiles\ferritor" -Force | Out-Null
-Copy-Item "$out\ferritor-cli-$version-$target\ferritor.exe" "$env:ProgramFiles\ferritor\" -ErrorAction Stop
+Copy-Item "$out\$($f -replace '\.zip$')\ferritor.exe" "$env:ProgramFiles\ferritor\" -ErrorAction Stop
 $env:Path += ";$env:ProgramFiles\ferritor"   # this shell; for good: System Properties, Environment Variables
 ferritor --version
 ```
