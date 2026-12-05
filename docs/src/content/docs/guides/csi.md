@@ -408,16 +408,22 @@ the volume, and updates them at every refresh while one does (a new
 version arrives as in the volume, [above](#refreshing)). It makes each
 Secret owned by the pod's owner: a Deployment's ReplicaSets, a
 StatefulSet, a DaemonSet; for a pod of its own, the volume, which goes
-with the pod. So a Secret lives as long as that owner, not its pods: a
+with the pod. So a Secret lives as long as an owner does, not its pods: a
 Deployment scaled to zero keeps it, with its last values and nothing
-refreshing them, until the Deployment is deleted. A Secret deleted while
-pods still mount the class is created again (the driver looks every five
-minutes).
+refreshing them, as long as one of the ReplicaSets whose pods mounted the
+class is kept. A rollout while it has no pods makes a ReplicaSet that
+never mounts it, and once the older ones are pruned (past
+`revisionHistoryLimit`, 10 by default; at once with 0) the Secret is
+deleted with them if no other workload's pods mounted the class, the
+Deployment still there; the next mount creates it
+again. A Secret deleted while pods still mount the class is created again
+(the driver looks every five minutes).
 
 A Secret another workload depends on is best held by a small Deployment
 of its own (two replicas, a `pause` container) whose service account is
-the identity that reads, mounting the class and nothing else: the Secret
-lives as long as it. Its consumers reference the Secret by name; until
+the identity that reads, mounting the class and nothing else, and kept
+running: while its pods mount the class, the Secret stays and is
+refreshed. Its consumers reference the Secret by name; until
 its first mount, they wait as for any missing Secret. Give the class one
 service account: pods of two identities mounting it would write one
 Secret by turns.
