@@ -1,0 +1,5 @@
+# Windows binaries (the CLI's and the agent's archives) link the C runtime
+# in, so they run on a Windows without the Visual C++ runtime installed.
+# CI's `windows` job checks they import no C runtime DLL.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
