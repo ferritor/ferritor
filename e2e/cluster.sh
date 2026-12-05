@@ -289,6 +289,7 @@ helm install csi-secrets-store secrets-store-csi-driver \
   --repo https://kubernetes-sigs.github.io/secrets-store-csi-driver/charts \
   --version "$driver_chart" --namespace kube-system --wait --timeout 4m \
   --set enableSecretRotation=true --set rotationPollInterval=15s \
+  --set syncSecret.enabled=true \
   --set 'tokenRequests[0].audience=ferritor' >/dev/null
 kubectl -n ferritor-system create configmap ferritor-csi-provider --from-file=ca.pem \
   --from-literal=config.toml='server = "https://ferritor.ferritor-system.svc:7070"
@@ -451,6 +452,106 @@ log "check: an edited template reaches the pod"
 templated PASSWORD
 wait_for 300 "the edited template in the volume" \
   is api /var/templated/app.env $'PASSWORD="foo-v2"\nREDIS_URL=redis://:bar@redis'
+
+log "check: secretObjects syncs a file and a rendered template into Secrets, follows a new version, goes with the pod"
+put billing/api/registry r1
+kubectl apply -f - >/dev/null <<'EOF'
+apiVersion: secrets-store.csi.x-k8s.io/v1
+kind: SecretProviderClass
+metadata: {name: synced, namespace: billing}
+spec:
+  provider: ferritor
+  parameters:
+    objects: |
+      - path: billing/api/registry
+        file: registry-password
+    templates: |
+      - file: dockerconfig.json
+        content: |
+          {"auths": {"registry.example": {"username": "api", "password": {{ secret billing/api/registry | json }}}}}
+  secretObjects:
+    - secretName: api-registry-password
+      type: Opaque
+      data:
+        - {objectName: registry-password, key: password}
+    - secretName: api-registry
+      type: kubernetes.io/dockerconfigjson
+      data:
+        - {objectName: dockerconfig.json, key: .dockerconfigjson}
+EOF
+secret_is() { # secret_is <name> <key> <value>
+  [ "$(kubectl -n billing get secret "$1" -o "go-template={{index .data \"$2\" | base64decode}}" 2>/dev/null)" = "$3" ]
+}
+dockerconfig() {
+  printf '{"auths": {"registry.example": {"username": "api", "password": "%s"}}}' "$1"
+}
+pod synced synced
+kubectl -n billing wait --for=condition=Ready pod/synced --timeout=180s >/dev/null ||
+  fail "pod synced isn't ready"
+wait_for 60 "the synced Secret" secret_is api-registry-password password r1
+wait_for 60 "the synced dockerconfigjson Secret" \
+  secret_is api-registry .dockerconfigjson "$(dockerconfig r1)"
+[ "$(kubectl -n billing get secret api-registry -o jsonpath='{.type}')" = kubernetes.io/dockerconfigjson ] ||
+  fail "api-registry isn't of type kubernetes.io/dockerconfigjson"
+put billing/api/registry r2
+wait_for 300 "the new version in the synced Secret" secret_is api-registry-password password r2
+wait_for 60 "the new version in the synced dockerconfigjson Secret" \
+  secret_is api-registry .dockerconfigjson "$(dockerconfig r2)"
+kubectl -n billing delete pod synced --wait=true --timeout=60s >/dev/null
+# A bare pod's Secrets are owned by its volume's status, so go with it
+# (a Deployment's would stay with its ReplicaSets).
+synced_gone() { # an API error isn't "gone"
+  local left
+  left=$(kubectl -n billing get secret api-registry-password api-registry \
+    --ignore-not-found -o name) || return 1
+  [ -z "$left" ]
+}
+wait_for 120 "the synced Secrets removed with the pod mounting them" synced_gone
+# A Deployment holding them: owned by its ReplicaSet, kept when it scales
+# to zero (csi.md's advice rests on it).
+kubectl apply -f - >/dev/null <<EOF
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: holder, namespace: billing}
+spec:
+  replicas: 1
+  selector: {matchLabels: {app: holder}}
+  template:
+    metadata: {labels: {app: holder}}
+    spec:
+      serviceAccountName: api
+      terminationGracePeriodSeconds: 1
+      containers:
+        - name: hold
+          image: $busybox
+          command: [sleep, infinity]
+          securityContext: {runAsUser: 1000}
+          volumeMounts:
+            - {name: synced, mountPath: /var/synced, readOnly: true}
+      volumes:
+        - name: synced
+          csi:
+            driver: secrets-store.csi.k8s.io
+            readOnly: true
+            volumeAttributes: {secretProviderClass: synced}
+EOF
+kubectl -n billing rollout status deploy/holder --timeout=180s >/dev/null ||
+  fail "deployment holder isn't ready"
+wait_for 60 "the Secret synced for the Deployment" secret_is api-registry-password password r2
+owner() { kubectl -n billing get secret api-registry-password -o jsonpath='{.metadata.ownerReferences[*].kind}'; }
+owned_by_replicaset() { [ "$(owner)" = ReplicaSet ]; }
+wait_for 30 "the Secret owned by the ReplicaSet" owned_by_replicaset
+kubectl -n billing scale deploy/holder --replicas=0 >/dev/null
+holder_gone() {
+  local left
+  left=$(kubectl -n billing get pod -l app=holder -o name) || return 1
+  [ -z "$left" ]
+}
+wait_for 60 "the Deployment's pods gone" holder_gone
+sleep 20
+secret_is api-registry-password password r2 ||
+  fail "the Secret went with the Deployment's pods, owned by $(owner)"
+kubectl -n billing delete deploy holder >/dev/null
 
 log "check: a denied path (an object's, a template's input) keeps its pod waiting, the server asked once"
 pod denied denied denied-template
