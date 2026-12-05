@@ -7,6 +7,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.3.0](https://github.com/ferritor/ferritor/compare/ferritor-agent-v1.2.0...ferritor-agent-v1.3.0) - 2026-12-05
+
+### Added
+
+- operator sign-in with SSO (ferritor login --oidc)
+- *(agent)* exec, a command with secrets in its environment; a gauge for templates
+- *(csi)* templates in a SecretProviderClass, its lists in YAML
+- *(agent)* templates, several secrets rendered into one file
+- *(agent)* a template module and its fuzz target
+- *(agent)* reload the config without a restart
+
+### Changed
+
+- *(agent)* a path is read once however many files of an output use it
+
+### Fixed
+
+- *(agent)* exec restarts, stops and limits; CSI name checks in linear time
+- *(agent)* a file given another read by a reload never keeps the old value
+- *(agent)* allow_disk alone rewrites nothing; a refused new directory is removed
+- *(agent)* reload review fixes: a new server re-reads, denials kept, groups checked, contents compared
+- *(agent)* no private item in reload's public docs
+- *(agent)* a set whose last write failed isn't current
+
 ## [1.2.0](https://github.com/ferritor/ferritor/compare/ferritor-agent-v1.1.0...ferritor-agent-v1.2.0) - 2026-11-30
 
 ### Other

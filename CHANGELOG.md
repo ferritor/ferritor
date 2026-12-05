@@ -7,6 +7,45 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.3.0](https://github.com/ferritor/ferritor/compare/v1.2.0...v1.3.0) - 2026-12-05
+
+### Added
+
+- operator sign-in with SSO (ferritor login --oidc)
+- a starter Helm chart for the server and the CSI provider
+- *(agent)* exec, a command with secrets in its environment; a gauge for templates
+- *(csi)* templates in a SecretProviderClass, its lists in YAML
+- *(agent)* templates, several secrets rendered into one file
+- *(agent)* a template module and its fuzz target
+- *(agent)* reload the config without a restart
+
+### Changed
+
+- a safer built-in generate profile, and first in a profile
+- Windows binaries built natively (msvc, the C runtime linked in), no cargo-zigbuild
+- *(agent)* a path is read once however many files of an output use it
+
+### Fixed
+
+- *(docs)* the CLI's archives aren't cross-built any more
+- *(docs)* a login issuer's certificate lifetime is a default
+- *(helm)* the starter chart's exchange address, audit path and notes
+- *(docs)* check the folders above the agent's key, config and sources on Windows
+- pin-project-lite 0.2.19, 0.2.18 was yanked
+- *(docs)* the agent's render limit leaves a file out; check every template source's list on Windows
+- *(agent)* exec restarts, stops and limits; CSI name checks in linear time
+- *(agent)* a file given another read by a reload never keeps the old value
+- *(agent)* allow_disk alone rewrites nothing; a refused new directory is removed
+- *(agent)* reload review fixes: a new server re-reads, denials kept, groups checked, contents compared
+- *(agent)* no private item in reload's public docs
+- *(agent)* a set whose last write failed isn't current
+- the example config counts first in a profile's bits
+
+### Other
+
+- the docs download and verify 1.3.0
+- bump the actions group with 3 updates
+
 ## [1.2.0](https://github.com/ferritor/ferritor/compare/v1.1.0...v1.2.0) - 2026-11-30
 
 ### Added

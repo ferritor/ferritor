@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.3.0](https://github.com/ferritor/ferritor/compare/ferritor-core-v1.2.0...ferritor-core-v1.3.0) - 2026-12-05
+
+### Added
+
+- operator sign-in with SSO (ferritor login --oidc)
+
 ## [1.2.0](https://github.com/ferritor/ferritor/compare/ferritor-core-v1.1.0...ferritor-core-v1.2.0) - 2026-11-30
 
 ### Added
