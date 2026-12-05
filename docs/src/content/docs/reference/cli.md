@@ -65,7 +65,7 @@ ferritor --version
 ```
 
 Either stops before unpacking if the signature or the checksum doesn't
-match. They're cross-built and not notarized or signed by a publisher: fetched
+match. They're not notarized or signed by a publisher: fetched
 with `curl` they run as they are, but downloaded with a browser macOS
 refuses to start the binary until `xattr -d com.apple.quarantine ferritor`,
 and Windows SmartScreen asks first. On Windows, Windows Server is the
