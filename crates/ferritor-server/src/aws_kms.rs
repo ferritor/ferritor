@@ -8,7 +8,7 @@
 //! Credentials come from the SDK's standard chain (the environment, the
 //! shared config and Identity Center sessions, EKS Pod Identity or IRSA, an
 //! instance profile), never from ferritor's config. Its HTTP client is rustls
-//! on ring, as the rest of ferritor. Each call ends within [`CALL_TIMEOUT`],
+//! on aws-lc-rs, as the rest of ferritor. Each call ends within [`CALL_TIMEOUT`],
 //! the SDK's own retries (at most [`MAX_ATTEMPTS`]) included, so the
 //! backoff between start attempts stays ferritor's.
 
@@ -47,7 +47,7 @@ impl AwsKms {
     pub async fn new(config: &AwsKmsConfig) -> Self {
         let http = aws_smithy_http_client::Builder::new()
             .tls_provider(tls::Provider::Rustls(
-                tls::rustls_provider::CryptoMode::Ring,
+                tls::rustls_provider::CryptoMode::AwsLc,
             ))
             .build_https();
         let shared = aws_config::defaults(BehaviorVersion::latest())

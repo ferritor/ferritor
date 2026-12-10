@@ -10,7 +10,7 @@
 //! Workload Identity, a VM's service account, `GOOGLE_APPLICATION_CREDENTIALS`,
 //! `gcloud auth application-default login` with or without impersonation),
 //! never from ferritor's config. The two calls go over KMS's REST API with
-//! reqwest, on rustls with ring, as the rest of ferritor. Each call ends
+//! reqwest, on rustls with aws-lc-rs, as the rest of ferritor. Each call ends
 //! within [`CALL_TIMEOUT`], its retries (at most [`MAX_ATTEMPTS`]) included,
 //! so the backoff between start attempts stays ferritor's.
 //!
@@ -231,10 +231,10 @@ fn body(fields: &[(&str, &str)]) -> Bytes {
 }
 
 /// reqwest and google-cloud-auth are built without a TLS provider of their
-/// own (the default would be aws-lc-rs, a C build): they use the process's
-/// default, ring, as the rest of ferritor. Setting it again is a no-op.
+/// own: they use the process's default, aws-lc-rs, as the rest of ferritor.
+/// Setting it again is a no-op.
 fn install_crypto_provider() {
-    let _already = tokio_rustls::rustls::crypto::ring::default_provider().install_default();
+    let _already = tokio_rustls::rustls::crypto::aws_lc_rs::default_provider().install_default();
 }
 
 /// The additional authenticated data of a wrap of `generation`'s root key.

@@ -236,7 +236,7 @@ impl Env {
 
     /// Exchanges `token` for a certificate, with a fresh key's CSR.
     async fn exchange(&self, token: &str) -> TestResult<Result<Workload, tonic::Status>> {
-        let key = rcgen::KeyPair::generate()?;
+        let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)?;
         let csr = rcgen::CertificateParams::default().serialize_request(&key)?;
         let answer = self
             .exchange_client()?
@@ -640,7 +640,7 @@ async fn a_ca_written_into_the_keys_database_is_never_trusted() {
     .await
     .unwrap();
     env.seal.refresh(None).await.unwrap();
-    let key = rcgen::KeyPair::generate().unwrap();
+    let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
     let csr = rcgen::CertificateParams::default()
         .serialize_request(&key)
         .unwrap();
@@ -695,7 +695,7 @@ async fn a_certificate_longer_than_any_ferritor_issues_is_refused() {
     let now = OffsetDateTime::now_utc();
     let identity = SecretPath::parse("ci/acme/deploy").unwrap();
     let workload = |days: i64| {
-        let key = rcgen::KeyPair::generate().unwrap();
+        let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
         let csr = rcgen::CertificateParams::default()
             .serialize_request(&key)
             .unwrap();
