@@ -52,3 +52,41 @@ checksum = "a08554fab028af3af047e8588d32d019662c1b1bf07959a195a2f75fe340726b"
 path = "c_src/mimalloc/v3/LICENSE"
 license = "MIT"
 checksum = "82ade5d7d9b029044b5fbbc326207fc47c2d44ee4dd71e8a559c36d728217de9"
+
+# aws-lc-sys compiles AWS-LC's C code into every binary. Its LICENSE is the
+# whole notice (Google's BoringSSL, the OpenSSL Project, Eric Young, Stephan
+# Mueller's Jitter Entropy, every license's own text); unclarified,
+# cargo-about printed each license's generic text instead, without them.
+# Named for each license it's under, by checksum (as above).
+[aws-lc-sys.clarify]
+license = "ISC AND Apache-2.0 AND MIT AND BSD-3-Clause"
+
+[[aws-lc-sys.clarify.files]]
+path = "LICENSE"
+license = "ISC"
+checksum = "728536b4160e051f86d7c9c388f704866b3d512cd7df97ac3516c65279523c4e"
+
+[[aws-lc-sys.clarify.files]]
+path = "LICENSE"
+license = "Apache-2.0"
+checksum = "728536b4160e051f86d7c9c388f704866b3d512cd7df97ac3516c65279523c4e"
+
+[[aws-lc-sys.clarify.files]]
+path = "LICENSE"
+license = "MIT"
+checksum = "728536b4160e051f86d7c9c388f704866b3d512cd7df97ac3516c65279523c4e"
+
+[[aws-lc-sys.clarify.files]]
+path = "LICENSE"
+license = "BSD-3-Clause"
+checksum = "728536b4160e051f86d7c9c388f704866b3d512cd7df97ac3516c65279523c4e"
+
+# aws-lc-rs: "ISC AND (Apache-2.0 OR ISC)" is ISC; its LICENSE carries the
+# copyright the generic text lacks.
+[aws-lc-rs.clarify]
+license = "ISC"
+
+[[aws-lc-rs.clarify.files]]
+path = "LICENSE"
+license = "ISC"
+checksum = "b50b376e7d24a0598488b730c3034ffcd0b58dd36c0913a24b9903a3cfd04bf7"

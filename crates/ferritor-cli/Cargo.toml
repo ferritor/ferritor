@@ -25,8 +25,8 @@ anyhow.workspace = true
 clap.workspace = true
 ed25519-dalek.workspace = true
 # `login --oidc`: the device flow at an identity provider, over hyper on
-# rustls with ring, as the rest of ferritor (not reqwest: its rustls brings
-# the platform's verifier, which a macOS cross-build can't link).
+# rustls with aws-lc-rs, as the rest of ferritor (not reqwest: its rustls
+# brings the platform's verifier).
 http-body-util.workspace = true
 hyper.workspace = true
 hyper-util.workspace = true

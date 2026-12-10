@@ -148,6 +148,14 @@ even if its client disconnects first.
 certificate, required on every connection in secured mode; the identity,
 expiry and revocation are checked again on every request, not only at the
 handshake ([TLS](/guides/tls)). Handshakes are bounded in time and number.
+The key exchange is post-quantum (X25519MLKEM768, TLS 1.3, hybrid with
+X25519) with a client that offers it first, as ferritor's own clients do
+(the CLI, the agent, the CSI provider), so traffic recorded today can't be
+decrypted later with a quantum computer. Another client gets the classical
+group it prefers (X25519 or an elliptic curve): its own TLS library
+decides, so check what it offers before relying on this for it. Certificates and their signatures stay classical (ECDSA, RSA,
+Ed25519): that protects against an attacker in the middle now, not against
+one with a quantum computer later.
 
 **Browsers.** A client certificate in a browser is an ambient credential;
 cross-site requests can't change anything (every state change needs a CORS

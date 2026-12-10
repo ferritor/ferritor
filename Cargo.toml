@@ -41,16 +41,15 @@ ferritor-testkit = { path = "crates/ferritor-testkit" }
 ferritor-winsec = { path = "crates/ferritor-winsec" }
 
 aes-gcm = { version = "0.11.1", features = ["zeroize"] }
-# Auto-unseal with AWS KMS (ferritor-server's `aws-kms` feature). The SDK's
-# own HTTPS client would bring aws-lc-rs (a C build); this one is rustls on
-# ring, as the rest of ferritor.
-aws-config = { version = "1.13.3", default-features = false, features = ["rt-tokio", "sso", "credentials-process"] }
-aws-sdk-kms = { version = "1.133.0", default-features = false, features = ["rt-tokio"] }
-aws-smithy-http-client = { version = "1.5.3", default-features = false, features = ["rustls-ring", "rt-tokio"] }
+# Auto-unseal with AWS KMS (ferritor-server's `aws-kms` feature): the SDK's
+# HTTPS client on rustls with aws-lc-rs, as the rest of ferritor's TLS.
+aws-config = { version = "1.14.0", default-features = false, features = ["rt-tokio", "sso", "credentials-process"] }
+aws-sdk-kms = { version = "1.136.0", default-features = false, features = ["rt-tokio"] }
+aws-smithy-http-client = { version = "1.6.0", default-features = false, features = ["rustls-aws-lc", "rt-tokio"] }
 # Auto-unseal with Google Cloud KMS (ferritor-server's `gcp-kms` feature):
 # Google's credential chain (Application Default Credentials) only, the two
-# KMS calls over reqwest. Without their default features, which would bring
-# aws-lc-rs (a C build): rustls on ring, as the rest of ferritor.
+# KMS calls over reqwest. Without their default features: rustls with the
+# process's crypto provider (aws-lc-rs), which ferritor-server installs.
 google-cloud-auth = { version = "1.19.0", default-features = false }
 # A request body wiped when dropped (`Bytes::from_owner`).
 bytes = "1.12.2"
@@ -68,12 +67,12 @@ dotenvy = "0.15.7"
 # PKCS#8 PEM keys (`pem`) for the audit log's signing key and the verifier's
 # public key.
 ed25519-dalek = { version = "3.0.0", features = ["pem"] }
-getrandom = { version = "0.4.3", features = ["sys_rng"] }
+getrandom = { version = "0.4.4", features = ["sys_rng"] }
 # HMAC-SHA256 for stored policies' integrity (the same sha2 as everywhere).
 hmac = "0.13.0"
 http-body-util = "0.1.5"
-hyper = { version = "1.13.0", features = ["client", "http1", "http2"] }
-hyper-util = { version = "0.1.21", features = ["tokio"] }
+hyper = { version = "1.13.1", features = ["client", "http1", "http2"] }
+hyper-util = { version = "0.1.22", features = ["tokio"] }
 # The public CA roots for fetching a token issuer's keys (identity), unless a
 # private CA is configured; the same crate the metrics exporter uses.
 webpki-roots = "1.0.12"
@@ -84,13 +83,14 @@ mimalloc = { version = "0.1.52", default-features = false }
 # Metrics only, pushed over OTLP/gRPC with the same tonic as the server;
 # internal-logs reports export failures through `tracing`.
 opentelemetry = { version = "0.33.1", default-features = false, features = ["metrics"] }
-opentelemetry-otlp = { version = "0.33.1", default-features = false, features = ["grpc-tonic", "metrics", "internal-logs", "tls-ring", "tls-webpki-roots"] }
+opentelemetry-otlp = { version = "0.33.1", default-features = false, features = ["grpc-tonic", "metrics", "internal-logs", "tls-aws-lc", "tls-webpki-roots"] }
 opentelemetry-proto = { version = "0.33.1", default-features = false, features = ["gen-tonic", "metrics"] }
 opentelemetry_sdk = { version = "0.33.1", default-features = false, features = ["metrics", "internal-logs", "experimental_metrics_custom_reader"] }
 prost = "0.14.6"
-rcgen = "0.14.10"
+rcgen = "0.14.12"
 # Verifying workload tokens' signatures (RS256, ES256, EdDSA; see
-# ferritor-server `identity`): the ring rustls already brings, no JWT crate.
+# ferritor-server `identity`): the ring rcgen and x509-parser already bring,
+# no JWT crate. TLS uses aws-lc-rs (tokio-rustls, below).
 ring = "0.17.14"
 rpassword = "7.5.5"
 # PR_SET_DUMPABLE through a safe wrapper (the workspace forbids unsafe code):
@@ -98,23 +98,24 @@ rpassword = "7.5.5"
 # (statfs).
 rustix = { version = "1.1.6", features = ["fs", "process"] }
 secrecy = { version = "0.10.3", features = ["serde"] }
-serde = { version = "1.0.229", features = ["derive"] }
-serde_json = "1.0.154"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
 # Query strings with a repeated parameter (`?label=…&label=…`).
 serde_urlencoded = "0.7.1"
-sha2 = "0.11.1"
+sha2 = "0.11.3"
 sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "postgres", "macros", "migrate", "sqlx-toml", "uuid", "time", "json"] }
 thiserror = "2.0.21"
 time = "0.3.55"
 tokio = { version = "1.54.1", features = ["full"] }
-# The same crate and crypto provider tonic uses (ring), so its connection info
-# works on the TLS streams the server accepts itself (see ferritor-server `tls`).
-tokio-rustls = { version = "0.26.6", default-features = false, features = ["logging", "tls12", "ring"] }
+# The same crate and crypto provider tonic uses (aws-lc-rs: ring has no
+# post-quantum key exchange, X25519MLKEM768), so its connection info works on
+# the TLS streams the server accepts itself (see ferritor-server `tls`).
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["logging", "tls12", "aws_lc_rs"] }
 tokio-stream = { version = "0.1.19", features = ["net"] }
 # TaskTracker, for the requests tls::serve detaches from their connections.
 tokio-util = { version = "0.7.20", features = ["rt"] }
 toml = "1.2.3"
-tonic = { version = "0.14.9", features = ["tls-ring"] }
+tonic = { version = "0.14.9", features = ["tls-aws-lc"] }
 tonic-health = "0.14.9"
 tonic-prost = "0.14.9"
 tonic-prost-build = "0.14.9"
