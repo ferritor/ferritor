@@ -692,8 +692,9 @@ impl Settings {
     /// How `audit_file` is kept: its rotation and whether it's synced,
     /// checked.
     pub fn audit_file_options(&self) -> Result<crate::audit::FileOptions, String> {
-        if self.audit_file.is_none() && self.audit_file_sync.is_some() {
-            return Err("audit_file_sync needs audit_file".to_owned());
+        // `false`, the default, said anywhere; `true` only with a file.
+        if self.audit_file.is_none() && self.audit_file_sync == Some(true) {
+            return Err("audit_file_sync = true needs audit_file".to_owned());
         }
         Ok(crate::audit::FileOptions {
             rotation: self.audit_file_rotation()?,
@@ -2272,8 +2273,8 @@ mod tests {
         }
     }
 
-    /// Syncing the audit file: off by default, on when told, and only with
-    /// `audit_file`.
+    /// Syncing the audit file: off by default, on when told, and on only
+    /// with `audit_file`.
     #[test]
     fn the_audit_file_is_synced_only_when_told() {
         let file = "audit_file = \"a.log\"\n";
@@ -2282,6 +2283,10 @@ mod tests {
         assert!(sync(&format!("{file}audit_file_sync = true")).unwrap());
         let error = parse("audit_file_sync = true").unwrap_err();
         assert!(error.contains("needs audit_file"), "{error}");
+        assert!(
+            parse("audit_file_sync = false").is_ok(),
+            "the default, said"
+        );
     }
 
     /// `[audit_otlp]`'s endpoint: https, or http on loopback; TLS files only

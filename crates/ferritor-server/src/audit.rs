@@ -262,20 +262,46 @@ pub struct Rotation {
     pub keep: u32,
 }
 
+/// A directory's identity: its device and inode, the same whatever path
+/// leads to it.
+type DirectoryId = (u64, u64);
+
+fn directory_id(metadata: &std::fs::Metadata) -> DirectoryId {
+    use std::os::unix::fs::MetadataExt;
+    (metadata.dev(), metadata.ino())
+}
+
 /// A directory waiting for its sync: opened when it changed, or, if it
-/// couldn't be then, its path, opened at every sync until it syncs (each
-/// refused meanwhile).
+/// couldn't be then, its path and identity, opened at every sync until the
+/// directory found there is the same one and syncs (each refused
+/// meanwhile, and for good while its identity is unknown).
 #[derive(Debug)]
 enum Directory {
-    Open(File),
-    Path(PathBuf),
+    /// Synced by its handle whether or not its identity could be read.
+    Open(File, Option<DirectoryId>),
+    Path(PathBuf, Option<DirectoryId>),
 }
 
 impl Directory {
+    fn id(&self) -> Option<DirectoryId> {
+        match self {
+            Self::Open(_, id) | Self::Path(_, id) => *id,
+        }
+    }
+
     fn sync(&self) -> io::Result<()> {
         match self {
-            Self::Open(handle) => handle.sync_all(),
-            Self::Path(path) => File::open(path)?.sync_all(),
+            Self::Open(handle, _) => handle.sync_all(),
+            Self::Path(path, id) => {
+                let handle = File::open(path)?;
+                if Some(directory_id(&handle.metadata()?)) != *id {
+                    return Err(io::Error::other(format!(
+                        "{} is no longer the directory the audit log's file was in",
+                        path.display()
+                    )));
+                }
+                handle.sync_all()
+            }
         }
     }
 }
@@ -342,14 +368,32 @@ impl AuditFile {
         }
     }
 
-    /// Opens `directory` to sync it at the next [`Sink::sync`]; one that
-    /// won't open stays pending by its path, every sync refused until it
-    /// opens and syncs.
+    /// Opens `directory` to sync it at the next [`Sink::sync`], once
+    /// however often it's recorded before; one that won't open stays
+    /// pending by its path and identity, every sync refused until that
+    /// same directory opens and syncs.
     fn record(&mut self, directory: &Path) {
-        self.directories.push(match File::open(directory) {
-            Ok(handle) => Directory::Open(handle),
-            Err(_) => Directory::Path(directory.to_owned()),
-        });
+        let pending = match File::open(directory) {
+            Ok(handle) => {
+                let id = handle.metadata().ok().map(|m| directory_id(&m));
+                Directory::Open(handle, id)
+            }
+            Err(_) => Directory::Path(
+                directory.to_owned(),
+                std::fs::metadata(directory).ok().map(|m| directory_id(&m)),
+            ),
+        };
+        if let Some(id) = pending.id()
+            && let Some(existing) = self.directories.iter_mut().find(|d| d.id() == Some(id))
+        {
+            // The same directory: its handle, or its newer path, replaces a
+            // path that may no longer lead to it. One already open stays.
+            if matches!(existing, Directory::Path(..)) {
+                *existing = pending;
+            }
+            return;
+        }
+        self.directories.push(pending);
     }
 
     /// Records the directories opening the path changed: its own and, for
@@ -486,8 +530,10 @@ impl Sink for AuditFile {
             return (false, Err(e));
         }
         self.retry_at = None;
-        // Moved: if the new file won't open, every write tries again (and is
-        // refused meanwhile), as after a failed reopen.
+        // Moved: the rename is synced even if the new file won't open. If it
+        // won't, every write tries again (and is refused meanwhile), as after
+        // a failed reopen.
+        self.renamed();
         (true, self.open_again())
     }
 
@@ -3289,7 +3335,6 @@ mod tests {
     /// its handle, so even once renamed), and none when not syncing.
     #[test]
     fn a_synced_file_syncs_its_targets_directory_too() {
-        use std::os::fd::AsRawFd;
         let dir = TempDir::new("sync-link");
         let target_dir = dir.0.join("target");
         std::fs::create_dir(&target_dir).unwrap();
@@ -3300,21 +3345,22 @@ mod tests {
             sync: true,
         };
         let mut file = AuditFile::open(&path, synced).unwrap();
-        let canonical = |p: &Path| std::fs::canonicalize(p).unwrap();
+        let id = |p: &Path| directory_id(&std::fs::metadata(p).unwrap());
         let mut pending: Vec<_> = file
             .directories
             .iter()
             .map(|d| match d {
-                Directory::Open(handle) => {
-                    std::fs::read_link(format!("/proc/self/fd/{}", handle.as_raw_fd())).unwrap()
-                }
-                Directory::Path(path) => panic!("{} not opened", path.display()),
+                Directory::Open(_, Some(id)) => *id,
+                other => panic!("{other:?} not opened with its identity"),
             })
             .collect();
-        pending.sort();
-        let mut expected = vec![canonical(&dir.0), canonical(&target_dir)];
-        expected.sort();
+        pending.sort_unstable();
+        let mut expected = vec![id(&dir.0), id(&target_dir)];
+        expected.sort_unstable();
         assert_eq!(pending, expected);
+        // Recorded again (a reopen, say): still one each.
+        file.opened();
+        assert_eq!(file.directories.len(), 2, "{:?}", file.directories);
         // Renamed before the sync: the directory itself is still synced,
         // never a stale path refusing every batch.
         std::fs::rename(&target_dir, dir.0.join("moved")).unwrap();
@@ -3356,6 +3402,100 @@ mod tests {
         let second = file.sync();
         reopen().unwrap();
         assert!(first.is_err() && second.is_err(), "{first:?} {second:?}");
+        file.sync().unwrap();
+        assert!(file.directories.is_empty());
+    }
+
+    /// A directory pending by its path that opens later under another path
+    /// (moved, the link changed, a reopen) is synced by that handle: the
+    /// stale path no longer refuses every batch.
+    #[test]
+    fn a_directory_opened_later_replaces_its_stale_path() {
+        let dir = TempDir::new("sync-recovered");
+        let original = dir.0.join("logs");
+        std::fs::create_dir(&original).unwrap();
+        let mut file = AuditFile::open(&dir.0.join("audit.log"), FileOptions::default()).unwrap();
+        file.sync = true;
+        let id = directory_id(&std::fs::metadata(&original).unwrap());
+        file.directories
+            .push(Directory::Path(original.clone(), Some(id)));
+        let moved = dir.0.join("moved");
+        std::fs::rename(&original, &moved).unwrap();
+        file.record(&moved);
+        assert_eq!(file.directories.len(), 1, "{:?}", file.directories);
+        file.sync().unwrap();
+        assert!(file.directories.is_empty());
+    }
+
+    /// A directory pending by a path it was moved from, recorded again by
+    /// its new path while still unopenable, is retried at the new one: same
+    /// identity, newer path, so it syncs once it can be opened.
+    #[test]
+    fn a_directory_moved_while_pending_is_retried_at_its_new_path() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = TempDir::new("sync-newer-path");
+        let old = dir.0.join("logs");
+        std::fs::create_dir(&old).unwrap();
+        let mut file = AuditFile::open(&dir.0.join("audit.log"), FileOptions::default()).unwrap();
+        file.sync = true;
+        let id = directory_id(&std::fs::metadata(&old).unwrap());
+        file.directories
+            .push(Directory::Path(old.clone(), Some(id)));
+        let new = dir.0.join("moved");
+        std::fs::rename(&old, &new).unwrap();
+        let mode = |m| std::fs::set_permissions(&new, std::fs::Permissions::from_mode(m));
+        mode(0o300).unwrap();
+        if File::open(&new).is_ok() {
+            // Root opens anything: nothing to show.
+            mode(0o700).unwrap();
+            return;
+        }
+        file.record(&new);
+        mode(0o700).unwrap();
+        assert!(
+            matches!(&file.directories[..], [Directory::Path(path, Some(_))] if *path == new),
+            "{:?}",
+            file.directories
+        );
+        file.sync().unwrap();
+        assert!(file.directories.is_empty());
+    }
+
+    /// A path pending without an identity (unreadable when recorded) never
+    /// counts as synced, not even when the same path opens later: what's
+    /// there now may be another directory. A restart clears it.
+    #[test]
+    fn a_path_without_an_identity_keeps_refusing() {
+        let dir = TempDir::new("sync-unknown");
+        let logs = dir.0.join("logs");
+        std::fs::create_dir(&logs).unwrap();
+        let mut file = AuditFile::open(&dir.0.join("audit.log"), FileOptions::default()).unwrap();
+        file.sync = true;
+        file.directories.push(Directory::Path(logs.clone(), None));
+        file.record(&logs);
+        assert!(file.sync().is_err());
+        assert!(file.sync().is_err(), "and again");
+    }
+
+    /// A directory pending by its path counts as synced only if the
+    /// directory found there is still the one recorded: one moved away and
+    /// replaced by another of the same name keeps refusing.
+    #[test]
+    fn a_replaced_directory_isnt_the_one_synced() {
+        let dir = TempDir::new("sync-replaced");
+        let original = dir.0.join("logs");
+        std::fs::create_dir(&original).unwrap();
+        let mut file = AuditFile::open(&dir.0.join("audit.log"), FileOptions::default()).unwrap();
+        file.sync = true;
+        let id = directory_id(&std::fs::metadata(&original).unwrap());
+        file.directories
+            .push(Directory::Path(original.clone(), Some(id)));
+        std::fs::rename(&original, dir.0.join("moved")).unwrap();
+        std::fs::create_dir(&original).unwrap();
+        assert!(file.sync().is_err(), "a replacement synced in its place");
+        assert!(file.sync().is_err(), "and again");
+        std::fs::remove_dir(&original).unwrap();
+        std::fs::rename(dir.0.join("moved"), &original).unwrap();
         file.sync().unwrap();
         assert!(file.directories.is_empty());
     }

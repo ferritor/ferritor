@@ -110,8 +110,10 @@ runs to its end in a task of its own, whether its client waits or not).
 **Unless it's synced.** With `audit_file_sync = true` the writer `fsync`s
 the file after every batch, and every request in the batch waits for it. On
 this machine's NVMe SSD (btrfs), a sync took about 1.5 ms, measured
-2026-12-10 with `bench/scenarios.sh put_100 get_100`, 15 s each, sync off
-and on in a row:
+2026-12-10 after `POOL=32 bench/setup.sh`, in each mode
+`C=10 DURATION=15s bench/scenarios.sh put_100 get_100` and the same with
+`C=50`, the server restarted with the other setting and unsealed
+(`bench/init.sh unseal`) between the two modes:
 
 | Scenario | Sync off | Sync on |
 |---|---|---|
