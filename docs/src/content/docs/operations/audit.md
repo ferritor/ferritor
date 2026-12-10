@@ -241,7 +241,13 @@ timeout (a refused request touches no data, so nothing unaudited happens).
 A dedicated thread does the writing, so a stalled file (or stdout) stalls
 neither the request workers nor a seal. Written means handed to the file
 system: a host crash can still lose the last entries the disk hadn't
-stored. At shutdown the server waits briefly for it to
+stored. With `audit_file_sync = true` the writer also `fsync`s the file
+after every batch, before answering any of its entries, so a recorded entry
+survives a crash or a power loss; a sync that fails refuses the batch and
+breaks the chain off, as a failed write does. Several requests waiting at
+once share one sync, but each waits for it: reads become several times
+slower ([performance](/operations/performance#where-the-time-goes)).
+At shutdown the server waits briefly for it to
 write what's queued, and logs loudly if it can't.
 
 ## Tamper evidence

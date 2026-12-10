@@ -210,6 +210,13 @@ trait Sink: Write + Send + 'static {
     fn rotate(&mut self) -> (bool, io::Result<()>) {
         (false, Ok(()))
     }
+
+    /// Makes what's written durable, if asked to (`audit_file_sync`): the
+    /// batch's lines on disk, not only in the kernel's cache. Nothing for a
+    /// stream.
+    fn sync(&mut self) -> io::Result<()> {
+        Ok(())
+    }
 }
 
 /// A stream: written as it is, never reopened.
@@ -255,6 +262,33 @@ pub struct Rotation {
     pub keep: u32,
 }
 
+/// A directory waiting for its sync: opened when it changed, or, if it
+/// couldn't be then, its path, opened at every sync until it syncs (each
+/// refused meanwhile).
+#[derive(Debug)]
+enum Directory {
+    Open(File),
+    Path(PathBuf),
+}
+
+impl Directory {
+    fn sync(&self) -> io::Result<()> {
+        match self {
+            Self::Open(handle) => handle.sync_all(),
+            Self::Path(path) => File::open(path)?.sync_all(),
+        }
+    }
+}
+
+/// How the audit log's file is kept: rotated by size, synced per batch.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FileOptions {
+    pub rotation: Option<Rotation>,
+    /// `fsync` (`fdatasync`) every batch before its entries count as
+    /// recorded (`audit_file_sync`), so a host crash loses none of them.
+    pub sync: bool,
+}
+
 /// The audit log's file (`audit_file`), appended to, created `0600`. A
 /// reopen that fails leaves it closed: every write then tries to open it
 /// again and fails while it can't, so requests are refused (fail closed)
@@ -268,19 +302,98 @@ struct AuditFile {
     /// After a rotation that failed, the size to try again at: another
     /// `max_bytes` on, not after every line.
     retry_at: Option<u64>,
+    sync: bool,
+    /// A file closed with lines its sync couldn't make durable (a reopen,
+    /// a rotation): the next [`Sink::sync`] fails with it, so the batch
+    /// that wrote them isn't counted recorded.
+    unsynced: Option<io::Error>,
+    /// Directories changed since the last sync (a file opened, maybe
+    /// created, in its directory and, for a symlink, its target's; a
+    /// rotation's renames), opened when they change, so a directory renamed
+    /// meanwhile is still the one synced: the next sync syncs each, or a
+    /// power loss could lose a file's name with its synced contents. Only
+    /// kept when syncing.
+    directories: Vec<Directory>,
 }
 
 impl AuditFile {
-    fn open(path: &Path, rotation: Option<Rotation>) -> io::Result<Self> {
+    fn open(path: &Path, options: FileOptions) -> io::Result<Self> {
         let file = open_append(path)?;
         let len = file.metadata()?.len();
-        Ok(Self {
+        let mut opened = Self {
             path: path.to_owned(),
             file: Some(file),
-            rotation,
+            rotation: options.rotation,
             len,
             retry_at: None,
-        })
+            sync: options.sync,
+            unsynced: None,
+            directories: Vec::new(),
+        };
+        opened.opened();
+        Ok(opened)
+    }
+
+    /// Records the directory a rename of the path changed.
+    fn renamed(&mut self) {
+        if self.sync {
+            let directory = parent_directory(&self.path).to_owned();
+            self.record(&directory);
+        }
+    }
+
+    /// Opens `directory` to sync it at the next [`Sink::sync`]; one that
+    /// won't open stays pending by its path, every sync refused until it
+    /// opens and syncs.
+    fn record(&mut self, directory: &Path) {
+        self.directories.push(match File::open(directory) {
+            Ok(handle) => Directory::Open(handle),
+            Err(_) => Directory::Path(directory.to_owned()),
+        });
+    }
+
+    /// Records the directories opening the path changed: its own and, for
+    /// a symlink, its target's (where the file was created). The target is
+    /// the open file's own (`/proc/self/fd`), never the path resolved again,
+    /// which a symlink replaced meanwhile would point elsewhere.
+    fn opened(&mut self) {
+        use std::os::fd::AsRawFd;
+        if !self.sync {
+            return;
+        }
+        self.renamed();
+        let Some(file) = &self.file else {
+            return;
+        };
+        let opened = PathBuf::from(format!("/proc/self/fd/{}", file.as_raw_fd()));
+        match std::fs::read_link(opened) {
+            Ok(target) => {
+                let directory = parent_directory(&target).to_owned();
+                self.record(&directory);
+            }
+            // No /proc: the path resolved again, which only a symlink
+            // replaced in this very moment could get wrong.
+            Err(_) => match std::fs::canonicalize(&self.path) {
+                Ok(target) => {
+                    let directory = parent_directory(&target).to_owned();
+                    self.record(&directory);
+                }
+                Err(e) => {
+                    self.unsynced.get_or_insert(e);
+                }
+            },
+        }
+    }
+
+    /// Closes the file, synced first if asked: a batch's lines may be in
+    /// it, ahead of a reopen or a rotation in the same batch.
+    fn close(&mut self) {
+        if let Some(file) = self.file.take()
+            && self.sync
+            && let Err(e) = file.sync_data()
+        {
+            self.unsynced.get_or_insert(e);
+        }
     }
 
     /// `<path>.<n>`.
@@ -294,12 +407,13 @@ impl AuditFile {
     /// over, nothing kept from the old one (its size, a retry threshold).
     /// Until it opens, nothing counts as full.
     fn open_again(&mut self) -> io::Result<()> {
-        self.file = None;
+        self.close();
         self.len = 0;
         self.retry_at = None;
         let file = open_append(&self.path)?;
         self.len = file.metadata()?.len();
         self.file = Some(file);
+        self.opened();
         Ok(())
     }
 
@@ -349,18 +463,25 @@ impl Sink for AuditFile {
         let Some(rotation) = self.rotation else {
             return (false, Ok(()));
         };
+        let mut renamed_any = false;
         let moved = (|| {
             for n in (1..rotation.keep).rev() {
                 match std::fs::rename(self.rotated(n), self.rotated(n + 1)) {
+                    Ok(()) => renamed_any = true,
                     Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
-                    _ => {}
+                    Err(_) => {}
                 }
             }
             std::fs::rename(&self.path, self.rotated(1))
         })();
         if let Err(e) = moved {
             // Still written to as it is: refusing requests for want of a
-            // rename would be worse. Tried again another max_bytes on.
+            // rename would be worse. Tried again another max_bytes on. The
+            // directory is synced only if a rename changed it: none did,
+            // nothing to sync (and none to refuse a batch over).
+            if renamed_any {
+                self.renamed();
+            }
             self.retry_at = Some(self.len.saturating_add(rotation.max_bytes));
             return (false, Err(e));
         }
@@ -368,6 +489,32 @@ impl Sink for AuditFile {
         // Moved: if the new file won't open, every write tries again (and is
         // refused meanwhile), as after a failed reopen.
         (true, self.open_again())
+    }
+
+    fn sync(&mut self) -> io::Result<()> {
+        if let Some(e) = self.unsynced.take() {
+            return Err(e);
+        }
+        if !self.sync {
+            return Ok(());
+        }
+        if let Some(file) = &self.file {
+            file.sync_data()?;
+        }
+        // Each kept until it syncs: one that fails is tried again next time.
+        while let Some(directory) = self.directories.last() {
+            directory.sync()?;
+            self.directories.pop();
+        }
+        Ok(())
+    }
+}
+
+/// The directory `path` is in (`.` for a bare file name).
+fn parent_directory(path: &Path) -> &Path {
+    match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
     }
 }
 
@@ -513,11 +660,11 @@ impl AuditLog {
         timeout: Duration,
         key: Option<SigningKey>,
     ) -> io::Result<(Self, Drain)> {
-        Self::open(Some((path, None)), None, timeout, key)
+        Self::open(Some((path, FileOptions::default())), None, timeout, key)
     }
 
-    /// The server's audit devices: the file at `file` (rotated by size
-    /// with a [`Rotation`]), the collector of `otlp`, or both (every entry
+    /// The server's audit devices: the file at `file` (rotated by size,
+    /// synced per batch, as its [`FileOptions`] say), the collector of `otlp`, or both (every entry
     /// then written to the file and acknowledged by the collector before
     /// it counts as recorded); neither is stdout ([`AuditLog::stdout`], dev
     /// mode). Fails if the file can't be opened; the collector is connected
@@ -527,7 +674,7 @@ impl AuditLog {
     /// `timeout`, and is then refused as a timeout (and may be delivered
     /// later, as any entry that timed out).
     pub fn open(
-        file: Option<(&Path, Option<Rotation>)>,
+        file: Option<(&Path, FileOptions)>,
         otlp: Option<OtlpSettings>,
         timeout: Duration,
         key: Option<SigningKey>,
@@ -536,8 +683,8 @@ impl AuditLog {
         match file {
             // The file first: a path that won't open fails before anything
             // else is built.
-            Some((path, rotation)) => Self::start(
-                AuditFile::open(path, rotation)?,
+            Some((path, options)) => Self::start(
+                AuditFile::open(path, options)?,
                 otlp,
                 timeout,
                 key,
@@ -1850,8 +1997,9 @@ impl<'a> From<Target<'a>> for TargetEntry<'a> {
 /// The writer thread: the chain's start, then every entry linked into it,
 /// with a checkpoint whenever one is due or asked for, and the chain's end
 /// when the [`Drain`] asks. It takes what's queued as a batch: every line
-/// written, the batch sent to the collector (if any), then every entry
-/// answered, each with its own write's result and the export's.
+/// written, the file synced (`audit_file_sync`), the batch sent to the
+/// collector (if any), then every entry answered, each with its own write's
+/// result, the sync's and the export's.
 fn write_chain(
     out: impl Sink,
     otlp: Option<Otlp>,
@@ -1917,12 +2065,15 @@ fn write_chain(
                 next = entries.try_recv().ok();
             }
         }
+        let synced = writer.sync();
         let shipped = writer.ship();
         for (written, result) in answers.drain(..) {
-            let result = match (&shipped, result) {
-                (_, Err(e)) => Err(e),
-                (Err(e), Ok(())) => Err(io::Error::new(e.kind(), e.to_string())),
-                (Ok(()), Ok(())) => Ok(()),
+            let result = match (&synced, &shipped, result) {
+                (_, _, Err(e)) => Err(e),
+                (Err(e), _, Ok(())) | (Ok(()), Err(e), Ok(())) => {
+                    Err(io::Error::new(e.kind(), e.to_string()))
+                }
+                (Ok(()), Ok(()), Ok(())) => Ok(()),
             };
             answer(written, result);
         }
@@ -1944,6 +2095,19 @@ struct Writer<W> {
 }
 
 impl<W: Sink> Writer<W> {
+    /// The batch made durable, if the file is synced. One that fails
+    /// breaks the chain off, as a failed write does: what the disk holds of
+    /// it is unknown, so the next line starts a new chain.
+    fn sync(&mut self) -> io::Result<()> {
+        let synced = self.out.sync();
+        if let Err(error) = &synced {
+            tracing::error!(%error, "AUDIT LOG NOT SYNCED to disk: entries refused");
+            self.chain.write_failed();
+            self.broken = true;
+        }
+        synced
+    }
+
     /// Sends the collector the lines written since the last export, and
     /// waits for its acknowledgement. One that doesn't come breaks the
     /// chain off: the collector may lack those lines, so the next line
@@ -2667,7 +2831,7 @@ mod tests {
         let missing = Path::new("/nonexistent/ferritor/audit.log");
         assert!(
             AuditLog::open(
-                Some((missing, None)),
+                Some((missing, FileOptions::default())),
                 Some(settings),
                 Duration::from_secs(2),
                 None
@@ -2731,7 +2895,7 @@ mod tests {
         let collector = Collector::default();
         let settings = collector.serve().await;
         let (log, drain) = AuditLog::open(
-            Some((&path, None)),
+            Some((&path, FileOptions::default())),
             Some(settings),
             Duration::from_secs(2),
             Some(signing_key()),
@@ -2758,7 +2922,14 @@ mod tests {
             keep: 2,
         };
         let (log, drain) = AuditLog::start(
-            AuditFile::open(&path, Some(rotation)).unwrap(),
+            AuditFile::open(
+                &path,
+                FileOptions {
+                    rotation: Some(rotation),
+                    sync: false,
+                },
+            )
+            .unwrap(),
             None,
             Duration::from_secs(1),
             Some(signing_key()),
@@ -2867,7 +3038,14 @@ mod tests {
             keep: 2,
         };
         let (log, drain) = AuditLog::start(
-            AuditFile::open(&path, Some(rotation)).unwrap(),
+            AuditFile::open(
+                &path,
+                FileOptions {
+                    rotation: Some(rotation),
+                    sync: false,
+                },
+            )
+            .unwrap(),
             None,
             Duration::from_secs(1),
             Some(signing_key()),
@@ -2897,7 +3075,14 @@ mod tests {
             max_bytes: 100,
             keep: 2,
         };
-        let mut file = AuditFile::open(&path, Some(rotation)).unwrap();
+        let mut file = AuditFile::open(
+            &path,
+            FileOptions {
+                rotation: Some(rotation),
+                sync: false,
+            },
+        )
+        .unwrap();
         file.write_all(&[b'x'; 150]).unwrap();
         assert!(file.full());
         // What a rotation whose rename worked but whose open didn't leaves:
@@ -2987,6 +3172,192 @@ mod tests {
         let report = verified(&audit);
         let last = report.chains.last().unwrap();
         assert_eq!(last.state, ChainState::Complete, "{report:?}");
+    }
+
+    /// Writes into `audit`; its sync fails while `failing` is set.
+    struct Unsynced {
+        audit: Captured,
+        failing: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl Write for Unsynced {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.audit.write(buf)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Sink for Unsynced {
+        fn sync(&mut self) -> io::Result<()> {
+            if self.failing.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(io::ErrorKind::StorageFull.into());
+            }
+            Ok(())
+        }
+    }
+
+    /// A batch the disk didn't take (`audit_file_sync`) isn't recorded:
+    /// its entries are refused and the chain is broken off, as for a failed
+    /// write, so the next entry starts a new chain, which the drain ends.
+    #[tokio::test]
+    async fn an_entry_the_sync_fails_is_refused_and_breaks_the_chain() {
+        let audit = Captured::default();
+        let failing = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let out = Unsynced {
+            audit: audit.clone(),
+            failing: Arc::clone(&failing),
+        };
+        let (log, drain) = AuditLog::start(
+            out,
+            None,
+            Duration::from_secs(1),
+            Some(signing_key()),
+            CHECKPOINT_INTERVAL,
+        )
+        .unwrap();
+        let gate = Gate::new(Arc::new(Refusing(Action::Delete)), log);
+        gate.check(&alice(), Action::Read, Target::System)
+            .await
+            .unwrap();
+        failing.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(
+            gate.check(&alice(), Action::List, Target::System)
+                .await
+                .is_err(),
+            "recorded without the sync"
+        );
+        failing.store(false, std::sync::atomic::Ordering::SeqCst);
+        gate.check(&alice(), Action::Write, Target::System)
+            .await
+            .unwrap();
+        assert!(drain.wait(Duration::from_secs(2)).await);
+        let report = verified(&audit);
+        assert_eq!(report.chains.len(), 2, "{report:?}");
+        assert_eq!(
+            report.chains.last().unwrap().state,
+            ChainState::Complete,
+            "{report:?}"
+        );
+    }
+
+    /// A synced file records as an unsynced one does, across a reopen
+    /// (the old file synced as it's closed).
+    #[tokio::test]
+    async fn a_synced_file_records_across_a_reopen() {
+        let dir = TempDir::new("sync");
+        let path = dir.0.join("audit.log");
+        let (log, drain) = AuditLog::open(
+            Some((
+                &path,
+                FileOptions {
+                    rotation: None,
+                    sync: true,
+                },
+            )),
+            None,
+            Duration::from_secs(1),
+            Some(signing_key()),
+        )
+        .unwrap();
+        let gate = Gate::new(Arc::new(Refusing(Action::Delete)), log);
+        gate.check(&alice(), Action::Read, Target::System)
+            .await
+            .unwrap();
+        let moved = dir.0.join("audit.log.old");
+        std::fs::rename(&path, &moved).unwrap();
+        gate.reopen_audit_log();
+        gate.check(&alice(), Action::List, Target::System)
+            .await
+            .unwrap();
+        assert!(drain.wait(Duration::from_secs(2)).await);
+        for file in [&moved, &path] {
+            let report = verified_file(file);
+            assert_eq!(
+                report.verdict(),
+                Verdict::Proven,
+                "{}: {report:?}",
+                file.display()
+            );
+        }
+    }
+
+    /// A synced file behind a symlink is created in its target's directory:
+    /// both directories are synced, the link's and the target's (each by
+    /// its handle, so even once renamed), and none when not syncing.
+    #[test]
+    fn a_synced_file_syncs_its_targets_directory_too() {
+        use std::os::fd::AsRawFd;
+        let dir = TempDir::new("sync-link");
+        let target_dir = dir.0.join("target");
+        std::fs::create_dir(&target_dir).unwrap();
+        let path = dir.0.join("audit.log");
+        std::os::unix::fs::symlink(target_dir.join("audit.log"), &path).unwrap();
+        let synced = FileOptions {
+            rotation: None,
+            sync: true,
+        };
+        let mut file = AuditFile::open(&path, synced).unwrap();
+        let canonical = |p: &Path| std::fs::canonicalize(p).unwrap();
+        let mut pending: Vec<_> = file
+            .directories
+            .iter()
+            .map(|d| match d {
+                Directory::Open(handle) => {
+                    std::fs::read_link(format!("/proc/self/fd/{}", handle.as_raw_fd())).unwrap()
+                }
+                Directory::Path(path) => panic!("{} not opened", path.display()),
+            })
+            .collect();
+        pending.sort();
+        let mut expected = vec![canonical(&dir.0), canonical(&target_dir)];
+        expected.sort();
+        assert_eq!(pending, expected);
+        // Renamed before the sync: the directory itself is still synced,
+        // never a stale path refusing every batch.
+        std::fs::rename(&target_dir, dir.0.join("moved")).unwrap();
+        file.sync().unwrap();
+        assert!(file.directories.is_empty(), "synced, so no longer pending");
+        let unsynced = AuditFile::open(&dir.0.join("plain.log"), FileOptions::default()).unwrap();
+        assert!(unsynced.directories.is_empty());
+    }
+
+    /// A directory the server can create the file in but not open (`0300`)
+    /// can't be synced: every sync is refused, not only the first, until it
+    /// can be opened and synced.
+    #[test]
+    fn a_directory_that_wont_open_refuses_every_sync_until_it_does() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = TempDir::new("sync-unreadable");
+        let closed = dir.0.join("closed");
+        std::fs::create_dir(&closed).unwrap();
+        std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o300)).unwrap();
+        let options = FileOptions {
+            rotation: None,
+            sync: true,
+        };
+        let opened = AuditFile::open(&closed.join("audit.log"), options);
+        let reopen = || std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o700));
+        let mut file = match opened {
+            Ok(file) => file,
+            Err(e) => {
+                reopen().unwrap();
+                panic!("{e}");
+            }
+        };
+        if File::open(&closed).is_ok() {
+            // Root opens anything: nothing to show.
+            reopen().unwrap();
+            return;
+        }
+        let first = file.sync();
+        let second = file.sync();
+        reopen().unwrap();
+        assert!(first.is_err() && second.is_err(), "{first:?} {second:?}");
+        file.sync().unwrap();
+        assert!(file.directories.is_empty());
     }
 
     /// Stdout has nothing to reopen: a SIGHUP leaves its chain going.

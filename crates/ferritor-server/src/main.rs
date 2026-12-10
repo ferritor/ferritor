@@ -724,9 +724,13 @@ async fn main() -> anyhow::Result<()> {
         tracing::info!("dev mode without audit_file or [audit_otlp]: the audit log goes to stdout");
     }
     let collector = audit_otlp.as_ref().map(|otlp| otlp.endpoint.clone());
-    let rotation = settings.audit_file_rotation().map_err(anyhow::Error::msg)?;
+    let file_options = settings.audit_file_options().map_err(anyhow::Error::msg)?;
+    let rotation = file_options.rotation;
     let (audit, audit_drain) = AuditLog::open(
-        settings.audit_file.as_deref().map(|path| (path, rotation)),
+        settings
+            .audit_file
+            .as_deref()
+            .map(|path| (path, file_options)),
         audit_otlp,
         AUDIT_TIMEOUT,
         security.audit_key.clone(),
@@ -738,6 +742,7 @@ async fn main() -> anyhow::Result<()> {
             path = %path.display(),
             max_bytes = rotation.map(|r| r.max_bytes),
             keep = rotation.map(|r| r.keep),
+            sync = file_options.sync,
             "audit log to its file (reopened on SIGHUP)"
         );
     }
