@@ -422,9 +422,12 @@ impl AuditFile {
                     let directory = parent_directory(&target).to_owned();
                     self.record(&directory);
                 }
-                Err(e) => {
-                    self.unsynced.get_or_insert(e);
-                }
+                // Where the file was created can't be told: pending with no
+                // identity, so every sync is refused (until a restart), not
+                // only this batch's.
+                Err(_) => self
+                    .directories
+                    .push(Directory::Path(self.path.clone(), None)),
             },
         }
     }
