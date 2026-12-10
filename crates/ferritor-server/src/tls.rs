@@ -216,7 +216,7 @@ pub trait WorkloadTrust: Send + Sync + 'static {
 /// client-auth key usage). Built here rather than with tonic's
 /// `ServerTlsConfig`, which offers only `h2` in ALPN: the JSON API also
 /// serves HTTP/1.1-only clients, and a client offering only `http/1.1`
-/// would fail the handshake. Same crypto provider as tonic (ring).
+/// would fail the handshake. Same crypto provider as tonic (aws-lc-rs).
 ///
 /// The server certificate can be replaced while serving
 /// ([`ServerTls::reload_certificate`], on SIGHUP), so renewing a
@@ -453,7 +453,7 @@ pub fn server_tls(
     client_ca_pem: &[u8],
     crl_pem: Option<&[u8]>,
 ) -> Result<ServerTls, TlsSetupError> {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let (roots, cas) = client_roots(client_ca_pem)?;
     let hints = roots.subjects();
     let roots = Arc::new(roots);
@@ -1068,7 +1068,7 @@ mod tests {
     fn cert_with(sans: Vec<SanType>) -> Vec<u8> {
         let mut params = CertificateParams::default();
         params.subject_alt_names = sans;
-        let key = KeyPair::generate().unwrap();
+        let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
         params.self_signed(&key).unwrap().der().to_vec()
     }
 
@@ -1097,7 +1097,7 @@ mod tests {
         let mut params = CertificateParams::default();
         params.not_before = rcgen::date_time_ymd(2000, 1, 1);
         params.not_after = rcgen::date_time_ymd(2001, 1, 1);
-        let key = KeyPair::generate().unwrap();
+        let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
         let expired = params.self_signed(&key).unwrap().der().to_vec();
 
         assert!(identity_of(std::slice::from_ref(&valid)).is_ok());

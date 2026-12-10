@@ -299,17 +299,20 @@ async fn an_expired_certificate_stops_working_on_an_open_connection() {
     env.destroy().await.unwrap();
 }
 
-/// The fingerprint of the certificate the server presents on a fresh
-/// handshake, as `alice` sees it.
-async fn presented(env: &Env, alice: &Pem) -> TestResult<String> {
+/// A fresh handshake as `alice`, offering `provider`'s key exchange groups.
+async fn handshake(
+    env: &Env,
+    alice: &Pem,
+    provider: tokio_rustls::rustls::crypto::CryptoProvider,
+) -> TestResult<tokio_rustls::client::TlsStream<tokio::net::TcpStream>> {
     use tokio_rustls::TlsConnector;
     use tokio_rustls::rustls::pki_types::pem::PemObject;
     use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
-    use tokio_rustls::rustls::{ClientConfig, RootCertStore, crypto};
+    use tokio_rustls::rustls::{ClientConfig, RootCertStore};
 
     let mut roots = RootCertStore::empty();
     roots.add(CertificateDer::from_pem_slice(env.ca.cert.as_bytes())?)?;
-    let config = ClientConfig::builder_with_provider(Arc::new(crypto::ring::default_provider()))
+    let config = ClientConfig::builder_with_provider(Arc::new(provider))
         .with_safe_default_protocol_versions()?
         .with_root_certificates(roots)
         .with_client_auth_cert(
@@ -318,9 +321,16 @@ async fn presented(env: &Env, alice: &Pem) -> TestResult<String> {
         )?;
     let port = env.addr.rsplit(':').next().ok_or("no port")?;
     let tcp = tokio::net::TcpStream::connect(format!("127.0.0.1:{port}")).await?;
-    let stream = TlsConnector::from(Arc::new(config))
+    Ok(TlsConnector::from(Arc::new(config))
         .connect(ServerName::try_from("localhost")?, tcp)
-        .await?;
+        .await?)
+}
+
+/// The fingerprint of the certificate the server presents on a fresh
+/// handshake, as `alice` sees it.
+async fn presented(env: &Env, alice: &Pem) -> TestResult<String> {
+    let provider = tokio_rustls::rustls::crypto::aws_lc_rs::default_provider();
+    let stream = handshake(env, alice, provider).await?;
     let leaf = stream
         .get_ref()
         .1
@@ -328,6 +338,37 @@ async fn presented(env: &Env, alice: &Pem) -> TestResult<String> {
         .and_then(|certs| certs.first())
         .ok_or("no certificate presented")?;
     Ok(ferritor_server::fingerprint(leaf))
+}
+
+/// The key exchange is post-quantum (X25519MLKEM768) with a client that
+/// offers it first, as ferritor's own do: traffic recorded now can't be
+/// decrypted later with a quantum computer. A client offering only X25519
+/// still connects, with X25519.
+#[tokio::test]
+async fn the_key_exchange_is_post_quantum_when_the_client_offers_it() {
+    use tokio_rustls::rustls::NamedGroup;
+    use tokio_rustls::rustls::crypto::aws_lc_rs::{default_provider, kx_group};
+
+    let env = Env::start(AGE).await.unwrap();
+    let alice = env.ca.client("ops/alice").unwrap();
+    let group = |stream: &tokio_rustls::client::TlsStream<_>| {
+        stream
+            .get_ref()
+            .1
+            .negotiated_key_exchange_group()
+            .map(|group| group.name())
+    };
+
+    let ours = handshake(&env, &alice, default_provider()).await.unwrap();
+    assert_eq!(group(&ours), Some(NamedGroup::X25519MLKEM768));
+
+    let classic = tokio_rustls::rustls::crypto::CryptoProvider {
+        kx_groups: vec![kx_group::X25519],
+        ..default_provider()
+    };
+    let older = handshake(&env, &alice, classic).await.unwrap();
+    assert_eq!(group(&older), Some(NamedGroup::X25519));
+    env.destroy().await.unwrap();
 }
 
 /// A renewed server certificate takes effect without a restart: new

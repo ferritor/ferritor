@@ -249,7 +249,7 @@ enum Client {
 
 impl Client {
     fn tls(ca: &Ca, identity: Option<&Pem>, alpn: &'static [u8]) -> TestResult<Self> {
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
         let mut roots = RootCertStore::empty();
         roots.add(CertificateDer::from_pem_slice(ca.cert.as_bytes())?)?;
         let builder = ClientConfig::builder_with_provider(provider)

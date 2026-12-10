@@ -8,9 +8,8 @@
 //! The protocol is the `openidconnect` crate's: discovery (the document's
 //! issuer must be the one given, exactly), the device authorization
 //! request, and the polling (`authorization_pending`, `slow_down`). Its
-//! HTTP goes through [`Http`], hyper on rustls with ring, as the rest of
-//! ferritor (reqwest's rustls would bring the platform's verifier, which
-//! a macOS cross-build can't link): every address `https://`, verified with
+//! HTTP goes through [`Http`], hyper on rustls with aws-lc-rs, as the rest
+//! of ferritor (reqwest's rustls would bring the platform's verifier): every address `https://`, verified with
 //! `--oidc-ca` or the public web PKI roots, or `http://` on loopback only (a
 //! test's); no redirect followed; an answer at most [`MAX_BODY`], each call
 //! within [`CALL_TIMEOUT`]. The ID token goes
@@ -28,7 +27,7 @@ use hyper_util::rt::TokioIo;
 use openidconnect::http;
 use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
-use tokio_rustls::rustls::crypto::ring;
+use tokio_rustls::rustls::crypto::aws_lc_rs;
 use tokio_rustls::rustls::pki_types::pem::PemObject as _;
 use tokio_rustls::rustls::pki_types::{CertificateDer, ServerName};
 use tokio_rustls::rustls::{ClientConfig, RootCertStore};
@@ -332,7 +331,7 @@ fn http(provider: &Provider) -> Result<Http, OidcError> {
         }
         None => roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned()),
     }
-    let mut config = ClientConfig::builder_with_provider(Arc::new(ring::default_provider()))
+    let mut config = ClientConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
         .with_safe_default_protocol_versions()
         .map_err(|e| OidcError::CaPem(PathBuf::new(), Box::new(e)))?
         .with_root_certificates(roots)

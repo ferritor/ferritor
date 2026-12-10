@@ -6,7 +6,11 @@ seo:
 ---
 ## Prerequisites
 
-- Rust (edition 2024)
+- Rust (edition 2024), and a C compiler: TLS is rustls on aws-lc-rs, whose
+  `aws-lc-sys` compiles AWS-LC's C code (the compiler Rust links with on
+  Linux, `musl-gcc` for the static builds, Xcode's command line tools on
+  macOS, the Build Tools' C++ workload on Windows; its assembly comes
+  prebuilt, so no NASM)
 - `protoc` on `PATH` (`ferritor-core`'s build compiles the proto with
   `tonic-prost-build`, and `ferritor-agent`'s the Secrets Store CSI Driver's
   provider API, vendored unchanged in `crates/ferritor-agent/proto/`, outside
@@ -171,7 +175,7 @@ FERRITOR_TEST_GCP_KMS_KEY=projects/my-project/locations/…/keyRings/…/cryptoK
 
 Each provider is a feature of `ferritor-server`, both on by default:
 `aws-kms` (the AWS SDK) and `gcp-kms` (Google's credentials crate and an
-HTTP client for KMS's REST API, on rustls with ring, never aws-lc-rs).
+HTTP client for KMS's REST API, on rustls with aws-lc-rs).
 Without one (`--no-default-features`, then `--features …`), a config
 naming its provider refuses to start.
 
