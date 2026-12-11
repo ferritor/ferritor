@@ -465,13 +465,6 @@ tags and creates the GitHub release (`release-plz.toml`,
 `.github/workflows/release-plz.yml`). Nothing goes to crates.io: versions
 come from git tags (`git_only`).
 
-- **Before a release**, a pull request of its own moves the version the
-  docs download to the one about to be released: `version=` in the
-  README's quick start, the quick start, production and the CLI reference,
-  the image tag `kubernetes.md` verifies, and the image tags in the Helm
-  chart's README. Every one is the current version written out, so `grep
-  -rnF 1.3.0 README.md docs/src/content/docs deploy/helm
-  --exclude-dir=contributing` (with the current version) finds them all.
 - **The release pull request.** `release-pr` opens or updates it when
   started by hand: Actions, Release-plz, **Run workflow**, on `main`. It
   holds the next version and the changelogs' new section, which can be
@@ -482,7 +475,16 @@ come from git tags (`git_only`).
   release-plz bumps the versions in `Cargo.lock` only, so `release-pr`
   adds a commit of its own with `fuzz/Cargo.lock` brought in line (the
   fuzz crate's lockfile records the ferritor crates' versions too, and CI
-  builds it `--locked`). Merging it releases, and nothing else does
+  builds it `--locked`). A second commit of its own moves the version the
+  docs download and verify to the release's
+  (`.github/scripts/pin-docs-version.sh`): `version=` in the README's
+  quick start, the quick start, production and the CLI reference, the
+  image tag `kubernetes.md` verifies, and the image tags in the Helm
+  chart's README. So the docs change when the release pull request
+  merges, and no pull request before a release is needed. The script
+  matches each pinned line by its own pattern and fails, changing nothing,
+  unless it finds every one: a pinned version added to the docs goes into
+  its list too. Merging it releases, and nothing else does
   (`release_always = false`): once `CI` has passed on the merge commit,
   `release` tags that very commit and creates the GitHub release from the
   root changelog, as a **draft**. A push that isn't a release pull

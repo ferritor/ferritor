@@ -184,6 +184,50 @@ jobs:
             >"$RUNNER_TEMP/request.json"
           gh api --method PUT "repos/$GH_REPO/contents/fuzz/Cargo.lock" \
             --input "$RUNNER_TEMP/request.json" --jq '.commit.html_url'
+      # The docs download and verify a pinned version (`version=` in the
+      # quick starts and the CLI reference, the image tags): the release
+      # pull request moves them to its own version, so they change when it
+      # merges, never before. .github/scripts/pin-docs-version.sh finds
+      # every pinned line or fails, changing nothing. One commit for every
+      # file, through the API (GitHub signs it, as the App), on top of the
+      # branch as it now is (after fuzz/Cargo.lock's commit); added back
+      # each time this job runs, like that one.
+      - name: The docs download and verify the release's version
+        if: steps.release-plz.outputs.pr != '' && steps.release-plz.outputs.pr != '{}'
+        env:
+          PR: ${{ steps.release-plz.outputs.pr }}
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          branch=$(jq -er .head_branch <<<"$PR")
+          git fetch --quiet origin "$branch"
+          git checkout --quiet --force --detach FETCH_HEAD
+          version=$(cargo metadata --no-deps --format-version 1 \
+            | jq -er '.packages[] | select(.name == "ferritor-server") | .version')
+          .github/scripts/pin-docs-version.sh "$version"
+          mapfile -t changed < <(git diff --name-only)
+          if [ "${#changed[@]}" -eq 0 ]; then
+            echo "the docs already download and verify $version"
+            exit 0
+          fi
+          git diff --stat
+          for file in "${changed[@]}"; do
+            jq -n --arg path "$file" --rawfile content <(base64 -w0 "$file") \
+              '{path: $path, contents: $content}'
+          done | jq -s \
+            --arg repo "$GH_REPO" \
+            --arg branch "$branch" \
+            --arg head "$(git rev-parse FETCH_HEAD)" \
+            --arg headline "chore: the docs download and verify $version" \
+            '{query: "mutation($input: CreateCommitOnBranchInput!) { createCommitOnBranch(input: $input) { commit { url } } }",
+              variables: {input: {
+                branch: {repositoryNameWithOwner: $repo, branchName: $branch},
+                expectedHeadOid: $head,
+                message: {headline: $headline},
+                fileChanges: {additions: .}}}}' \
+            >"$RUNNER_TEMP/commit.json"
+          gh api graphql --input "$RUNNER_TEMP/commit.json" \
+            --jq '.data.createCommitOnBranch.commit.url'
 
   # The container images of a release: the Dockerfile's four targets, built
   # on a runner of each architecture (natively: Rust under emulation takes
