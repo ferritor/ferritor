@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.4.0](https://github.com/ferritor/ferritor/compare/ferritor-cli-v1.3.0...ferritor-cli-v1.4.0) - 2026-12-11
+
+### Security
+
+- post-quantum TLS key exchange (rustls on aws-lc-rs), serde_json 1.0.157 for two advisories
+
 ## [1.3.0](https://github.com/ferritor/ferritor/compare/ferritor-cli-v1.2.0...ferritor-cli-v1.3.0) - 2026-12-05
 
 ### Added
