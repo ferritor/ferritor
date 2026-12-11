@@ -241,7 +241,20 @@ timeout (a refused request touches no data, so nothing unaudited happens).
 A dedicated thread does the writing, so a stalled file (or stdout) stalls
 neither the request workers nor a seal. Written means handed to the file
 system: a host crash can still lose the last entries the disk hadn't
-stored. At shutdown the server waits briefly for it to
+stored. With `audit_file_sync = true` the writer also `fsync`s the file
+after every batch, before answering any of its entries, so a recorded entry
+survives a crash or a power loss. A sync that fails refuses every entry in
+the batch, and the next entry starts a new chain. The bytes may still have
+reached the disk, so a file can hold entries whose requests were refused,
+and even a chain that verifies `Proven` (a rotation signs its `chain_end`
+before the batch's sync): a signed end proves what the chain holds wasn't
+changed, not that every entry in it was answered as recorded. A directory
+the server couldn't sync (it can't open it, say) refuses every batch until
+it can; if the server can't even tell which directory it was, a restart
+clears it. Several requests waiting at
+once share one sync, but each waits for it: reads become several times
+slower ([performance](/operations/performance#where-the-time-goes)).
+At shutdown the server waits briefly for it to
 write what's queued, and logs loudly if it can't.
 
 ## Tamper evidence

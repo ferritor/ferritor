@@ -108,6 +108,11 @@ data_database_url = "postgres://ferritor:ferritor@localhost:5434/ferritor_data"
 # audit.log.<keep> (default 5), the oldest dropped. Unset: only SIGHUP rotates.
 #audit_file_max_bytes = 104857600
 #audit_file_keep = 5
+# fsync the file after every batch of entries, before they count as recorded,
+# so a host crash or power loss loses none of them. Off by default: reads get
+# several times slower (performance.md, "Where the time goes").
+# true needs audit_file.
+#audit_file_sync = false
 
 # The audit log to an OpenTelemetry collector, as OTLP log records (gRPC), each
 # record's body the line as written: instead of audit_file or with it (then an

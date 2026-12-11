@@ -153,6 +153,11 @@ pub struct Settings {
     /// oldest dropped. Default 5, from 1 to 1000. The file then takes at
     /// most about `(audit_file_keep + 1) * audit_file_max_bytes` of disk.
     pub audit_file_keep: Option<u32>,
+    /// `fsync` `audit_file` after every batch of entries, before they count
+    /// as recorded, so a host crash or power loss loses none of them. Off
+    /// by default: reads become several times slower (`performance.md`).
+    /// Read at startup.
+    pub audit_file_sync: Option<bool>,
     /// The audit log to an OpenTelemetry collector ([`AuditOtlpSettings`]),
     /// instead of `audit_file` or with it. Secured mode needs one of them.
     pub audit_otlp: Option<AuditOtlpSettings>,
@@ -555,7 +560,7 @@ impl Settings {
             audit_otlp_endpoint(otlp).map_err(config::ConfigError::Message)?;
         }
         settings
-            .audit_file_rotation()
+            .audit_file_options()
             .map_err(config::ConfigError::Message)?;
         match (&settings.tls, settings.policy.is_empty()) {
             (None, true) => ensure_loopback(settings.listen_addr)?,
@@ -680,8 +685,23 @@ impl Settings {
 const MIN_AUDIT_FILE_BYTES: u64 = 1024 * 1024;
 /// `audit_file_keep` without a value.
 const DEFAULT_AUDIT_FILE_KEEP: u32 = 5;
+/// `audit_file_sync` without a value.
+const DEFAULT_AUDIT_FILE_SYNC: bool = false;
 
 impl Settings {
+    /// How `audit_file` is kept: its rotation and whether it's synced,
+    /// checked.
+    pub fn audit_file_options(&self) -> Result<crate::audit::FileOptions, String> {
+        // `false`, the default, said anywhere; `true` only with a file.
+        if self.audit_file.is_none() && self.audit_file_sync == Some(true) {
+            return Err("audit_file_sync = true needs audit_file".to_owned());
+        }
+        Ok(crate::audit::FileOptions {
+            rotation: self.audit_file_rotation()?,
+            sync: self.audit_file_sync.unwrap_or(DEFAULT_AUDIT_FILE_SYNC),
+        })
+    }
+
     /// `audit_file_max_bytes` and `audit_file_keep`, checked; `None`: no
     /// rotation by size.
     pub fn audit_file_rotation(&self) -> Result<Option<crate::audit::Rotation>, String> {
@@ -1059,6 +1079,7 @@ pub const KNOWN_KEYS: &[&str] = &[
     "audit_file",
     "audit_file_max_bytes",
     "audit_file_keep",
+    "audit_file_sync",
     "audit_otlp",
     "tls",
     "policy",
@@ -1975,7 +1996,7 @@ mod tests {
         assert_eq!(parse("").unwrap().policy_refresh_secs, 5);
         assert_eq!(all.shutdown_delay_secs, 5);
         assert_eq!(parse("").unwrap().shutdown_delay_secs, 0);
-        assert_eq!(KNOWN_KEYS.len(), 30);
+        assert_eq!(KNOWN_KEYS.len(), 31);
         assert_eq!(all.schedule(), crate::schedule::Intervals::new(720, 30));
         let profiles = all.generate_profiles().unwrap();
         assert_eq!(
@@ -2250,6 +2271,22 @@ mod tests {
             let error = parse(bad).unwrap_err();
             assert!(error.contains(says), "{bad}: {error}");
         }
+    }
+
+    /// Syncing the audit file: off by default, on when told, and on only
+    /// with `audit_file`.
+    #[test]
+    fn the_audit_file_is_synced_only_when_told() {
+        let file = "audit_file = \"a.log\"\n";
+        let sync = |body: &str| parse(body).map(|s| s.audit_file_options().unwrap().sync);
+        assert!(!sync(file).unwrap());
+        assert!(sync(&format!("{file}audit_file_sync = true")).unwrap());
+        let error = parse("audit_file_sync = true").unwrap_err();
+        assert!(error.contains("needs audit_file"), "{error}");
+        assert!(
+            parse("audit_file_sync = false").is_ok(),
+            "the default, said"
+        );
     }
 
     /// `[audit_otlp]`'s endpoint: https, or http on loopback; TLS files only

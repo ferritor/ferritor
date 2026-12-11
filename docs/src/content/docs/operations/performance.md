@@ -107,6 +107,25 @@ allowed 938,972 writes, recorded as many put outcomes, and stored as many
 rows, including the calls `ghz` cut off at its deadlines (every request
 runs to its end in a task of its own, whether its client waits or not).
 
+**Unless it's synced.** With `audit_file_sync = true` the writer `fsync`s
+the file after every batch, and every request in the batch waits for it. On
+this machine's NVMe SSD (btrfs), a sync took about 1.5 ms, measured
+2026-12-10 after `POOL=32 bench/setup.sh`, in each mode
+`C=10 DURATION=15s bench/scenarios.sh put_100 get_100` and the same with
+`C=50`, the server restarted with the other setting and unsealed
+(`bench/init.sh unseal`) between the two modes:
+
+| Scenario | Sync off | Sync on |
+|---|---|---|
+| `get_100`, 10 connections | 26,500/s; mean 0.37 ms | 5,390/s; mean 1.85 ms |
+| `get_100`, 50 connections | 78,200/s; mean 0.64 ms | 23,700/s; mean 2.10 ms |
+| `put_100`, 10 connections | 5,020/s; mean 1.99 ms | 1,890/s; mean 5.28 ms |
+| `put_100`, 50 connections | 9,340/s; mean 5.35 ms | 7,620/s; mean 6.56 ms |
+
+More connections share a sync, which is why 50 lose less than 10. A disk
+with a slower sync (network storage, a disk without a power-loss-protected
+cache) costs more: measure on yours.
+
 ## Deleted versions
 
 A deleted version stays in `secret_versions` until `purge` removes it,
