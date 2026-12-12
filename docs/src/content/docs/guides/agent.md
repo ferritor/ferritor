@@ -307,7 +307,9 @@ restart.
 `run` applies an edited config without a restart: it reads the file every
 5 seconds and reloads when its contents change (through a symlink, so a
 ConfigMap's update counts), and every template `source` it names, and on
-Linux reloads at SIGHUP too. `once` reads them once.
+Linux reloads at SIGHUP too (a Windows service at its `paramchange`
+control, [Windows](/guides/agent-windows#running-it)). `once` reads them
+once.
 
 - **All or nothing.** The new config is checked whole, as at startup, and
   every output it adds or changes is opened as at startup. Anything wrong,
