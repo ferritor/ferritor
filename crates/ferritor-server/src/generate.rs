@@ -190,9 +190,12 @@ pub enum GenerateError {
 
 impl Profile {
     /// `settings` checked: a name of lowercase letters, digits, `-` and `_`
-    /// (at most [`MAX_NAME_LEN`]), then either the characters
-    /// ([`Chars::new`]) or the bytes: from `MIN_BITS / 8` to [`MAX_BYTES`],
-    /// with an encoding, and none of the characters' keys.
+    /// (at most [`MAX_NAME_LEN`]), then either the characters (a length up
+    /// to [`MAX_LENGTH`], up to [`MAX_CHARSETS`] sets of printable ASCII,
+    /// minimums that fit and are met often enough, a `first` of the sets'
+    /// characters, at least [`MIN_BITS`]) or the bytes: from
+    /// `MIN_BITS / 8` to [`MAX_BYTES`], with an encoding, and none of the
+    /// characters' keys.
     pub fn new(settings: &ProfileSettings) -> Result<Self, String> {
         let name = &settings.name;
         if name.is_empty()
