@@ -1,6 +1,6 @@
 # AGENTS.md
 
-Guidance for coding agents (and people) working in this repository. `CLAUDE.md` is a symlink to this file, for tools that look for that name: edit this one.
+Guidance for coding agents (and people) working in this repository. `CLAUDE.md` only imports this file (`@AGENTS.md`), for tools that look for that name: edit this one.
 
 ferritor is a secret management service built on envelope encryption. User-facing facts (settings and defaults, commands, procedures, error reasons, metrics) live in `docs/`, one file per topic, and `README.md`; this file holds what a code change must not break. Read the topic's doc before changing an area, and keep the doc in step with the change.
 
