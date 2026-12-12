@@ -7,10 +7,11 @@ seo:
 
 The server writes its audit log, one JSON line per entry, to **a file of
 its own** (`audit_file`), to **an OpenTelemetry collector** (`[audit_otlp]`),
-or to both; secured mode needs at least one. Its own logs go to stderr.
-Ship the log off the host as it's written: see [Limits](#limits). In dev
-mode without either, the audit log goes to stdout, and nothing else does
-(`ferritor-server > audit.log`).
+to **syslog** (`[audit_syslog]`), or to several; secured mode needs at
+least one. With several, an entry counts as recorded only once every one
+has it. Its own logs go to stderr. Ship the log off the host as it's
+written: see [Limits](#limits). In dev mode without any, the audit log goes
+to stdout, and nothing else does (`ferritor-server > audit.log`).
 
 ## The file
 
@@ -146,6 +147,95 @@ jq -r --arg id "$INSTANCE" '.resourceLogs[]
 Route records by the `ferritor.audit` scope to storage of their own:
 whoever can read them sees who asked for what, and the collector's other
 pipelines (metrics, application logs) needn't keep them.
+
+## To syslog
+
+```toml
+[audit_syslog]
+socket = "/dev/log"                        # the local daemon: journald, rsyslog
+# endpoint = "tls://syslog.internal:6514"  # or a collector, RFC 5425
+# ca = "/etc/ferritor/syslog-ca.pem"       # optional, with tls://: a private CA
+# cert = "/etc/ferritor/audit-client.pem"  # optional, with tls://: mTLS, with key
+# key = "/etc/ferritor/audit-client-key.pem"
+facility = "authpriv"                      # the default
+```
+
+Every line becomes one syslog message whose text is the line exactly as
+written (without the newline), severity informational, the facility as
+configured (`authpriv` by default: `auth.log` on Debian, `secure` on Red
+Hat). One of two transports:
+
+- **`socket`: the local daemon**, one datagram per message, in the format
+  `syslog(3)` sends (`<86>ferritor-server[<pid>]: <line>`). A send returns
+  once the daemon's socket holds the message; a full one makes the server
+  wait, never drops it. The daemon forwards it as its config says.
+- **`endpoint`: a collector over TCP**, `tls://host:port` (RFC 5425, TLS on
+  aws-lc-rs like the rest of ferritor's) or `tcp://` on loopback only (the
+  log names every caller and path), RFC 5424 messages (`APP-NAME`
+  `ferritor-server`, `MSGID` `audit`, no structured data) framed by their
+  length, never by a newline.
+
+A send that fails or takes longer than the audit timeout refuses the
+requests waiting on it ([it fails closed](#fails-closed)), the server logs
+`AUDIT LOG NOT DELIVERED to syslog`, and the next line starts a new chain,
+in every output. The socket and the connection are opened when first used,
+so a daemon or collector that isn't up yet doesn't stop the server
+starting, and opened again after a failure: a daemon restarted is reached
+again at the next batch (a datagram that failed is sent once more on a new
+socket; a datagram is whole or not sent), a collector that closed the
+connection is noticed before the next batch and connected to again.
+
+**Syslog acknowledges nothing**, and that's the difference from the other
+outputs. Sent means the local daemon's socket took it, or the kernel took
+the bytes of a TCP connection: a connection that breaks loses what was in
+flight unnoticed (a TCP write is never repeated: part of it may have
+arrived, and a repeat would duplicate lines), and whatever the daemon or
+collector then drops by its own rules goes unnoticed too. Two rules to
+check:
+
+- **Rate limits.** journald drops a service's messages past its rate limit
+  (by default 10,000 in 30 s) and logs only that it did: a busy server
+  passes it in a second. Turn it off for the server's unit
+  (`LogRateLimitIntervalSec=0` in its `[Service]` section), or in
+  `journald.conf` (`RateLimitIntervalSec=0`). rsyslog's `imuxsock` has its
+  own (`ratelimit.interval`, `ratelimit.burst`); with `imjournal`, journald's
+  applies first.
+- **Message size.** A line is usually under 1 KiB, but an entry naming many
+  paths or labels is longer, and a daemon keeps only so much of a message:
+  rsyslog 8 KiB by default (`global(maxMessageSize="1m")`, set before its
+  inputs load), syslog-ng 64 KiB (`log-msg-size`); journald keeps a
+  datagram whole (200 KB tried). A cut line breaks its chain.
+
+What the daemon received is then whatever its config made of it. To verify,
+take the messages' text, in order, one per line. journald keeps it as sent
+(`_TRANSPORT=syslog` leaves out the server's own logs, which a service's
+stderr gives journald under the same name and PID):
+
+```sh
+journalctl -t ferritor-server _PID=<pid> _TRANSPORT=syslog -o cat | ferritor audit verify --public-key audit.pub.pem
+```
+
+When rsyslog reads the socket itself (`imuxsock`), its `%msg%` starts with
+the space after the tag's colon; a template without it writes lines that
+verify. When it reads from journald (`imjournal`), `%msg%` is the line as it
+is: use `%msg%\n` there.
+
+```text
+template(name="ferritor_audit" type="string" string="%msg:2:$%\n")
+if $programname == "ferritor-server" then {
+  action(type="omfile" file="/var/log/ferritor-audit.log" template="ferritor_audit")
+  stop
+}
+```
+
+For RFC 5424 messages over TCP, `%msg%` is the line as it is (no space to
+drop). Each server process's messages carry its `PROCID`: verify one
+process's at a time, as for OTLP's `service.instance.id`. As with OTLP, a
+chain lost whole leaves nothing to notice in what syslog kept, and nor does
+the server: `AUDIT LOG NOT DELIVERED` and `ferritor_audit_failures_total`
+count only the sends that failed, never what the daemon or collector dropped
+after taking it. Only an independent copy shows that loss: `audit_file` next
+to it, compared with what syslog kept.
 
 ## What's recorded
 

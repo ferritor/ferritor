@@ -57,7 +57,7 @@ on each use), leave `on_change` unset.
 | Its memory | undumpable (`PR_SET_DUMPABLE`) | its process's access list, and each of its threads', lets its own account only wait for it, end it and query it, never read its memory, take over a thread or change a list; SYSTEM and administrators with `SeDebugPrivilege` still can. The token's default access list says the same, so a thread started later gets it. An `on_change` command starts with the default list the token had before, like any other process of the account |
 | Telling the application | a signal or a command | a command, an `.exe` found as the path given, else in the system directory, the Windows directory or `PATH` (never the current directory). Not a batch file (refused: run it through `"cmd.exe", "/c"`). Its output goes to the agent's console if it has one, nowhere as a service |
 | Stopping | SIGTERM, SIGINT | Ctrl+C, Ctrl+Break, the console closing, a shutdown; as a service, the service control manager's stop |
-| [Reloading the config](/guides/agent#reloading-the-config) | the file or a template's `source` edited (looked at every 5 seconds), or SIGHUP | the same, but there's no SIGHUP. Keep the config, and every template `source`, writable by SYSTEM and Administrators only ([below](#the-agents-own-key-file-and-config)): whoever can write it chooses what the agent writes where, and the command it runs |
+| [Reloading the config](/guides/agent#reloading-the-config) | the file or a template's `source` edited (looked at every 5 seconds), or SIGHUP | the same, but there's no SIGHUP: as a service, its `paramchange` control (`sc.exe control <service> paramchange`) reloads at once. Keep the config, and every template `source`, writable by SYSTEM and Administrators only ([below](#the-agents-own-key-file-and-config)): whoever can write it chooses what the agent writes where, and the command it runs |
 | [Templates](/guides/agent#templates) | the file's mode and group | the same access list as any file of the output (its `mode`'s group bits for `group`). The `shell` filter writes for POSIX shells: PowerShell quotes differently, so use another filter for what PowerShell reads |
 
 Reading a consistent set works as on Linux: resolve `..data` once, then
@@ -114,6 +114,23 @@ to the output directory's parent. To render once before the application
 starts, run `ferritor-agent.exe once --config …` first, as `ExecStartPre`
 does under systemd. `Stop-Service ferritor-agent-app` stops it: the files
 stay as they are.
+
+`sc.exe control ferritor-agent-app paramchange` reloads the config at
+once, as SIGHUP does on Linux, without waiting for the next look at the
+file (the reload happens at the agent's next wait, once a round or a
+connection attempt in progress is done). Unchanged, it's reloaded all the
+same, which changes nothing.
+
+For metrics over OTLP (`[metrics] exporter = "otlp"`), a service gets the
+`OTEL_*` variables from its own environment, a `REG_MULTI_SZ` value
+`Environment` under its key, read when it starts:
+
+```powershell
+New-ItemProperty -Path HKLM:\SYSTEM\CurrentControlSet\Services\ferritor-agent-app `
+  -Name Environment -PropertyType MultiString `
+  -Value 'OTEL_EXPORTER_OTLP_ENDPOINT=https://otel-collector.internal:4317', 'OTEL_RESOURCE_ATTRIBUTES=host.name=app01'
+Restart-Service ferritor-agent-app
+```
 
 ## The agent's own key file and config
 

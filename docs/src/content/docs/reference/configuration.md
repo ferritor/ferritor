@@ -29,11 +29,11 @@ server.
 
 | | dev | secured |
 |---|---|---|
-| Configured by | no `[tls]`, no `[[policy]]` | `[tls]`, at least one `[[policy]]`, `audit_signing_key`, and `audit_file` or `[audit_otlp]` |
+| Configured by | no `[tls]`, no `[[policy]]` | `[tls]`, at least one `[[policy]]`, `audit_signing_key`, and `audit_file`, `[audit_otlp]` or `[audit_syslog]` |
 | Transport | plaintext | TLS, client certificate required |
 | Authorization | everyone may do everything | the policy |
 | Listens on | loopback only | any address |
-| Audit log | chained, signed only with `audit_signing_key`; on stdout unless `audit_file` or `[audit_otlp]` | chained and signed, in `audit_file`, at `[audit_otlp]`'s collector, or both |
+| Audit log | chained, signed only with `audit_signing_key`; on stdout unless `audit_file`, `[audit_otlp]` or `[audit_syslog]` | chained and signed, in `audit_file`, at `[audit_otlp]`'s collector, to `[audit_syslog]`, or several |
 | The server's log | stderr | stderr |
 
 Anything in between (TLS without a policy, a policy without TLS, secured
@@ -66,11 +66,12 @@ rebinding from a browser on the same machine.
 | `purge_interval_minutes` | 1440 | Scheduled tasks ([operations](/operations/running#scheduled-tasks)): how often purge runs, removing deleted versions past `purge_deleted_after_days`. 1 to 43200. Every server shares one schedule, through the data database: a task runs once per interval, on whichever server claims it, which sets the next due time from its own setting, so keep it alike on every server. |
 | `rewrap_interval_minutes` | 60 | How often rewrap runs, moving DEKs to each namespace's active KEK and retiring the KEK versions no row uses any more. 1 to 43200. |
 | `audit_signing_key` | (secured: required) | Ed25519 private key, PKCS#8 PEM, signing the audit log's checkpoints. Startup warns if group or others can read it. |
-| `audit_file` | (secured: it or `[audit_otlp]`; dev: stdout) | The file the audit log is appended to, created `0600` (startup warns if an existing one is readable by group or others). Reopened on SIGHUP, for rotation ([audit log](/operations/audit#the-file)). The server won't start if it can't open it, and refuses requests while it can't write to it. |
+| `audit_file` | (secured: it, `[audit_otlp]` or `[audit_syslog]`; dev: stdout) | The file the audit log is appended to, created `0600` (startup warns if an existing one is readable by group or others). Reopened on SIGHUP, for rotation ([audit log](/operations/audit#the-file)). The server won't start if it can't open it, and refuses requests while it can't write to it. |
 | `audit_file_max_bytes` | (unset: no rotation by size) | Rotate `audit_file` once it holds this many bytes (at least 1 MiB): renamed `<audit_file>.1`, older ones moving up, a new file started, each holding whole chains. For where nothing else rotates it (a pod). |
 | `audit_file_keep` | 5 | With `audit_file_max_bytes`: rotated files kept, 1 to 1000; the oldest is dropped. The file takes at most about `(audit_file_keep + 1) × audit_file_max_bytes`. |
 | `audit_file_sync` | false | `fsync` `audit_file` after every batch of entries, before they count as recorded, so a host crash or power loss loses none of them. A batch whose sync fails is refused, though its entries may still be on disk ([audit log](/operations/audit#fails-closed)). `true` needs `audit_file`. Several times slower reads ([performance](/operations/performance#where-the-time-goes)). Read at startup. |
-| `[audit_otlp]` | (secured: it or `audit_file`) | The audit log to an OpenTelemetry collector, OTLP log records over gRPC: `endpoint` (`https://`, or `http://` on loopback), optional `ca`, `cert` and `key` (PEM; `cert` and `key` together). An entry counts as recorded once the collector has acknowledged it; one that's down refuses requests ([audit log](/operations/audit#over-otlp)). Read at startup. |
+| `[audit_otlp]` | (secured: it, `audit_file` or `[audit_syslog]`) | The audit log to an OpenTelemetry collector, OTLP log records over gRPC: `endpoint` (`https://`, or `http://` on loopback), optional `ca`, `cert` and `key` (PEM; `cert` and `key` together). An entry counts as recorded once the collector has acknowledged it; one that's down refuses requests ([audit log](/operations/audit#over-otlp)). Read at startup. |
+| `[audit_syslog]` | (secured: it, `audit_file` or `[audit_otlp]`) | The audit log to syslog, one message per line: `socket` (the local daemon's datagram socket, `/dev/log`) or `endpoint` (a collector: `tls://host:port`, RFC 5425, or `tcp://` on loopback), one of them; with `tls://`, optional `ca`, `cert` and `key` (PEM; `cert` and `key` together); `facility` (`authpriv`; any of `syslog.conf`'s names). An entry counts as recorded once it's sent; a send that fails refuses requests. Syslog acknowledges nothing: what the daemon drops by its rate or size limits goes unnoticed, so set those ([audit log](/operations/audit#to-syslog)). Read at startup. |
 
 `[tls]` (secured mode):
 

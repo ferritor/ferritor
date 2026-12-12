@@ -4,6 +4,7 @@
 
 pub mod audit;
 pub mod audit_otlp;
+pub mod audit_syslog;
 pub mod authz;
 pub mod auto_unseal;
 #[cfg(feature = "aws-kms")]

@@ -21,10 +21,8 @@ certificates, a stored policy and the signed audit log on, as in production.
   = 32`. Values of 100 bytes, over the JSON API (HTTP/1.1, keep-alive).
 - 30 s per scenario, in `bench/scenarios.sh`'s order, on fresh databases.
 - The audit log to a local file: stdout redirected when these were
-  measured, the same writes `audit_file` makes now. With `[audit_otlp]`
-  every audited request also waits for the collector to acknowledge its
-  batch (one round trip per batch, shared by the requests queued in it),
-  which these results don't include: measure with your collector.
+  measured, the same writes `audit_file` makes now. A collector or syslog
+  costs more: see "Shipping the audit log", below.
 
 ## Results
 
@@ -125,6 +123,43 @@ this machine's NVMe SSD (btrfs), a sync took about 1.5 ms, measured
 More connections share a sync, which is why 50 lose less than 10. A disk
 with a slower sync (network storage, a disk without a power-loss-protected
 cache) costs more: measure on yours.
+
+**Shipping the audit log.** With `[audit_otlp]` every request waits for the
+collector to acknowledge its batch, and with `[audit_syslog]` for the send:
+the writer thread does each batch's outputs one after another, so their
+times add up, and the requests queued meanwhile share the next batch.
+Measured 2026-12-12 after `POOL=32 bench/setup.sh`,
+`C=10 DURATION=15s bench/scenarios.sh put_100 get_100` and the same with
+`C=50`, the server restarted with each output and unsealed between them. The
+collector: `otel/opentelemetry-collector-contrib` 0.142.0 on the same host
+(the host's network, a `nop` exporter, so it acknowledges at once: the
+least a collector costs), over plaintext gRPC on loopback. Syslog: the
+host's journald through `/dev/log`, next to `audit_file`:
+
+| Scenario | `audit_file` | `[audit_otlp]` alone | both | `audit_file` and journald |
+|---|---|---|---|---|
+| `get_100`, 10 connections | 53,900/s; mean 0.18 ms | 30,800/s; mean 0.32 ms | 19,200/s; mean 0.52 ms | 25,400/s; mean 0.39 ms |
+| `get_100`, 50 connections | 75,800/s; mean 0.66 ms | 66,200/s; mean 0.75 ms | 30,400/s; mean 1.64 ms | 31,500/s; mean 1.58 ms |
+| `put_100`, 10 connections | 5,070/s; mean 1.97 ms | 4,660/s; mean 2.14 ms | 4,790/s; mean 2.08 ms | 4,880/s; mean 2.05 ms |
+| `put_100`, 50 connections | 10,700/s; mean 4.69 ms | 10,600/s; mean 4.71 ms | 10,400/s; mean 4.82 ms | 10,400/s; mean 4.80 ms |
+
+Puts, bound by their commits, hardly notice. Reads do: each now waits for a
+round trip it didn't have, about 0.15 ms for the collector at 10
+connections. A collector across a network, with TLS, adds its own latency
+to every read, and so does a persistent queue if the pipeline acknowledges
+only once the queue has stored the batch (a batch processor ahead of the
+queue acknowledges before that): measure with yours.
+
+journald kept only 85,338 of the entries, and said so in its own log
+(`Suppressed 746258 messages`): its rate limit (10,000 messages in 30 s by
+default) let the rest go, and the server, which only sends, couldn't tell.
+So the journald column measures what the sends cost, not a log anyone could
+keep. Turn the limit off for the server's unit (`LogRateLimitIntervalSec=0`)
+before relying on journald: with it off, the production guide's unit (its
+hardening, `PrivateDevices=` included, which keeps `/dev/log`) on a Debian
+13 virtual machine sent 30,000 requests' entries through `/dev/log`, and
+the 30,122 lines journald kept verified as one complete chain
+([audit log](/operations/audit#to-syslog)).
 
 ## Deleted versions
 
