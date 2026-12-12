@@ -4,9 +4,14 @@
 //! dynamic secrets, which also change the value where it's checked.
 //!
 //! A profile is a length and a list of character sets, each with its own
-//! minimum. Profiles live in `ferritor.toml` alone, and are checked whole
-//! at load, so a bad profile fails at startup (or its SIGHUP reload), not
-//! at a generate later.
+//! minimum, or a number of random bytes and the encoding they're written
+//! in (`hex`, `base64`, `base64url`), for keys an application decodes.
+//! Profiles live in `ferritor.toml` alone, and are checked whole at load,
+//! so a bad profile fails at startup (or its SIGHUP reload), not at a
+//! generate later.
+//!
+//! Bytes are `getrandom`'s as they come, every value equally likely, then
+//! encoded; nothing is drawn again.
 //!
 //! Values are uniform among those meeting the rules: every character is
 //! drawn uniformly from the union of the sets (each character once, however
@@ -19,15 +24,20 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, PoisonError, RwLock};
 
+use base64::Engine as _;
+use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use serde::Deserialize;
 use zeroize::Zeroizing;
 
 /// The profile used when a generate names none; a profile of this name in
 /// the config replaces the built-in one.
 pub const DEFAULT_PROFILE: &str = "default";
-/// The longest value a profile may make.
+/// The longest value a character profile may make.
 pub const MAX_LENGTH: u32 = 100;
-/// The fewest bits a profile's values may carry (`length × log2(alphabet)`).
+/// The most random bytes a bytes profile may make (before encoding).
+pub const MAX_BYTES: u32 = 256;
+/// The fewest bits a profile's values may carry (`length × log2(alphabet)`,
+/// or `bytes × 8`).
 pub const MIN_BITS: f64 = 80.0;
 /// The most character sets in one profile.
 pub const MAX_CHARSETS: usize = 16;
@@ -43,17 +53,60 @@ pub const MAX_NAME_LEN: usize = 63;
 const LOAD_SAMPLE: u32 = 10_000;
 const LOAD_MIN_MET: u32 = LOAD_SAMPLE / 100;
 
-/// `[[generate_profile]]` as written in `ferritor.toml`.
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+/// `[[generate_profile]]` as written in `ferritor.toml`: characters
+/// (`length`, `charsets`, `first`) or bytes (`bytes`, `encoding`), never
+/// both.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct ProfileSettings {
     pub name: String,
-    pub length: u32,
+    #[serde(default)]
+    pub length: Option<u32>,
+    #[serde(default)]
     pub charsets: Vec<CharsetSettings>,
     /// The characters the first one is drawn from (every one also in a
     /// charset); unset, from the whole alphabet.
     #[serde(default)]
     pub first: Option<String>,
+    /// How many random bytes, written in `encoding`.
+    #[serde(default)]
+    pub bytes: Option<u32>,
+    #[serde(default)]
+    pub encoding: Option<Encoding>,
+}
+
+/// How a bytes profile writes its bytes.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+pub enum Encoding {
+    /// Two lowercase hex digits a byte.
+    #[serde(rename = "hex")]
+    Hex,
+    /// RFC 4648's base64, padded with `=`.
+    #[serde(rename = "base64")]
+    Base64,
+    /// RFC 4648's URL-safe base64 (`-` and `_`), unpadded.
+    #[serde(rename = "base64url")]
+    Base64Url,
+}
+
+impl Encoding {
+    fn encode(self, raw: &[u8]) -> Zeroizing<Vec<u8>> {
+        match self {
+            Self::Hex => {
+                let digit = |n: u8| if n < 10 { b'0' + n } else { b'a' + n - 10 };
+                let mut out = Zeroizing::new(Vec::with_capacity(raw.len() * 2));
+                for b in raw {
+                    out.push(digit(b >> 4));
+                    out.push(digit(b & 0x0f));
+                }
+                out
+            }
+            // `encode` sizes its buffer exactly, and `into_bytes` moves it:
+            // no copy of the value is left behind unwiped.
+            Self::Base64 => Zeroizing::new(STANDARD.encode(raw).into_bytes()),
+            Self::Base64Url => Zeroizing::new(URL_SAFE_NO_PAD.encode(raw).into_bytes()),
+        }
+    }
 }
 
 /// One character set of a profile: its characters, and how many of a
@@ -66,12 +119,24 @@ pub struct CharsetSettings {
     pub min: u32,
 }
 
-/// A profile, checked: the alphabet (the sets' union, each character once,
-/// in byte order) and, for each set, which of the alphabet's characters it
-/// holds and its minimum.
+/// A profile, checked.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Profile {
     name: String,
+    kind: Kind,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Kind {
+    Chars(Chars),
+    Bytes { bytes: usize, encoding: Encoding },
+}
+
+/// A character profile: the alphabet (the sets' union, each character
+/// once, in byte order) and, for each set, which of the alphabet's
+/// characters it holds and its minimum.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Chars {
     length: usize,
     alphabet: Vec<u8>,
     /// Per set: a flag per alphabet character, and the set's minimum.
@@ -94,14 +159,9 @@ pub enum GenerateError {
 
 impl Profile {
     /// `settings` checked: a name of lowercase letters, digits, `-` and `_`
-    /// (at most [`MAX_NAME_LEN`]); a length from 1 to [`MAX_LENGTH`]; from
-    /// 1 to [`MAX_CHARSETS`] sets, none empty, each character printable
-    /// ASCII but space (33 to 126) and in its set once; minimums adding up
-    /// to no more than the length; a `first` that isn't empty, holds each
-    /// character once and only characters of the charsets; at least
-    /// [`MIN_BITS`] (`first` counted for the first character); and
-    /// minimums that a value meets often enough (one in a hundred, by a
-    /// test batch, drawn with `first`).
+    /// (at most [`MAX_NAME_LEN`]), then either the characters
+    /// ([`Chars::new`]) or the bytes: from `MIN_BITS / 8` to [`MAX_BYTES`],
+    /// with an encoding, and none of the characters' keys.
     pub fn new(settings: &ProfileSettings) -> Result<Self, String> {
         let name = &settings.name;
         if name.is_empty()
@@ -116,13 +176,137 @@ impl Profile {
             ));
         }
         let at = |what: String| format!("generate_profile `{name}`: {what}");
-        if !(1..=MAX_LENGTH).contains(&settings.length) {
+        let kind = match (settings.bytes, settings.length) {
+            (Some(_), Some(_)) => {
+                return Err(at(
+                    "has both bytes and length: a profile makes one or the other".into(),
+                ));
+            }
+            (Some(bytes), None) => {
+                if !settings.charsets.is_empty() || settings.first.is_some() {
+                    return Err(at(
+                        "bytes are raw bytes: leave out charsets and first".into()
+                    ));
+                }
+                let Some(encoding) = settings.encoding else {
+                    return Err(at(
+                        "bytes needs an encoding: \"hex\", \"base64\" or \"base64url\"".into(),
+                    ));
+                };
+                if bytes > MAX_BYTES {
+                    return Err(at(format!("bytes ({bytes}) must be at most {MAX_BYTES}")));
+                }
+                let bits = f64::from(bytes) * 8.0;
+                if bits < MIN_BITS {
+                    return Err(at(format!(
+                        "{bytes} bytes carry {bits:.0} bits, under {MIN_BITS:.0}: make it at \
+                         least {}",
+                        (MIN_BITS / 8.0).ceil()
+                    )));
+                }
+                Kind::Bytes {
+                    bytes: bytes as usize,
+                    encoding,
+                }
+            }
+            (None, length) => {
+                if settings.encoding.is_some() {
+                    return Err(at("encoding is for bytes, which it lacks".into()));
+                }
+                let Some(length) = length else {
+                    return Err(at("needs length and charsets, or bytes and encoding".into()));
+                };
+                Kind::Chars(Chars::new(settings, length, &at)?)
+            }
+        };
+        Ok(Self {
+            name: name.clone(),
+            kind,
+        })
+    }
+
+    /// The built-in `default`: 32 characters of lowercase, uppercase,
+    /// digits and `-_.`, at least one of each, starting with a letter or a
+    /// digit. Only characters that need no quoting in a shell, YAML, a
+    /// `.env` file or a URL, and no escaping inside a JSON or TOML string,
+    /// so a value survives being pasted where no one encodes it; and never a leading `-`, which a
+    /// command line reads as an option. About 193 bits.
+    pub fn default_settings() -> ProfileSettings {
+        const LOWER: &str = "abcdefghijklmnopqrstuvwxyz";
+        const UPPER: &str = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+        const DIGITS: &str = "0123456789";
+        let set = |chars: &str| CharsetSettings {
+            chars: chars.to_owned(),
+            min: 1,
+        };
+        ProfileSettings {
+            name: DEFAULT_PROFILE.to_owned(),
+            length: Some(32),
+            charsets: vec![set(LOWER), set(UPPER), set(DIGITS), set("-_.")],
+            first: Some(format!("{LOWER}{UPPER}{DIGITS}")),
+            ..ProfileSettings::default()
+        }
+    }
+
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// A new value, from the system's random number generator.
+    pub fn generate(&self) -> Result<Zeroizing<Vec<u8>>, GenerateError> {
+        self.generate_from(&mut OsBytes::default())
+    }
+
+    fn generate_from(&self, source: &mut impl Bytes) -> Result<Zeroizing<Vec<u8>>, GenerateError> {
+        match &self.kind {
+            Kind::Chars(chars) => {
+                for _ in 0..MAX_DRAWS {
+                    let value = chars.draw(source).map_err(GenerateError::Random)?;
+                    if chars.meets(&value) {
+                        return Ok(value);
+                    }
+                }
+                Err(GenerateError::TooRare(self.name.clone()))
+            }
+            Kind::Bytes { bytes, encoding } => {
+                let mut raw = Zeroizing::new(vec![0; *bytes]);
+                for b in raw.iter_mut() {
+                    *b = source.next().map_err(GenerateError::Random)?;
+                }
+                Ok(encoding.encode(&raw))
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn chars(&self) -> Option<&Chars> {
+        match &self.kind {
+            Kind::Chars(chars) => Some(chars),
+            Kind::Bytes { .. } => None,
+        }
+    }
+}
+
+impl Chars {
+    /// The characters checked: a length from 1 to [`MAX_LENGTH`]; from 1
+    /// to [`MAX_CHARSETS`] sets, none empty, each character printable
+    /// ASCII but space (33 to 126) and in its set once; minimums adding up
+    /// to no more than the length; a `first` that isn't empty, holds each
+    /// character once and only characters of the charsets; at least
+    /// [`MIN_BITS`] (`first` counted for the first character); and
+    /// minimums that a value meets often enough (one in a hundred, by a
+    /// test batch, drawn with `first`).
+    fn new(
+        settings: &ProfileSettings,
+        length: u32,
+        at: &impl Fn(String) -> String,
+    ) -> Result<Self, String> {
+        if !(1..=MAX_LENGTH).contains(&length) {
             return Err(at(format!(
-                "length ({}) must be from 1 to {MAX_LENGTH}",
-                settings.length
+                "length ({length}) must be from 1 to {MAX_LENGTH}"
             )));
         }
-        let length = settings.length as usize;
+        let length = length as usize;
         if settings.charsets.is_empty() || settings.charsets.len() > MAX_CHARSETS {
             return Err(at(format!(
                 "needs from 1 to {MAX_CHARSETS} charsets, has {}",
@@ -162,7 +346,7 @@ impl Profile {
             })
             .collect();
         let minimums: u64 = settings.charsets.iter().map(|s| u64::from(s.min)).sum();
-        if minimums > u64::from(settings.length) {
+        if minimums > length as u64 {
             return Err(at(format!(
                 "the minimums add up to {minimums}, past the length ({length})"
             )));
@@ -205,7 +389,6 @@ impl Profile {
             )));
         }
         let profile = Self {
-            name: name.clone(),
             length,
             alphabet,
             sets,
@@ -228,47 +411,6 @@ impl Profile {
             )));
         }
         Ok(profile)
-    }
-
-    /// The built-in `default`: 32 characters of lowercase, uppercase,
-    /// digits and `-_.`, at least one of each, starting with a letter or a
-    /// digit. Only characters that need no quoting in a shell, YAML, a
-    /// `.env` file or a URL, and no escaping inside a JSON or TOML string,
-    /// so a value survives being pasted where no one encodes it; and never a leading `-`, which a
-    /// command line reads as an option. About 193 bits.
-    pub fn default_settings() -> ProfileSettings {
-        const LOWER: &str = "abcdefghijklmnopqrstuvwxyz";
-        const UPPER: &str = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
-        const DIGITS: &str = "0123456789";
-        let set = |chars: &str| CharsetSettings {
-            chars: chars.to_owned(),
-            min: 1,
-        };
-        ProfileSettings {
-            name: DEFAULT_PROFILE.to_owned(),
-            length: 32,
-            charsets: vec![set(LOWER), set(UPPER), set(DIGITS), set("-_.")],
-            first: Some(format!("{LOWER}{UPPER}{DIGITS}")),
-        }
-    }
-
-    pub fn name(&self) -> &str {
-        &self.name
-    }
-
-    /// A new value, from the system's random number generator.
-    pub fn generate(&self) -> Result<Zeroizing<Vec<u8>>, GenerateError> {
-        self.generate_from(&mut OsBytes::default())
-    }
-
-    fn generate_from(&self, bytes: &mut impl Bytes) -> Result<Zeroizing<Vec<u8>>, GenerateError> {
-        for _ in 0..MAX_DRAWS {
-            let value = self.draw(bytes).map_err(GenerateError::Random)?;
-            if self.meets(&value) {
-                return Ok(value);
-            }
-        }
-        Err(GenerateError::TooRare(self.name.clone()))
     }
 
     /// `length` characters, each uniform over the alphabet (the first over
@@ -429,7 +571,7 @@ mod tests {
     fn settings(length: u32, charsets: &[(&str, u32)]) -> ProfileSettings {
         ProfileSettings {
             name: "p".to_owned(),
-            length,
+            length: Some(length),
             charsets: charsets
                 .iter()
                 .map(|(chars, min)| CharsetSettings {
@@ -437,7 +579,7 @@ mod tests {
                     min: *min,
                 })
                 .collect(),
-            first: None,
+            ..ProfileSettings::default()
         }
     }
 
@@ -454,8 +596,8 @@ mod tests {
         let default = profiles.get(DEFAULT_PROFILE).ok_or("no default")?;
         let mut expected: Vec<u8> = format!("{LOWER}{UPPER}{DIGITS}-_.").into_bytes();
         expected.sort_unstable();
-        assert_eq!(default.alphabet, expected);
-        assert_eq!(default.alphabet.len(), 65);
+        assert_eq!(default.chars().ok_or("not characters")?.alphabet, expected);
+        assert_eq!(default.chars().ok_or("not characters")?.alphabet.len(), 65);
         let mut source = SplitMix(3);
         for _ in 0..1_000 {
             let value = default.generate_from(&mut source)?;
@@ -526,7 +668,7 @@ mod tests {
         own.name = DEFAULT_PROFILE.to_owned();
         let profiles = profiles(&[own])?;
         let default = profiles.get(DEFAULT_PROFILE).ok_or("no default")?;
-        assert_eq!(default.length, 24);
+        assert_eq!(default.chars().ok_or("not characters")?.length, 24);
         assert_eq!(profiles.len(), 1);
         Ok(())
     }
@@ -593,6 +735,7 @@ mod tests {
             20,
             &[(LOWER, 1), (UPPER, 1), (DIGITS, 1), ("!@#$%^&*STUVWXYZ", 2)],
         ))?;
+        let profile = profile.chars().ok_or("not characters")?;
         assert_eq!(profile.alphabet.len(), 26 + 26 + 10 + 8);
         assert!(profile.meets(b"aA1SSaaaaaaaaaaaaaaa"));
         assert!(!profile.meets(b"aA1Saaaaaaaaaaaaaaaa"));
@@ -612,7 +755,7 @@ mod tests {
         for _ in 0..5_000 {
             let value = profile.generate_from(&mut source)?;
             assert_eq!(value.len(), 20);
-            assert!(profile.meets(&value));
+            assert!(profile.chars().is_some_and(|c| c.meets(&value)));
             for c in value.iter() {
                 *counts.entry(*c).or_default() += 1;
             }
@@ -655,12 +798,102 @@ mod tests {
         Ok(())
     }
 
+    fn bytes(bytes: u32, encoding: Option<Encoding>) -> ProfileSettings {
+        ProfileSettings {
+            name: "key".to_owned(),
+            bytes: Some(bytes),
+            encoding,
+            ..ProfileSettings::default()
+        }
+    }
+
+    /// A bytes profile's value is the random bytes exactly as they came,
+    /// encoded: decoding it gives them back, in every encoding, at the
+    /// length the encoding makes of them.
+    #[test]
+    fn a_bytes_profile_encodes_the_bytes_as_they_come() -> TestResult {
+        let unhex = |value: &[u8]| -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+            value
+                .chunks(2)
+                .map(|pair| Ok(u8::from_str_radix(std::str::from_utf8(pair)?, 16)?))
+                .collect()
+        };
+        for (encoding, length, alphabet) in [
+            (Encoding::Hex, 64, "0123456789abcdef"),
+            (
+                Encoding::Base64,
+                44,
+                "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/=",
+            ),
+            (
+                Encoding::Base64Url,
+                43,
+                "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_",
+            ),
+        ] {
+            let profile = Profile::new(&bytes(32, Some(encoding)))?;
+            for seed in 0..200 {
+                let value = profile.generate_from(&mut SplitMix(seed))?;
+                let mut source = SplitMix(seed);
+                let raw = (0..32)
+                    .map(|_| source.next())
+                    .collect::<Result<Vec<u8>, _>>()?;
+                assert_eq!(value.len(), length, "{encoding:?}");
+                assert!(value.iter().all(|c| alphabet.as_bytes().contains(c)));
+                let decoded = match encoding {
+                    Encoding::Hex => unhex(&value)?,
+                    Encoding::Base64 => STANDARD.decode(&*value)?,
+                    Encoding::Base64Url => URL_SAFE_NO_PAD.decode(&*value)?,
+                };
+                assert_eq!(decoded, raw, "{encoding:?}");
+            }
+            assert_eq!(profile.generate()?.len(), length);
+        }
+        // Padded only where the length calls for it.
+        let value = Profile::new(&bytes(30, Some(Encoding::Base64)))?.generate()?;
+        assert_eq!(value.len(), 40);
+        assert!(!value.contains(&b'='));
+        Ok(())
+    }
+
+    #[test]
+    fn bad_bytes_profiles_are_refused_at_load() {
+        let refused = |s: ProfileSettings, why: &str| {
+            let error = Profile::new(&s).err().unwrap_or_default();
+            assert!(error.contains(why), "{error:?} lacks {why:?}");
+        };
+        refused(bytes(32, None), "bytes needs an encoding");
+        refused(bytes(9, Some(Encoding::Hex)), "9 bytes carry 72 bits");
+        refused(bytes(0, Some(Encoding::Hex)), "0 bytes carry 0 bits");
+        refused(bytes(257, Some(Encoding::Hex)), "bytes (257)");
+        let mut both = bytes(32, Some(Encoding::Hex));
+        both.length = Some(20);
+        refused(both, "both bytes and length");
+        let mut with_charsets = bytes(32, Some(Encoding::Hex));
+        with_charsets.charsets = settings(20, &[(LOWER, 0)]).charsets;
+        refused(with_charsets, "leave out charsets and first");
+        let mut with_first = bytes(32, Some(Encoding::Hex));
+        with_first.first = Some("a".to_owned());
+        refused(with_first, "leave out charsets and first");
+        let mut encoding_alone = settings(20, &[(LOWER, 0)]);
+        encoding_alone.encoding = Some(Encoding::Base64);
+        refused(encoding_alone, "encoding is for bytes");
+        let mut neither = settings(20, &[(LOWER, 0)]);
+        neither.length = None;
+        refused(neither, "needs length and charsets, or bytes and encoding");
+        assert!(Profile::new(&bytes(10, Some(Encoding::Hex))).is_ok());
+        assert!(Profile::new(&bytes(256, Some(Encoding::Base64Url))).is_ok());
+    }
+
     #[test]
     fn reloading_swaps_the_profiles() -> TestResult {
         let in_force = Profiles::default();
         assert!(in_force.get("p").is_none());
         in_force.reload(profiles(&[settings(20, &[(LOWER, 0), (DIGITS, 0)])])?);
-        assert_eq!(in_force.get("p").map(|p| p.length), Some(20));
+        assert_eq!(
+            in_force.get("p").and_then(|p| p.chars().map(|c| c.length)),
+            Some(20)
+        );
         assert!(in_force.get(DEFAULT_PROFILE).is_some());
         Ok(())
     }

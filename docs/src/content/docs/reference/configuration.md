@@ -202,12 +202,18 @@ shell, YAML, a `.env` file or a URL, and no escaping inside a JSON or TOML
 string, so a value pasted somewhere unencoded still works, and a leading `-` never reads as an
 option. For every printable character, replace it (below).
 
+A profile makes characters (`length`, `charsets`, `first`) or, for a key an
+application decodes (a cookie or HMAC key, an AES key), random bytes
+written as text (`bytes`, `encoding`): one or the other, never keys of both.
+
 | Key | | |
 |---|---|---|
 | `name` | required | Lowercase letters, digits, `-` and `_`, 1 to 63 characters; each name once. What `--profile` names. |
-| `length` | required | The value's characters, 1 to 100. |
-| `charsets` | required | 1 to 16 sets, each `{ chars = "…", min = N }`: its characters (printable ASCII 33 to 126, no space, each once in its set) and the fewest of them a value holds (default 0). A character in two sets is no likelier for it, and counts toward both minimums. |
+| `length` | required for characters | The value's characters, 1 to 100. |
+| `charsets` | required for characters | 1 to 16 sets, each `{ chars = "…", min = N }`: its characters (printable ASCII 33 to 126, no space, each once in its set) and the fewest of them a value holds (default 0). A character in two sets is no likelier for it, and counts toward both minimums. |
 | `first` | (every charset's) | The characters the first one is drawn from, each also in a charset, each once: a value starting with `-` reads as an option on a command line, and some systems want a password to start with a letter. Uniform over `first`, the rest over every charset. |
+| `bytes` | required for bytes | How many random bytes, 10 to 256 (80 bits at least), used as they come from the operating system. |
+| `encoding` | required for bytes | How they're written: `"hex"` (lowercase, two characters a byte), `"base64"` (RFC 4648, padded with `=`: 32 bytes are 44 characters) or `"base64url"` (RFC 4648's URL-safe alphabet, `-` and `_`, unpadded: 32 bytes are 43). |
 
 ```toml
 [[generate_profile]]
@@ -237,6 +243,11 @@ charsets = [
   { chars = "0123456789", min = 1 },
   { chars = '''!"#$%&'()*+,-./:;<=>?@[\]^_`{|}~''', min = 1 },
 ]
+
+[[generate_profile]]       # a 256-bit key: `base64 -d` gives the 32 bytes back
+name = "key"
+bytes = 32
+encoding = "base64"
 ```
 
 Refused at load, so a bad profile stops the server starting (or its
@@ -247,7 +258,8 @@ character counted by `first`'s: 20 of 70 is about
 122, 16 letters and digits about 95, 8 digits about 27, refused); and
 minimums so rare that fewer than one value in a hundred meets them (a test
 batch, the same at every load), since a value missing one is drawn again
-whole. Sets holding `"` or `\` are easiest as literal strings, `'…'` or
+whole; and for bytes, fewer than 10 or more than 256, no `encoding`, or
+any of `length`, `charsets` and `first` beside them. Sets holding `"` or `\` are easiest as literal strings, `'…'` or
 `'''…'''`. Each server has its own profiles, and refuses a name it doesn't
 have rather than use another: keep them alike on every server.
 

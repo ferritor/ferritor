@@ -264,7 +264,10 @@ data_database_url = "postgres://ferritor:ferritor@localhost:5434/ferritor_data"
 # the first one is drawn from (each also in a charset). Without one named
 # "default", a built-in one: 32 characters of letters, digits and -_., at
 # least one of each kind, starting with a letter or a digit. Use literal
-# strings ('...' or '''...''') for sets holding " or \. Reloaded on SIGHUP.
+# strings ('...' or '''...''') for sets holding " or \. A key an application
+# decodes is `bytes` (10 to 256) and `encoding` ("hex", "base64" padded, or
+# "base64url" unpadded) instead of length, charsets and first: e.g.
+# name = "key", bytes = 32, encoding = "base64". Reloaded on SIGHUP.
 #[[generate_profile]]
 #name = "example"
 #length = 20

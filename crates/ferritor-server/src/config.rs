@@ -1986,7 +1986,8 @@ mod tests {
              {IDENTITY}\n\
              [seal]\nprovider = \"shamir\"\n\
              [metrics]\nexporter = \"prometheus\"\nlisten_addr = \"0.0.0.0:9464\"\ntls = true\nclient_ca = \"ca.pem\"\n\
-             [[generate_profile]]\nname = \"pin\"\nlength = 30\ncharsets = [{{ chars = \"0123456789\", min = 0 }}]\n"
+             [[generate_profile]]\nname = \"pin\"\nlength = 30\ncharsets = [{{ chars = \"0123456789\", min = 0 }}]\n\
+             [[generate_profile]]\nname = \"key\"\nbytes = 32\nencoding = \"base64url\"\n"
         );
         let all = parse(&all).unwrap();
         assert_eq!(all.rate_limit.identity.len(), 1);
@@ -2001,7 +2002,7 @@ mod tests {
         let profiles = all.generate_profiles().unwrap();
         assert_eq!(
             profiles.keys().collect::<Vec<_>>(),
-            ["default", "pin"],
+            ["default", "key", "pin"],
             "the config's profiles and the built-in default"
         );
         assert_eq!(parse("").unwrap().schedule(), Ok(crate::schedule::DEFAULT));
@@ -2024,6 +2025,10 @@ mod tests {
             (
                 "[[generate_profile]]\nname = \"short\"\nlength = 8\ncharsets = [{ chars = \"0123456789\" }]",
                 "27 bits",
+            ),
+            (
+                "[[generate_profile]]\nname = \"key\"\nbytes = 32\nencoding = \"base32\"",
+                "variant constructor base32",
             ),
         ] {
             let error = parse(bad).unwrap_err();
