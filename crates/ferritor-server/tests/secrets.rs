@@ -1,6 +1,8 @@
 //! Secret CRUD against real keys and data databases (one each per test, see
 //! `ferritor-testkit`), plus an end-to-end pass over gRPC for status codes.
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
 use ferritor_core::labels::LabelError;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -2175,14 +2177,20 @@ async fn a_generated_secret_follows_its_profile() {
     let env = Env::unsealed().await.unwrap();
     let pin = ferritor_server::generate::ProfileSettings {
         name: "pin".to_owned(),
-        length: 30,
+        length: Some(30),
         charsets: vec![ferritor_server::generate::CharsetSettings {
             chars: "0123456789".to_owned(),
             min: 0,
         }],
-        first: None,
+        ..Default::default()
     };
-    let profiles = ferritor_server::generate::profiles(&[pin]).unwrap();
+    let key = ferritor_server::generate::ProfileSettings {
+        name: "key".to_owned(),
+        bytes: Some(32),
+        encoding: Some("base64".to_owned()),
+        ..Default::default()
+    };
+    let profiles = ferritor_server::generate::profiles(&[pin, key]).unwrap();
     let secrets = Secrets::new(
         Arc::clone(&env.seal),
         Datastore::new(env.data.pool().clone()),
@@ -2229,8 +2237,17 @@ async fn a_generated_secret_follows_its_profile() {
         "reminded, as flagged"
     );
 
+    // A bytes profile: 32 random bytes, stored base64-encoded.
+    secrets
+        .generate(&ANON, "app/cookie", Some("key"), None, &none)
+        .await
+        .unwrap();
+    let key = secrets.get(&ANON, "app/cookie", None).await.unwrap().value;
+    assert_eq!(key.len(), 44);
+    assert_eq!(STANDARD.decode(&*key).unwrap().len(), 32);
+
     let raw = String::from_utf8_lossy(&env.audit.raw()).into_owned();
-    for value in [&value, &pin] {
+    for value in [&value, &pin, &key] {
         assert!(!raw.contains(&*String::from_utf8_lossy(value)));
     }
     let outcomes: Vec<serde_json::Value> = env
@@ -2251,6 +2268,7 @@ async fn a_generated_secret_follows_its_profile() {
             json!({"version": 1, "trimmed": 0, "profile": "default", "expected_version": 0}),
             json!({"version": 2, "trimmed": 0, "profile": "pin",
                    "labels_set": ["ferritor.rotation"]}),
+            json!({"version": 1, "trimmed": 0, "profile": "key"}),
         ]
     );
     env.destroy().await.unwrap();
