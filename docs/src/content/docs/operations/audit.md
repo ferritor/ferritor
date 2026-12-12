@@ -343,11 +343,12 @@ ferritor report --since 2026-10-01 --until 2026-11-01 \
   `ferritor.rotation` now, any class.
 - **The ages now**, from the server: the root key's and each namespace's
   active KEK's (since, due), and every flagged secret's live version, the
-  overdue ones marked (or, if the server gives no due dates, marked
-  unknown, `null` in JSON, never "not overdue"): from one listing, each
+  overdue ones marked: from one listing, each
   version against its own due date (its class's maximum age), as of the
   listing's start by the clock of the machine running the report (keep it
-  in time).
+  in time). A server older than the CLI gives no due dates: the ages of
+  the secrets are then a problem (use a CLI of the server's version), never
+  "not overdue".
 - Text for reading, `--format json` for keeping; never a value (the log
   has none). Each event names its chain and sequence number: an entry
   given twice (a file and its copy) counts once, and within a chain the

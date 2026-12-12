@@ -176,7 +176,8 @@ stored (never written, or every version purged) is `NOT_FOUND`.
   flagging a secret with a class: an older server refuses any value but
   `true`, and leaves a classed secret out of its gauges and its `--overdue`
   listings. A `ferritor` CLI older than the server lists and reports only
-  the `true` ones.
+  the `true` ones; one newer than the server refuses `list --flagged`, and
+  its `report` shows no secret ages: use the CLI of the server's version.
 
 ## Generated secrets
 

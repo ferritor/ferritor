@@ -393,40 +393,38 @@ impl Now {
     }
 }
 
-async fn secrets_listed(
-    client: &mut SecretsClient,
-    legacy: bool,
-) -> anyhow::Result<Vec<pb::SecretMetadata>> {
+/// Every secret flagged for rotation, any class's. A server older than
+/// this CLI ignores `flagged` and would list every secret: it gives no due
+/// dates, so its first page is refused, and no other asked for.
+async fn secrets_listed(client: &mut SecretsClient) -> anyhow::Result<Vec<pb::SecretMetadata>> {
     let mut found = Vec::new();
     let mut token = String::new();
     loop {
         let reply = answer(
             client
                 .list_secrets(pb::ListSecretsRequest {
-                    // Every class's, not only `true`'s; a server older than
-                    // `flagged` ignores it, but knows the label filter, and
-                    // had no classes.
-                    flagged: !legacy,
-                    labels: if legacy {
-                        [(
-                            ferritor_core::labels::ROTATION.to_owned(),
-                            ferritor_core::labels::ROTATION_ON.to_owned(),
-                        )]
-                        .into()
-                    } else {
-                        Default::default()
-                    },
+                    flagged: true,
                     page_token: token,
                     ..Default::default()
                 })
                 .await,
         )?;
+        if reply.secrets.iter().any(|s| s.rotation_due_unix.is_none()) {
+            return Err(older_server());
+        }
         found.extend(reply.secrets);
         if reply.next_page_token.is_empty() {
             return Ok(found);
         }
         token = reply.next_page_token;
     }
+}
+
+fn older_server() -> anyhow::Error {
+    anyhow::anyhow!(
+        "the server gave no due dates: it's older than this CLI, so use a CLI of the server's \
+         version"
+    )
 }
 
 /// The ages, as far as the server will tell this caller: what it won't
@@ -467,17 +465,9 @@ async fn now(system: &mut SystemClient, secrets: &mut SecretsClient) -> Now {
         return now;
     }
     match flagged_and_overdue(secrets).await {
-        Ok((flagged, Some(overdue))) => {
+        Ok((flagged, overdue)) => {
             now.flagged = flagged;
             now.overdue = Some(overdue);
-        }
-        Ok((flagged, None)) => {
-            now.flagged = flagged;
-            now.problems.push(
-                "the server gave no due dates for the flagged secrets (a server older than \
-                 this CLI): which are overdue isn't known"
-                    .to_owned(),
-            );
         }
         Err(e) => now
             .problems
@@ -492,23 +482,16 @@ async fn now(system: &mut SystemClient, secrets: &mut SecretsClient) -> Now {
 /// class's), against the time the listing began, by this machine's clock
 /// (the server doesn't give its own). Separate listings of the overdue
 /// ones would be separate observations, which writes in between can split.
-/// `None` for the overdue state if a secret came without a due date (a
-/// server older than this CLI, which ignores `flagged`): the flagged ones
-/// are then listed by the label alone, and their history stands.
 async fn flagged_and_overdue(secrets: &mut SecretsClient) -> anyhow::Result<FlaggedAndOverdue> {
     let at = OffsetDateTime::now_utc().unix_timestamp();
-    let flagged = secrets_listed(secrets, false).await?;
-    match overdue_at(&flagged, at) {
-        Some(overdue) => Ok((flagged, Some(overdue))),
-        // An older server listed every secret, flagged or not: again, by the
-        // label it knows.
-        None => Ok((secrets_listed(secrets, true).await?, None)),
-    }
+    let flagged = secrets_listed(secrets).await?;
+    let overdue = overdue_at(&flagged, at).ok_or_else(older_server)?;
+    Ok((flagged, overdue))
 }
 
 type FlaggedAndOverdue = (
     Vec<pb::SecretMetadata>,
-    Option<std::collections::BTreeSet<(String, u32)>>,
+    std::collections::BTreeSet<(String, u32)>,
 );
 
 /// The versions of `flagged` due at or before `at`: as the server's overdue
