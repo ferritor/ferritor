@@ -167,8 +167,12 @@ pub struct Settings {
     /// Read at startup.
     pub audit_file_sync: Option<bool>,
     /// The audit log to an OpenTelemetry collector ([`AuditOtlpSettings`]),
-    /// instead of `audit_file` or with it. Secured mode needs one of them.
+    /// instead of `audit_file` or with it. Secured mode needs one of them
+    /// (or `[audit_syslog]`).
     pub audit_otlp: Option<AuditOtlpSettings>,
+    /// The audit log to syslog ([`AuditSyslogSettings`]), instead of the
+    /// others or with them.
+    pub audit_syslog: Option<AuditSyslogSettings>,
     pub tls: Option<TlsSettings>,
     #[serde(default)]
     pub policy: Vec<policy::Rule>,
@@ -263,6 +267,31 @@ pub struct AuditOtlpSettings {
     /// neither.
     pub cert: Option<PathBuf>,
     pub key: Option<PathBuf>,
+}
+
+/// `[audit_syslog]`: every audit line a syslog message, its text the line
+/// as written (see `audit_syslog`): to the local daemon's socket
+/// (`socket`), or a collector over TCP (`endpoint`), one of them. An entry
+/// counts as recorded once it's sent (and in the other outputs): a send
+/// that fails refuses requests. Syslog has no acknowledgement: what the
+/// daemon or collector drops (its rate or size limits, a broken connection
+/// in flight) isn't known. Read at startup.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct AuditSyslogSettings {
+    /// The local daemon's datagram socket, `/dev/log` usually.
+    pub socket: Option<PathBuf>,
+    /// A collector: `tls://host:6514` (RFC 5425), or `tcp://` on loopback
+    /// only.
+    pub endpoint: Option<String>,
+    /// With `tls://`: a CA (PEM) to trust besides the public roots.
+    pub ca: Option<PathBuf>,
+    /// With `tls://`: a client certificate and key (PEM) to present
+    /// (mTLS), both or neither.
+    pub cert: Option<PathBuf>,
+    pub key: Option<PathBuf>,
+    /// The facility, by name (`authpriv` by default).
+    pub facility: Option<String>,
 }
 
 /// `[seal]`: `provider = "shamir"` (the default: operators' shares),
@@ -497,6 +526,8 @@ pub enum SecurityError {
     },
     #[error("setting up TLS")]
     Tls(#[from] tls::TlsSetupError),
+    #[error("{0}")]
+    Config(String),
 }
 
 impl Settings {
@@ -567,6 +598,9 @@ impl Settings {
         if let Some(otlp) = &settings.audit_otlp {
             audit_otlp_endpoint(otlp).map_err(config::ConfigError::Message)?;
         }
+        if let Some(syslog) = &settings.audit_syslog {
+            audit_syslog_target(syslog).map_err(config::ConfigError::Message)?;
+        }
         settings
             .audit_file_options()
             .map_err(config::ConfigError::Message)?;
@@ -580,10 +614,14 @@ impl Settings {
                             .to_owned(),
                     ));
                 }
-                if settings.audit_file.is_none() && settings.audit_otlp.is_none() {
+                if settings.audit_file.is_none()
+                    && settings.audit_otlp.is_none()
+                    && settings.audit_syslog.is_none()
+                {
                     return Err(config::ConfigError::Message(
-                        "secured mode needs audit_file or [audit_otlp] (or both): the audit log \
-                         goes to a file or a collector of its own, never stdout"
+                        "secured mode needs audit_file, [audit_otlp] or [audit_syslog] (or \
+                         several): the audit log goes to a file, a collector or syslog, never \
+                         stdout"
                             .to_owned(),
                     ));
                 }
@@ -748,6 +786,40 @@ impl Settings {
             endpoint: otlp.endpoint.clone(),
             ca_pem: otlp.ca.as_deref().map(read).transpose()?,
             client,
+        }))
+    }
+
+    /// `[audit_syslog]`, its files read; `None` without the section.
+    pub fn audit_syslog(
+        &self,
+    ) -> Result<Option<crate::audit_syslog::SyslogSettings>, SecurityError> {
+        let Some(syslog) = &self.audit_syslog else {
+            return Ok(None);
+        };
+        let (target, facility) = audit_syslog_target(syslog).map_err(SecurityError::Config)?;
+        let target = match target {
+            Target::Socket(path) => crate::audit_syslog::SyslogTarget::Socket(path),
+            Target::Tcp { host, port, tls } => crate::audit_syslog::SyslogTarget::Tcp {
+                host,
+                port,
+                tls: tls
+                    .then(|| -> Result<_, SecurityError> {
+                        Ok(crate::audit_syslog::SyslogTls {
+                            ca_pem: syslog.ca.as_deref().map(read).transpose()?,
+                            client: match (&syslog.cert, &syslog.key) {
+                                (Some(cert), Some(key)) => {
+                                    Some((read(cert)?, Zeroizing::new(read(key)?)))
+                                }
+                                _ => None,
+                            },
+                        })
+                    })
+                    .transpose()?,
+            },
+        };
+        Ok(Some(crate::audit_syslog::SyslogSettings {
+            target,
+            facility,
         }))
     }
 }
@@ -946,6 +1018,99 @@ fn audit_otlp_endpoint(otlp: &AuditOtlpSettings) -> Result<(), String> {
     Ok(())
 }
 
+/// Where `[audit_syslog]` sends, checked.
+enum Target {
+    Socket(PathBuf),
+    Tcp { host: String, port: u16, tls: bool },
+}
+
+/// `[audit_syslog]` checked: a socket or an endpoint, one of them; the
+/// endpoint `tls://`, or `tcp://` on loopback only (never the log in the
+/// clear off this host, loopback decided as plaintext serving decides it,
+/// never by DNS); TLS files with `tls://` only; a facility syslog knows.
+fn audit_syslog_target(syslog: &AuditSyslogSettings) -> Result<(Target, u8), String> {
+    let facility = match &syslog.facility {
+        None => crate::audit_syslog::facility(crate::audit_syslog::DEFAULT_FACILITY),
+        Some(name) => crate::audit_syslog::facility(name),
+    }
+    .ok_or_else(|| {
+        let names: Vec<&str> = crate::audit_syslog::FACILITIES
+            .iter()
+            .map(|(name, _)| *name)
+            .collect();
+        format!(
+            "audit_syslog.facility {:?} isn't a syslog facility: one of {}",
+            syslog.facility.as_deref().unwrap_or_default(),
+            names.join(", ")
+        )
+    })?;
+    if syslog.cert.is_some() != syslog.key.is_some() {
+        return Err("audit_syslog.cert and audit_syslog.key go together".to_owned());
+    }
+    let target = match (&syslog.socket, &syslog.endpoint) {
+        (Some(_), Some(_)) | (None, None) => {
+            return Err(
+                "[audit_syslog] needs socket (the local daemon's, /dev/log) or endpoint (a \
+                 collector, tls://host:6514), one of them"
+                    .to_owned(),
+            );
+        }
+        (Some(socket), None) => {
+            if syslog.ca.is_some() || syslog.cert.is_some() {
+                return Err(
+                    "audit_syslog.ca, cert and key are for a tls:// endpoint, not a socket"
+                        .to_owned(),
+                );
+            }
+            Target::Socket(socket.clone())
+        }
+        (None, Some(endpoint)) => {
+            let uri: axum::http::Uri = endpoint
+                .parse()
+                .map_err(|_| format!("audit_syslog.endpoint {endpoint:?} isn't a URL"))?;
+            let tls = match uri.scheme_str() {
+                Some("tls") => true,
+                Some("tcp") => false,
+                _ => {
+                    return Err(format!(
+                        "audit_syslog.endpoint {endpoint:?} must be tls://host:port (tcp:// \
+                         only on loopback)"
+                    ));
+                }
+            };
+            let (Some(host), Some(port)) = (uri.host(), uri.port_u16()) else {
+                return Err(format!(
+                    "audit_syslog.endpoint {endpoint:?} needs a host and a port \
+                     (tls://host:6514)"
+                ));
+            };
+            if !matches!(uri.path(), "" | "/") || uri.query().is_some() {
+                return Err(format!(
+                    "audit_syslog.endpoint {endpoint:?} is a host and a port, no path"
+                ));
+            }
+            if !tls && !crate::http::is_loopback_host(host) {
+                return Err(format!(
+                    "audit_syslog.endpoint {endpoint:?} must be tls:// (tcp:// only on loopback: \
+                     the audit log names every caller and path)"
+                ));
+            }
+            if !tls && (syslog.ca.is_some() || syslog.cert.is_some()) {
+                return Err(format!(
+                    "audit_syslog.ca, cert and key need a tls:// endpoint, not {endpoint:?}"
+                ));
+            }
+            // An IPv6 address comes bracketed: connected to without them.
+            let host = host
+                .trim_start_matches('[')
+                .trim_end_matches(']')
+                .to_owned();
+            Target::Tcp { host, port, tls }
+        }
+    };
+    Ok((target, facility))
+}
+
 /// A KMS endpoint, checked: the root key goes in the wrap's request body,
 /// so never in the clear off this host. Loopback as plaintext serving
 /// decides it, never by DNS.
@@ -1091,6 +1256,7 @@ pub const KNOWN_KEYS: &[&str] = &[
     "audit_file_keep",
     "audit_file_sync",
     "audit_otlp",
+    "audit_syslog",
     "tls",
     "policy",
     "rate_limit",
@@ -1951,6 +2117,7 @@ mod tests {
                 "seal",
                 "metrics",
                 "audit_otlp",
+                "audit_syslog",
             ]
             .contains(key)
         }) {
@@ -1963,6 +2130,8 @@ mod tests {
         // has audit_file, and both are allowed).
         assert!(EXAMPLE.contains("#[audit_otlp]"));
         assert!(secured.audit_otlp.is_some());
+        assert!(EXAMPLE.contains("#[audit_syslog]"));
+        assert!(secured.audit_syslog.is_some());
         assert!(EXAMPLE.contains("#[seal.awskms]") && EXAMPLE.contains("#[seal.gcpkms]"));
         // An array of tables, commented out as a whole.
         assert!(EXAMPLE.contains("#[[generate_profile]]"));
@@ -2000,6 +2169,7 @@ mod tests {
              [seal]\nprovider = \"shamir\"\n\
              [metrics]\nexporter = \"prometheus\"\nlisten_addr = \"0.0.0.0:9464\"\ntls = true\nclient_ca = \"ca.pem\"\n\
              [rotation_class]\npci = 30\nsox = 90\n\
+             [audit_syslog]\nendpoint = \"tls://syslog:6514\"\nca = \"ca.pem\"\ncert = \"c.pem\"\nkey = \"k.pem\"\nfacility = \"local0\"\n\
              [[generate_profile]]\nname = \"pin\"\nlength = 30\ncharsets = [{{ chars = \"0123456789\", min = 0 }}]\n\
              [[generate_profile]]\nname = \"key\"\nbytes = 32\nencoding = \"base64url\"\n"
         );
@@ -2011,7 +2181,8 @@ mod tests {
         assert_eq!(parse("").unwrap().policy_refresh_secs, 5);
         assert_eq!(all.shutdown_delay_secs, 5);
         assert_eq!(parse("").unwrap().shutdown_delay_secs, 0);
-        assert_eq!(KNOWN_KEYS.len(), 32);
+        assert_eq!(KNOWN_KEYS.len(), 33);
+        assert!(all.audit_syslog.is_some());
         assert_eq!(all.schedule(), crate::schedule::Intervals::new(720, 30));
         let profiles = all.generate_profiles().unwrap();
         assert_eq!(
@@ -2258,6 +2429,12 @@ mod tests {
         ))
         .unwrap();
         assert!(otlp.audit_file.is_none() && otlp.audit_otlp.is_some());
+        // Syslog alone too.
+        let syslog = parse(&format!(
+            "{top}\n[audit_syslog]\nsocket = \"/dev/log\"\n{table}\n{POLICY}"
+        ))
+        .unwrap();
+        assert!(syslog.audit_file.is_none() && syslog.audit_syslog.is_some());
     }
 
     /// Rotation by size: both settings with `audit_file`, at least 1 MiB,
@@ -2351,6 +2528,61 @@ mod tests {
         ] {
             let error = otlp(bad).unwrap_err();
             assert!(error.contains(says), "{bad}: {error}");
+        }
+    }
+
+    /// `[audit_syslog]`: a socket or an endpoint, one of them; `tls://`, or
+    /// `tcp://` on loopback; TLS files only with `tls://`, a certificate
+    /// with its key; a facility syslog knows.
+    #[test]
+    fn audit_syslog_is_reached_safely() {
+        let syslog = |body: &str| parse(&format!("[audit_syslog]\n{body}\n"));
+        for ok in [
+            "socket = \"/dev/log\"",
+            "socket = \"/dev/log\"\nfacility = \"local3\"",
+            "endpoint = \"tls://logs.internal:6514\"",
+            "endpoint = \"tcp://127.0.0.1:514\"",
+            "endpoint = \"tcp://[::1]:514\"",
+            "endpoint = \"tls://l:6514\"\nca = \"ca.pem\"\ncert = \"c.pem\"\nkey = \"k.pem\"",
+        ] {
+            assert!(syslog(ok).is_ok(), "{ok}");
+        }
+        let settings = syslog("endpoint = \"tcp://[::1]:514\"").unwrap();
+        let Some(crate::audit_syslog::SyslogSettings {
+            target: crate::audit_syslog::SyslogTarget::Tcp { host, port, tls },
+            facility,
+        }) = settings.audit_syslog().unwrap()
+        else {
+            panic!("not tcp");
+        };
+        assert_eq!(
+            (host.as_str(), port, tls.is_none(), facility),
+            ("::1", 514, true, 10)
+        );
+        for (bad, says) in [
+            ("", "needs socket"),
+            (
+                "socket = \"/dev/log\"\nendpoint = \"tls://l:6514\"",
+                "one of them",
+            ),
+            ("endpoint = \"tcp://logs.internal:514\"", "must be tls://"),
+            ("endpoint = \"udp://127.0.0.1:514\"", "must be tls://"),
+            ("endpoint = \"tls://logs.internal\"", "a host and a port"),
+            ("endpoint = \"tls://l:6514/x\"", "no path"),
+            (
+                "endpoint = \"tls://l:6514\"\ncert = \"c.pem\"",
+                "go together",
+            ),
+            (
+                "endpoint = \"tcp://localhost:514\"\nca = \"ca.pem\"",
+                "need a tls://",
+            ),
+            ("socket = \"/dev/log\"\nca = \"ca.pem\"", "not a socket"),
+            ("socket = \"/dev/log\"\nfacility = \"security\"", "authpriv"),
+            ("socket = \"/dev/log\"\nformat = \"json\"", "unknown field"),
+        ] {
+            let error = syslog(bad).unwrap_err();
+            assert!(error.contains(says), "{bad:?}: {error}");
         }
     }
 

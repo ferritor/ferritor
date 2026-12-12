@@ -82,7 +82,7 @@ a `ferritor.toml` it's in dev mode, and says so:
 
 ```
 WARN dev mode without audit_signing_key: the audit log is chained but unsigned, so edits to it can't be proven
-INFO dev mode without audit_file or [audit_otlp]: the audit log goes to stdout
+INFO dev mode without audit_file, [audit_otlp] or [audit_syslog]: the audit log goes to stdout
 INFO serving gRPC and the JSON API; sealed addr=127.0.0.1:7070 mode="dev mode: plaintext, everyone allowed, loopback only"
 ```
 

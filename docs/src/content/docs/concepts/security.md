@@ -382,6 +382,15 @@ still open chain, back past its last checkpoint, reads as unterminated
 only by shipping the log off the host as it's written, so a copy outside
 the host's reach has every line.
 
+**Syslog loses entries unnoticed.** `[audit_syslog]` fails closed only on a
+send that fails: syslog acknowledges nothing. What a TCP connection had in
+flight when it broke, and what the daemon or collector drops by its own
+rules (journald's rate limit, rsyslog's 8 KiB messages, a queue that
+overflows), is gone without the server or the requests knowing, and a
+chain lost whole there leaves no gap to see. Whoever controls the daemon's
+config can drop entries the same way. A file or a collector acknowledging
+over OTLP next to it shows what syslog missed ([audit](/operations/audit#to-syslog)).
+
 **Lost commits.** A database failover that loses acknowledged commits can
 reuse version numbers, bring back a destroyed KEK or a revoked policy, or
 lose a KEK for good. Both databases need synchronous replication and a
