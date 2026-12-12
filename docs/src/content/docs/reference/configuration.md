@@ -59,10 +59,10 @@ rebinding from a browser on the same machine.
 | `keyring_refresh_secs` | 60 | How often an unsealed server reloads its KEKs, to follow rotations by other servers. 0 turns the periodic refresh off. |
 | `policy_refresh_secs` | 5 | How often an unsealed server checks whether the stored policies changed (one tiny read), reloading them if so: the longest a change through another server takes to reach this one. 0 turns the poll off. (Separately, every server re-reads and re-verifies the whole set once a minute, on its own schedule.) |
 | `shutdown_delay_secs` | 0 | On the first SIGINT/SIGTERM, how long to keep serving while reporting not ready before draining (at most 300). See [operations](/operations/running). |
-| `rotation_max_age_days` | 90 | Rotation reminders: how many days a secret with the rotation flag (`ferritor.rotation=true`, see [secrets](/guides/secrets#metadata-and-labels)) may go without a new version, counted from its current version's creation. A reminder only: nothing is refused for age. 1 to 3650. |
+| `rotation_max_age_days` | 90 | Rotation reminders: how many days a secret with the rotation flag (`ferritor.rotation=true`, see [secrets](/guides/secrets#metadata-and-labels)) may go without a new version, counted from its current version's creation; a class's secrets go by its own (below). A reminder only: nothing is refused for age. 1 to 3650. |
 | `kek_max_age_days` | 365 | How many days a namespace's active KEK may live before a rotation is due. 1 to 3650. |
 | `root_key_max_age_days` | 365 | How many days the root key may go without a rekey (which needs the share holders). 1 to 3650. |
-| `rotation_warn_days` | 14 | How many days before its maximum something counts as due soon: 1 to 3650, and below the shortest of the three maximums. |
+| `rotation_warn_days` | 14 | How many days before its maximum something counts as due soon: 1 to 3650, and below the shortest of the three maximums and of every rotation class. |
 | `purge_interval_minutes` | 1440 | Scheduled tasks ([operations](/operations/running#scheduled-tasks)): how often purge runs, removing deleted versions past `purge_deleted_after_days`. 1 to 43200. Every server shares one schedule, through the data database: a task runs once per interval, on whichever server claims it, which sets the next due time from its own setting, so keep it alike on every server. |
 | `rewrap_interval_minutes` | 60 | How often rewrap runs, moving DEKs to each namespace's active KEK and retiring the KEK versions no row uses any more. 1 to 43200. |
 | `audit_signing_key` | (secured: required) | Ed25519 private key, PKCS#8 PEM, signing the audit log's checkpoints. Startup warns if group or others can read it. |
@@ -191,6 +191,32 @@ within 5 seconds, its own retry (after 200 ms) included.
 | `listen_addr` | `127.0.0.1:9464` | Prometheus only: `GET /metrics`, on a listener of its own. Never the main `listen_addr` or `[identity] listen_addr`. |
 | `tls` | `false` on loopback, `true` elsewhere | Prometheus only: TLS with the server's certificate, which needs secured mode. `false` off loopback serves plaintext there (a startup warning says so): only on a network you trust with what metrics show. |
 | `client_ca` | (none) | Prometheus over TLS only: the CA (PEM) whose client certificates scrapers present. Without it, anyone who reaches the port reads the metrics. |
+
+<a id="rotation-classes"></a>`[rotation_class]`: maximum ages by name, for
+secrets under different rules (`ferritor.rotation=pci` is due by `pci`'s
+age, `ferritor.rotation=true` by `rotation_max_age_days`). None by default;
+reloaded on SIGHUP. A name is lowercase letters, digits, `-` and `_`,
+starting with a letter and ending with a letter or digit, at most 32, and
+not `true`, `false`, `default` or `unknown` (the gauges' names for `true`'s
+secrets and for a class the config lacks); an age is 1 to 3650 days, above
+`rotation_warn_days`. The names are yours: ferritor knows no regime's
+rules.
+
+```toml
+[rotation_class]
+pci = 30
+sox = 90
+iso27001 = 180
+```
+
+A write flagging a class the server's config doesn't have is refused
+(`UNKNOWN_ROTATION_CLASS`), so keep the classes alike on every server. A
+class taken out while secrets still carry it leaves them flagged: they're
+counted by the shortest age configured (never dropped from the
+reminders), as `class="unknown"` in the gauges, with
+`ferritor_secrets_rotation_unknown_class` saying how many and a warning in
+the server's log; flag them again (`ferritor list --flagged`) or put the
+class back.
 
 <a id="generated-secrets"></a>`[[generate_profile]]`: how `ferritor generate`
 makes a value ([generated secrets](/guides/secrets#generated-secrets)). Any

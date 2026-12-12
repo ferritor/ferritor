@@ -1865,6 +1865,15 @@ impl From<SecretsError> for Status {
                     HashMap::from([("profile".to_owned(), profile.clone())]),
                 ),
             ),
+            E::UnknownRotationClass(ref class) => Status::with_error_details(
+                Code::FailedPrecondition,
+                error_chain(&e),
+                ErrorDetails::with_error_info(
+                    reason::UNKNOWN_ROTATION_CLASS,
+                    messages::DOMAIN,
+                    HashMap::from([("class".to_owned(), class.clone())]),
+                ),
+            ),
             E::Watch(
                 full @ (crate::watch::SubscribeError::Full
                 | crate::watch::SubscribeError::IdentityFull(_)),
@@ -1953,6 +1962,7 @@ fn secret_metadata(m: SecretMetadata) -> pb::SecretMetadata {
         path: m.path.to_string(),
         version: m.version,
         created_at_unix: m.created_at.unix_timestamp(),
+        rotation_due_unix: None,
     }
 }
 
@@ -2092,6 +2102,7 @@ impl SecretsService for Secrets {
         let req = request.into_inner();
         let labels: Labels = req.labels.into_iter().collect();
         let age = crate::secrets::AgeFilter {
+            flagged: req.flagged,
             overdue: req.overdue,
             older_than_days: req.older_than_days,
         };
@@ -2107,7 +2118,17 @@ impl SecretsService for Secrets {
             )
             .await?;
         Ok(Response::new(pb::ListSecretsResponse {
-            secrets: page.secrets.into_iter().map(secret_metadata).collect(),
+            secrets: page
+                .secrets
+                .into_iter()
+                .map(|m| {
+                    let due = page.rotation_due.get(&m.path).map(|d| d.unix_timestamp());
+                    pb::SecretMetadata {
+                        rotation_due_unix: due,
+                        ..secret_metadata(m)
+                    }
+                })
+                .collect(),
             next_page_token: page.next_page_token,
         }))
     }

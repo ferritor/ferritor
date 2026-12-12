@@ -1561,8 +1561,8 @@ async fn metadata_and_labels_follow_a_secret() {
 
 /// The rotation flag, `ferritor.rotation=true`, is a label like any
 /// other on a secret: set with a put or on its own, removed, filtered on.
-/// Only `true` is stored: `false` and anything else are refused, as is an
-/// unknown `ferritor.` key, and nothing changes.
+/// `false` and a value no class could have are refused, as is an unknown
+/// `ferritor.` key, and nothing changes (classes: below).
 #[tokio::test]
 async fn the_rotation_flag_is_true_or_absent() {
     let env = Env::unsealed().await.unwrap();
@@ -1590,8 +1590,8 @@ async fn the_rotation_flag_is_true_or_absent() {
         ("ferritor.rotation", "false", LabelError::RotationFalse),
         (
             "ferritor.rotation",
-            "yes",
-            LabelError::RotationValue("yes".to_owned()),
+            "Yes",
+            LabelError::RotationValue("Yes".to_owned()),
         ),
         (
             "ferritor.rotate",
@@ -1629,6 +1629,171 @@ async fn the_rotation_flag_is_true_or_absent() {
         .await
         .unwrap();
     assert!(off.is_empty());
+    env.destroy().await.unwrap();
+}
+
+/// Rotation classes: `ferritor.rotation=<class>` is due by its class's
+/// age, and listed by it; a class the server lacks is refused on every
+/// write, nothing stored; a secret's class changes with a label write alone
+/// (no version), due by the new class at once, and the audit log records
+/// the flag's value before and after.
+#[tokio::test]
+async fn a_secrets_rotation_class_is_the_configs_and_can_change() {
+    let env = Env::unsealed().await.unwrap();
+    let policy = ferritor_server::rotation::DEFAULT
+        .with_classes([("pci".to_owned(), 30)].into())
+        .unwrap();
+    let secrets = Secrets::new(
+        Arc::clone(&env.seal),
+        Datastore::new(env.data.pool().clone()),
+        Arc::clone(&env.gate),
+    )
+    .with_rotation(Arc::new(ferritor_server::rotation::Rotation::new(policy)));
+    let pci = labels(&[("ferritor.rotation", "pci")]);
+    let default = labels(&[("ferritor.rotation", "true")]);
+    // 60 days old: overdue as pci (30 days), not by the default (90).
+    for (path, set) in [("app/card", &pci), ("app/db", &default)] {
+        secrets
+            .put_labeled(&ANON, path, b"x", None, set)
+            .await
+            .unwrap();
+        backdate(&env, path, 60).await.unwrap();
+    }
+    secrets.put(&ANON, "app/plain", b"x").await.unwrap();
+    let card = secrets.metadata(&ANON, "app/card").await.unwrap();
+    let created = card.current_created_at.unwrap();
+    assert_eq!(
+        secrets.rotation_due(&card),
+        Some(created + time::Duration::days(30))
+    );
+
+    let list = |filter: Labels, age: AgeFilter| {
+        let secrets = &secrets;
+        async move {
+            let page = secrets
+                .list_filtered(&ANON, "app", 0, "", &filter, age)
+                .await
+                .unwrap();
+            page.secrets
+                .iter()
+                .map(|m| {
+                    let due = page
+                        .rotation_due
+                        .get(&m.path)
+                        .map(|due| (*due - m.created_at).whole_days());
+                    (m.path.to_string(), due)
+                })
+                .collect::<Vec<_>>()
+        }
+    };
+    let flagged = AgeFilter {
+        flagged: true,
+        ..AgeFilter::default()
+    };
+    let overdue = AgeFilter {
+        overdue: true,
+        ..AgeFilter::default()
+    };
+    let path = |p: &str, due: Option<i64>| (p.to_owned(), due);
+    // Every flagged one, any class, each due by its own; one class by
+    // the label.
+    assert_eq!(
+        list(Labels::new(), flagged).await,
+        [path("app/card", Some(30)), path("app/db", Some(90))]
+    );
+    assert_eq!(
+        list(pci.clone(), flagged).await,
+        [path("app/card", Some(30))]
+    );
+    assert_eq!(
+        list(Labels::new(), AgeFilter::default()).await,
+        [
+            path("app/card", Some(30)),
+            path("app/db", Some(90)),
+            path("app/plain", None)
+        ]
+    );
+    assert_eq!(
+        list(Labels::new(), overdue).await,
+        [path("app/card", Some(30))]
+    );
+
+    // A class this server lacks: refused on every write, nothing stored.
+    let sox = labels(&[("ferritor.rotation", "sox")]);
+    fn unknown<T>(result: Result<T, SecretsError>) -> bool {
+        matches!(result, Err(SecretsError::UnknownRotationClass(class)) if class == "sox")
+    }
+    assert!(unknown(
+        secrets
+            .put_labeled(&ANON, "app/plain", b"y", None, &sox)
+            .await
+    ));
+    assert!(unknown(
+        secrets.generate(&ANON, "app/plain", None, None, &sox).await
+    ));
+    assert!(unknown(
+        secrets
+            .update_labels(&ANON, "app/plain", &sox, &[])
+            .await
+            .map(|_| ())
+    ));
+    let plain = secrets.metadata(&ANON, "app/plain").await.unwrap();
+    assert_eq!((plain.versions, plain.labels.len()), (1, 0));
+
+    // `app/db` becomes PCI: no new version, overdue by pci's age at once.
+    secrets
+        .update_labels(&ANON, "app/db", &pci, &[])
+        .await
+        .unwrap();
+    assert_eq!(
+        list(Labels::new(), overdue).await,
+        [path("app/card", Some(30)), path("app/db", Some(30))]
+    );
+    assert_eq!(secrets.metadata(&ANON, "app/db").await.unwrap().versions, 1);
+    // `app/card` stops being flagged.
+    secrets
+        .update_labels(
+            &ANON,
+            "app/card",
+            &Labels::new(),
+            &["ferritor.rotation".to_owned()],
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        list(Labels::new(), flagged).await,
+        [path("app/db", Some(30))]
+    );
+
+    // The flag's value before and after, for each write that touched it;
+    // never for one that didn't, and never another label's value.
+    let touched: Vec<serde_json::Value> = env
+        .audit
+        .lines()
+        .iter()
+        .filter_map(|line| serde_json::from_str(line).ok())
+        .filter(|entry: &serde_json::Value| {
+            entry["event"] == "outcome" && entry["result"] == "succeeded"
+        })
+        .map(|entry| {
+            json!([
+                entry["operation"],
+                entry["target"]["path"],
+                entry["details"]["rotation"],
+                entry["details"]["rotation_before"],
+            ])
+        })
+        .collect();
+    assert_eq!(
+        touched,
+        [
+            json!(["put", "app/card", "pci", null]),
+            json!(["put", "app/db", "true", null]),
+            json!(["put", "app/plain", null, null]),
+            json!(["label", "app/db", "pci", "true"]),
+            json!(["label", "app/card", null, "pci"]),
+        ]
+    );
     env.destroy().await.unwrap();
 }
 
@@ -1703,21 +1868,68 @@ async fn the_rotation_counts_come_from_both_databases() {
     env.secrets.delete(&ANON, "app/gone").await.unwrap();
     let store = Datastore::new(env.data.pool().clone());
     let now = time::OffsetDateTime::now_utc();
-    let hour = time::Duration::hours(1);
-    // Every flagged live version created before the overdue cutoff.
+    // Two more flagged by class: one the counts know (`pci`), one they
+    // don't (`old`: a class taken out of the config; the store doesn't
+    // check, only `Secrets` does).
+    env.secrets.put(&ANON, "app/card", b"x").await.unwrap();
+    env.secrets.put(&ANON, "app/old", b"x").await.unwrap();
+    for (path, class) in [("app/card", "pci"), ("app/old", "old")] {
+        store
+            .change_labels(
+                &ferritor_core::path::SecretPath::parse(path).unwrap(),
+                &labels(&[("ferritor.rotation", class)]),
+                &[],
+            )
+            .await
+            .unwrap()
+            .commit()
+            .await
+            .unwrap();
+    }
+    let counts = |known: Vec<(&'static str, i64, i64)>, unknown: (i64, i64)| {
+        let store = store.clone();
+        async move {
+            let at = |hours: i64| now + time::Duration::hours(hours);
+            let known: Vec<_> = known
+                .into_iter()
+                .map(|(class, overdue, soon)| (class.to_owned(), at(overdue), at(soon)))
+                .collect();
+            let rows = store
+                .rotation_counts(&known, (at(unknown.0), at(unknown.1)))
+                .await
+                .unwrap();
+            rows.into_iter()
+                .map(|r| (r.class, (r.overdue, r.due_soon, r.flagged)))
+                .collect::<std::collections::BTreeMap<_, _>>()
+        }
+    };
+    let class = |name: &str| Some(name.to_owned());
+    // Every flagged live version created before its class's overdue
+    // cutoff; `old`, unknown, by the unknown cutoffs.
     assert_eq!(
-        store.rotation_counts(now + hour, now + hour).await.unwrap(),
-        (2, 0)
+        counts(vec![("true", 1, 1), ("pci", 1, 1)], (1, 1)).await,
+        [
+            (None, (1, 0, 1)),
+            (class("pci"), (1, 0, 1)),
+            (class("true"), (2, 0, 2)),
+        ]
+        .into()
     );
-    // After it, and before the due-soon one.
+    // Each class by its own cutoffs: `true` due soon, `pci` current,
+    // the unknown one overdue.
     assert_eq!(
-        store.rotation_counts(now - hour, now + hour).await.unwrap(),
-        (0, 2)
+        counts(vec![("true", -1, 1), ("pci", -1, -1)], (1, 1)).await,
+        [
+            (None, (1, 0, 1)),
+            (class("pci"), (0, 0, 1)),
+            (class("true"), (0, 2, 2)),
+        ]
+        .into()
     );
-    // After both: current.
+    // A class the counts weren't given is unknown: `pci` too, here.
     assert_eq!(
-        store.rotation_counts(now - hour, now - hour).await.unwrap(),
-        (0, 0)
+        counts(vec![("true", -1, -1)], (-1, 1)).await,
+        [(None, (0, 2, 2)), (class("true"), (0, 0, 2))].into()
     );
 
     let ages = Keystore::new(env.keys.pool().clone())
@@ -1800,10 +2012,12 @@ async fn listing_by_age_finds_whats_overdue_and_due_soon() {
             })
     };
     let overdue = AgeFilter {
+        flagged: false,
         overdue: true,
         older_than_days: None,
     };
     let older = |days| AgeFilter {
+        flagged: false,
         overdue: false,
         older_than_days: Some(days),
     };
@@ -1817,6 +2031,7 @@ async fn listing_by_age_finds_whats_overdue_and_due_soon() {
     );
     // Due soon too: flagged, past 60 days.
     let soon = AgeFilter {
+        flagged: false,
         overdue: true,
         older_than_days: Some(60),
     };
@@ -2267,7 +2482,8 @@ async fn a_generated_secret_follows_its_profile() {
         [
             json!({"version": 1, "trimmed": 0, "profile": "default", "expected_version": 0}),
             json!({"version": 2, "trimmed": 0, "profile": "pin",
-                   "labels_set": ["ferritor.rotation"]}),
+                   "labels_set": ["ferritor.rotation"],
+                   "rotation": "true", "rotation_before": null}),
             json!({"version": 1, "trimmed": 0, "profile": "key"}),
         ]
     );

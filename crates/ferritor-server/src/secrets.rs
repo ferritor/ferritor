@@ -149,6 +149,15 @@ pub enum SecretsError {
          ([[generate_profile]]); keep them alike on every server"
     )]
     UnknownProfile(String),
+    /// A `ferritor.rotation` naming a class this server's config doesn't
+    /// have (`[rotation_class]`): never stored, so a typo isn't a secret
+    /// silently on the shortest age.
+    #[error(
+        "this server has no rotation class `{0}`: classes are the config's \
+         ([rotation_class]); keep them alike on every server, or use `true` for \
+         rotation_max_age_days"
+    )]
+    UnknownRotationClass(String),
     #[error("couldn't generate a value")]
     Generate(#[source] crate::generate::GenerateError),
     /// A watch of nothing, or of more than `watch::MAX_ITEMS`.
@@ -209,6 +218,7 @@ impl SecretsError {
             | Self::TooManyLabels { .. }
             | Self::WatchSize { .. } => "invalid_argument",
             Self::UnknownProfile(_) => "unknown_profile",
+            Self::UnknownRotationClass(_) => "unknown_rotation_class",
             Self::Watch(_) => "unavailable",
             Self::Denied(_) => "denied",
             Self::Unaudited(_) => "unaudited",
@@ -328,33 +338,80 @@ pub struct Secret {
     pub value: Zeroizing<Vec<u8>>,
 }
 
-/// A listing's age filter (`ferritor list --overdue --older-than <n>d`):
-/// `overdue` keeps only the secrets with the rotation flag, past
-/// `rotation_max_age_days`, or older than `older_than_days` if that's given
-/// too (an age cutoff, the overdue ones included, not the due-soon window);
-/// `older_than_days` alone keeps any secret whose live
-/// version is older than that. Neither: no filter. An age is the live
-/// version's, from its creation.
+/// A listing's rotation filter (`ferritor list --flagged --overdue
+/// --older-than <n>d`): `flagged` keeps only the secrets with the rotation
+/// flag, any class; `overdue` only those past their class's maximum age
+/// (flagged, then), or older than `older_than_days` if that's given too (an
+/// age cutoff, the overdue ones included, not the due-soon window);
+/// `older_than_days` alone keeps any secret whose live version is older
+/// than that. None: no filter. An age is the live version's, from its
+/// creation.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct AgeFilter {
+    pub flagged: bool,
     pub overdue: bool,
     pub older_than_days: Option<u32>,
 }
 
 impl AgeFilter {
-    /// The cutoff: a live version created at or before it is kept. `None`
-    /// without a filter.
+    /// The cutoffs: a live version created at or before its class's is
+    /// kept. `None` without an age filter.
     pub fn created_before(
         &self,
         policy: &crate::rotation::Policy,
         now: time::OffsetDateTime,
-    ) -> Option<time::OffsetDateTime> {
-        let days = match (self.overdue, self.older_than_days) {
-            (_, Some(days)) => days,
-            (true, None) => policy.secret_max_age_days,
-            (false, None) => return None,
-        };
-        Some(now.saturating_sub(time::Duration::days(i64::from(days))))
+    ) -> Option<ferritor_datastore::CreatedBefore> {
+        let ago = |days: u32| now.saturating_sub(time::Duration::days(i64::from(days)));
+        match (self.overdue, self.older_than_days) {
+            (_, Some(days)) => Some(ferritor_datastore::CreatedBefore {
+                by_class: Vec::new(),
+                otherwise: ago(days),
+            }),
+            (true, None) => {
+                let cutoffs = crate::rotation::secret_cutoffs(policy, now);
+                Some(ferritor_datastore::CreatedBefore {
+                    by_class: cutoffs
+                        .known
+                        .into_iter()
+                        .map(|(class, c)| (class, c.overdue_at))
+                        .collect(),
+                    otherwise: cutoffs.unknown.overdue_at,
+                })
+            }
+            (false, None) => None,
+        }
+    }
+
+    /// Whether only flagged secrets are kept.
+    pub fn only_flagged(&self) -> bool {
+        self.flagged || self.overdue
+    }
+}
+
+/// A write stored ([`Secrets::write_authorized`]): its version, how many
+/// older ones it trimmed, and the rotation flag the path had before its
+/// labels (if it set any).
+struct Written {
+    stored: SecretMetadata,
+    trimmed: u64,
+    rotation_before: Option<String>,
+}
+
+/// Adds the rotation flag's value after and before to a label change's
+/// audit details, when the change touched it (set it, or removed it): the
+/// one label whose value the log shows, since a class changed (`pci` to
+/// `sox`, or the flag removed) is what an auditor asks about, and a class's
+/// name isn't secret. Every other label is logged by key only.
+fn rotation_details(
+    details: &mut serde_json::Value,
+    set: &Labels,
+    removed: &[String],
+    before: &Option<String>,
+) {
+    let after = set.get(labels::ROTATION);
+    if after.is_some() || removed.iter().any(|key| key == labels::ROTATION) {
+        details["rotation"] = json!(after);
+        details["rotation_before"] = json!(before);
     }
 }
 
@@ -403,17 +460,23 @@ impl Secrets {
     }
 
     /// When the secret `metadata` describes is due for rotation: only with
-    /// the rotation flag and a live version, from that version's creation.
+    /// the rotation flag and a live version, from that version's creation,
+    /// by its class's age (a class this server lacks: the shortest).
     pub fn rotation_due(&self, metadata: &PathMetadata) -> Option<time::OffsetDateTime> {
-        if !ferritor_core::labels::rotates(&metadata.labels) {
-            return None;
-        }
+        let class = ferritor_core::labels::rotation_class(&metadata.labels)?;
         let since = metadata.current_created_at?;
-        Some(
-            self.rotation
-                .policy()
-                .due(crate::rotation::Kind::Secret, since),
-        )
+        Some(self.rotation.policy().secret_due(class, since))
+    }
+
+    /// Refuses a `ferritor.rotation` in `set` naming a class this server's
+    /// config lacks.
+    fn check_rotation_class(&self, set: &Labels) -> Result<()> {
+        match ferritor_core::labels::rotation_class(set) {
+            Some(class) if !self.rotation.policy().knows(class) => {
+                Err(SecretsError::UnknownRotationClass(class.to_owned()))
+            }
+            _ => Ok(()),
+        }
     }
 
     /// Serves watches from `watch`'s change feed; without it, a watch is
@@ -735,16 +798,21 @@ impl Secrets {
                 .await?;
         }
         let write = Write { expected, labels };
-        let result = self.write_authorized(&path, value, &write).await;
+        let result = match self.check_rotation_class(labels) {
+            Err(e) => Err(Failure::from(e)),
+            Ok(()) => self.write_authorized(&path, value, &write).await,
+        };
         let outcome = match &result {
-            Ok((stored, trimmed)) => {
-                let mut details = json!({"version": stored.version, "trimmed": trimmed});
+            Ok(written) => {
+                let mut details =
+                    json!({"version": written.stored.version, "trimmed": written.trimmed});
                 if let Some(expected) = expected {
                     details["expected_version"] = json!(expected);
                 }
                 if !labels.is_empty() {
                     // Keys only: labels aren't secret, but needn't be in the log.
                     details["labels_set"] = json!(labels.keys().collect::<Vec<_>>());
+                    rotation_details(&mut details, labels, &[], &written.rotation_before);
                 }
                 Outcome::Succeeded(details)
             }
@@ -752,7 +820,7 @@ impl Secrets {
         };
         self.gate
             .outcome(caller, Action::Write, Target::Path(&path), "put", outcome);
-        result.map(|(stored, _)| stored).map_err(|f| f.error)
+        result.map(|written| written.stored).map_err(|f| f.error)
     }
 
     /// Generates a value for `path` from `profile` (`default` if `None`,
@@ -796,20 +864,24 @@ impl Secrets {
                 .await?;
         }
         let write = Write { expected, labels };
-        let result = match self.profiles.get(profile_name) {
-            None => Err(Failure::from(SecretsError::UnknownProfile(
+        let result = match (
+            self.profiles.get(profile_name),
+            self.check_rotation_class(labels),
+        ) {
+            (None, _) => Err(Failure::from(SecretsError::UnknownProfile(
                 profile_name.to_owned(),
             ))),
-            Some(profile) => match profile.generate() {
+            (_, Err(e)) => Err(Failure::from(e)),
+            (Some(profile), Ok(())) => match profile.generate() {
                 Err(e) => Err(Failure::from(SecretsError::Generate(e))),
                 Ok(value) => self.write_authorized(&path, &value, &write).await,
             },
         };
         let outcome = match &result {
-            Ok((stored, trimmed)) => {
+            Ok(written) => {
                 let mut details = json!({
-                    "version": stored.version,
-                    "trimmed": trimmed,
+                    "version": written.stored.version,
+                    "trimmed": written.trimmed,
                     "profile": profile_name,
                 });
                 if let Some(expected) = expected {
@@ -817,6 +889,7 @@ impl Secrets {
                 }
                 if !labels.is_empty() {
                     details["labels_set"] = json!(labels.keys().collect::<Vec<_>>());
+                    rotation_details(&mut details, labels, &[], &written.rotation_before);
                 }
                 Outcome::Succeeded(details)
             }
@@ -829,7 +902,7 @@ impl Secrets {
             "generate",
             outcome,
         );
-        result.map(|(stored, _)| stored).map_err(|f| f.error)
+        result.map(|written| written.stored).map_err(|f| f.error)
     }
 
     /// A write once authorized (a put, a generate): the stored
@@ -841,7 +914,7 @@ impl Secrets {
         path: &SecretPath,
         value: &[u8],
         write: &Write<'_>,
-    ) -> Result<(SecretMetadata, u64), Failure> {
+    ) -> Result<Written, Failure> {
         // Only now, after authorization, does the namespace matter: telling
         // `NO_NAMESPACE` apart from `PERMISSION_DENIED` to any caller would
         // let anyone enumerate namespace names. A namespace this server
@@ -880,8 +953,8 @@ impl Secrets {
                 _ => {}
             }
         }
-        if let Ok((_, trimmed)) = &result {
-            metrics().trimmed(*trimmed);
+        if let Ok(written) = &result {
+            metrics().trimmed(written.trimmed);
         }
         result
     }
@@ -893,7 +966,7 @@ impl Secrets {
         path: &SecretPath,
         value: &[u8],
         write: &Write<'_>,
-    ) -> Result<(SecretMetadata, u64), Failure> {
+    ) -> Result<Written, Failure> {
         let epoch = self.unsealed_epoch()?;
         // Holds the path's write lock; dropped (rolled back) on any error
         // below.
@@ -927,14 +1000,20 @@ impl Secrets {
         let mut staged = pending
             .insert(&ciphertext, &wrapped_dek, kek_version)
             .await?;
-        if !write.labels.is_empty() {
-            staged.set_labels(write.labels).await?;
-        }
+        let rotation_before = if write.labels.is_empty() {
+            None
+        } else {
+            staged.set_labels(write.labels).await?.rotation_before
+        };
         // The insert can stall too: last check before committing.
         self.unsealed_since(epoch)?;
         let trimmed = staged.trimmed();
         let stored = staged.commit().await.map_err(Failure::at_commit)?;
-        Ok((stored, trimmed))
+        Ok(Written {
+            stored,
+            trimmed,
+            rotation_before,
+        })
     }
 
     /// Makes a deleted version of `path` live again: `version` (alongside
@@ -1176,45 +1255,54 @@ impl Secrets {
         };
         // One more than asked for: whether it exists says if there's a next
         // page, so a full last page isn't followed by an empty one.
-        let mut secrets =
-            match age.created_before(&self.rotation.policy(), time::OffsetDateTime::now_utc()) {
-                None => {
-                    self.store
-                        .list(prefix.as_ref(), after.as_ref(), size + 1, labels)
-                        .await?
-                }
-                Some(created_before) => {
-                    // `--overdue`: only the paths with the rotation flag, by the
-                    // labels index, with whatever else the caller filters on.
-                    let mut labels = labels.clone();
-                    if age.overdue {
-                        labels.insert(labels::ROTATION.to_owned(), labels::ROTATION_ON.to_owned());
-                    }
-                    self.store
-                        .list_created_before(
-                            prefix.as_ref(),
-                            after.as_ref(),
-                            size + 1,
-                            &labels,
-                            created_before,
-                        )
-                        .await?
-                }
-            };
+        let flagged = age.only_flagged();
+        // One policy for the cutoffs and the due dates: a reload during the
+        // listing mustn't pass a secret as overdue and give it a later date.
+        let policy = self.rotation.policy();
+        let mut secrets = match age.created_before(&policy, time::OffsetDateTime::now_utc()) {
+            None => {
+                self.store
+                    .list(prefix.as_ref(), after.as_ref(), size + 1, labels, flagged)
+                    .await?
+            }
+            Some(created_before) => {
+                self.store
+                    .list_created_before(
+                        prefix.as_ref(),
+                        after.as_ref(),
+                        size + 1,
+                        labels,
+                        flagged,
+                        &created_before,
+                    )
+                    .await?
+            }
+        };
         // Paths are metadata, but can still say a lot: none after a seal.
         self.unsealed_since(epoch)?;
         let next_page_token = if secrets.len() > size as usize {
             secrets.truncate(size as usize);
             secrets
                 .last()
-                .map(|last| page_token::encode(&last.path))
+                .map(|last| page_token::encode(&last.metadata.path))
                 .unwrap_or_default()
         } else {
             String::new()
         };
+        let rotation_due = secrets
+            .iter()
+            .filter_map(|listed| {
+                let class = listed.rotation.as_deref()?;
+                Some((
+                    listed.metadata.path.clone(),
+                    policy.secret_due(class, listed.metadata.created_at),
+                ))
+            })
+            .collect();
         Ok(Page {
-            secrets,
+            secrets: secrets.into_iter().map(|listed| listed.metadata).collect(),
             next_page_token,
+            rotation_due,
         })
     }
 
@@ -1274,6 +1362,7 @@ impl Secrets {
         self.authorize(caller, Action::Label, Target::Path(&path))
             .await?;
         let result = async {
+            self.check_rotation_class(set)?;
             let epoch = self.unsealed_epoch()?;
             let staged = self.store.change_labels(&path, set, remove).await?;
             self.unsealed_since(epoch)?;
@@ -1281,16 +1370,20 @@ impl Secrets {
         }
         .await;
         let outcome = match &result {
-            Ok(labels) => Outcome::Succeeded(json!({
-                "set": set.keys().collect::<Vec<_>>(),
-                "removed": remove,
-                "labels": labels.len(),
-            })),
+            Ok(changed) => {
+                let mut details = json!({
+                    "set": set.keys().collect::<Vec<_>>(),
+                    "removed": remove,
+                    "labels": changed.labels.len(),
+                });
+                rotation_details(&mut details, set, remove, &changed.rotation_before);
+                Outcome::Succeeded(details)
+            }
             Err(failure) => failure.outcome(),
         };
         self.gate
             .outcome(caller, Action::Label, Target::Path(&path), "label", outcome);
-        result.map_err(|f| f.error)
+        result.map(|changed| changed.labels).map_err(|f| f.error)
     }
 
     pub async fn versions(
@@ -1370,6 +1463,10 @@ pub struct Page {
     pub secrets: Vec<SecretMetadata>,
     /// Pass it back for the next page. Empty on the last page.
     pub next_page_token: String,
+    /// When each listed secret with the rotation flag is due, by its
+    /// class's age (as [`Secrets::rotation_due`]): one listing judges each
+    /// by its own class.
+    pub rotation_due: std::collections::BTreeMap<SecretPath, time::OffsetDateTime>,
 }
 
 /// A page token is the last path of the previous page, hex-encoded so

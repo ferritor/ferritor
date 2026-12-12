@@ -24,7 +24,7 @@ use ferritor_server::namespaces::Namespaces;
 use ferritor_server::policies::Policies;
 use ferritor_server::purge::Purge;
 use ferritor_server::rewrap::Rewrap;
-use ferritor_server::rotation::{Kind, Rotation, RotationCounts, Tally};
+use ferritor_server::rotation::{Kind, Rotation, RotationCounts, SecretTallies, Tally};
 use ferritor_server::schedule::{Schedule, Scheduler};
 use ferritor_server::seal::{Seal, SealError};
 use ferritor_server::secrets::Secrets;
@@ -280,6 +280,7 @@ async fn reload_on_hangup(
                     kek_days = policy.kek_max_age_days,
                     root_key_days = policy.root_key_max_age_days,
                     warn_days = policy.warn_days,
+                    classes = ?policy.classes(),
                     "reloaded the rotation reminders' ages"
                 );
                 rotation.reload(policy);
@@ -542,13 +543,26 @@ async fn count_rotation_periodically(
 ) {
     let mut every = tokio::time::interval(ROTATION_COUNT_EVERY);
     every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // How many secrets were flagged with a class the config lacks at the
+    // last count: warned of when it changes, not every count.
+    let mut unknown_before = 0;
     loop {
         every.tick().await;
         let policy = rotation.policy();
         let now = time::OffsetDateTime::now_utc();
-        let (overdue_at, due_soon_at) = ferritor_server::rotation::secret_cutoffs(&policy, now);
-        match store.rotation_counts(overdue_at, due_soon_at).await {
-            Ok((overdue, due_soon)) => counts.set_secrets(Tally { overdue, due_soon }),
+        match count_secrets(&store, &policy, now).await {
+            Ok(tallies) => {
+                if tallies.unknown_class != unknown_before && tallies.unknown_class > 0 {
+                    tracing::warn!(
+                        secrets = tallies.unknown_class,
+                        "secrets are flagged with a rotation class this server's config doesn't \
+                         have ([rotation_class]): they count by the shortest age; add the class \
+                         back, or flag them again (`ferritor list --flagged`)"
+                    );
+                }
+                unknown_before = tallies.unknown_class;
+                counts.set_secrets(tallies);
+            }
             Err(error) => tracing::warn!(
                 error = %error_chain(&error),
                 "the rotation reminders' secrets count failed: the gauges keep the last one"
@@ -570,6 +584,48 @@ async fn count_rotation_periodically(
             ),
         }
     }
+}
+
+/// The secrets' rotation count, by class (`rotation::class_name`): every
+/// class the policy has, `default` included, even at 0, so a gauge drops
+/// to 0 rather than stop reporting; `unknown` only when some are.
+async fn count_secrets(
+    store: &Datastore,
+    policy: &ferritor_server::rotation::Policy,
+    now: time::OffsetDateTime,
+) -> Result<SecretTallies, ferritor_datastore::DatastoreError> {
+    let cutoffs = ferritor_server::rotation::secret_cutoffs(policy, now);
+    let known: Vec<_> = cutoffs
+        .known
+        .iter()
+        .map(|(class, c)| (class.clone(), c.overdue_at, c.due_soon_at))
+        .collect();
+    let rows = store
+        .rotation_counts(
+            &known,
+            (cutoffs.unknown.overdue_at, cutoffs.unknown.due_soon_at),
+        )
+        .await?;
+    let mut tallies = SecretTallies::default();
+    for (class, _) in &cutoffs.known {
+        tallies.by_class.insert(
+            ferritor_server::rotation::class_name(Some(class)).to_owned(),
+            Tally::default(),
+        );
+    }
+    for row in rows {
+        if row.class.is_none() {
+            tallies.unknown_class = row.flagged;
+        }
+        tallies.by_class.insert(
+            ferritor_server::rotation::class_name(row.class.as_deref()).to_owned(),
+            Tally {
+                overdue: row.overdue,
+                due_soon: row.due_soon,
+            },
+        );
+    }
+    Ok(tallies)
 }
 
 async fn end_quiet_limits(gate: Arc<Gate>) {
@@ -779,6 +835,7 @@ async fn main() -> anyhow::Result<()> {
         kek_days = policy.kek_max_age_days,
         root_key_days = policy.root_key_max_age_days,
         warn_days = policy.warn_days,
+        classes = ?policy.classes(),
         "rotation reminders (reloaded on SIGHUP; a reminder, never a refusal)"
     );
     let rotation = Arc::new(Rotation::new(policy));

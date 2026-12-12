@@ -687,9 +687,18 @@
             }
           },
           {
+            "name": "flagged",
+            "in": "query",
+            "description": "`true`: only secrets with the rotation flag (`ferritor.rotation`), whatever its class.",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
             "name": "overdue",
             "in": "query",
-            "description": "`true`: only secrets with the rotation flag (`ferritor.rotation=true`) past the server's `rotation_max_age_days`, or past `older_than_days` if given.",
+            "description": "`true`: only secrets with the rotation flag (`ferritor.rotation`) past their class's maximum age (`rotation_max_age_days` for `true`, the server's `[rotation_class]` for a class), or past `older_than_days` if given.",
             "required": false,
             "schema": {
               "type": "boolean"
@@ -698,7 +707,7 @@
           {
             "name": "older_than_days",
             "in": "query",
-            "description": "1 to 3650: only secrets whose live version is at least this many days old (flagged or not, without `overdue`). Every path of the range is read.",
+            "description": "1 to 3650: only secrets whose live version is at least this many days old (flagged or not, without `flagged` or `overdue`). Every path of the range is read.",
             "required": false,
             "schema": {
               "type": "integer",
@@ -1238,6 +1247,7 @@
           "live_version",
           "no_namespace",
           "unknown_profile",
+          "unknown_rotation_class",
           "busy",
           "aborted",
           "misdirected_request",
@@ -1372,11 +1382,29 @@
           "secrets": {
             "type": "array",
             "items": {
-              "$ref": "#/components/schemas/Metadata"
+              "$ref": "#/components/schemas/ListedBody"
             },
             "description": "The latest version of each secret."
           }
         }
+      },
+      "ListedBody": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/Metadata"
+          },
+          {
+            "type": "object",
+            "properties": {
+              "rotation_due": {
+                "type": "string",
+                "format": "date-time",
+                "description": "With the rotation flag (`ferritor.rotation`): when this version is\ndue for rotation, by its class's maximum age. Absent without it."
+              }
+            }
+          }
+        ],
+        "description": "A listed secret: its latest version, and for one with the rotation flag\nwhen it's due."
       },
       "Metadata": {
         "type": "object",

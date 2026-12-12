@@ -161,8 +161,12 @@ pipelines (metrics, application logs) needn't keep them.
   short). A failed call that still changed something says so in its details,
   and one aimed at a version (a restore, a one-version delete) names it,
   failed or unknown alike.
-  A label change (`"label"`, or `labels_set` on a put) lists the keys set
-  and removed, never their values. A generate (`"generate"`, the `write`
+  A label change (`"label"`, or `labels_set` on a put or a generate)
+  lists the keys set and removed, never their values, but for the
+  rotation flag's: a change that sets or removes `ferritor.rotation` gives
+  `rotation` (its value now, `null` once removed) and `rotation_before`
+  (its value before, `null` if it had none), so a secret moved to a laxer
+  class (`pci` to `sox`) or unflagged shows. A class's name isn't secret. A generate (`"generate"`, the `write`
   action) gives the version and the profile, never the value. A call runs to its end, and records its
   outcome, even if its client disconnects or times out first.
 - **Failed authentication** (`"event": "authentication"`): a certificate that
@@ -336,13 +340,15 @@ ferritor report --since 2026-10-01 --until 2026-11-01 \
   loaded and reloaded (with their fingerprint).
 - **Rotations of flagged secrets**: every new version (a put or a
   generate that succeeded) in the period of each secret flagged
-  `ferritor.rotation=true` now.
+  `ferritor.rotation` now, any class.
 - **The ages now**, from the server: the root key's and each namespace's
   active KEK's (since, due), and every flagged secret's live version, the
-  overdue ones marked (or, if the server's maximum age can't be read,
-  marked unknown, `null` in JSON, never "not overdue"): from one listing, each version against the server's
-  `rotation_max_age_days`, as of the listing's start by the clock of the
-  machine running the report (keep it in time).
+  overdue ones marked: from one listing, each
+  version against its own due date (its class's maximum age), as of the
+  listing's start by the clock of the machine running the report (keep it
+  in time). A server older than the CLI gives no due dates: the ages of
+  the secrets are then a problem (use a CLI of the server's version), never
+  "not overdue".
 - Text for reading, `--format json` for keeping; never a value (the log
   has none). Each event names its chain and sequence number: an entry
   given twice (a file and its copy) counts once, and within a chain the

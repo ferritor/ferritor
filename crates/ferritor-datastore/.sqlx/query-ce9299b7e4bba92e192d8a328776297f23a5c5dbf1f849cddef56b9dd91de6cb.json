@@ -1,0 +1,37 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE paths p\n           SET labels = (p.labels || $2::jsonb) - $3::text[],\n               labels_updated_at = CASE WHEN (p.labels || $2::jsonb) - $3::text[] = '{}'\n                                        THEN NULL ELSE now() END\n           FROM paths before\n           WHERE p.id = $1 AND before.id = p.id\n           RETURNING p.labels AS \"labels: Json<Labels>\",\n                     before.labels ->> 'ferritor.rotation' AS rotation_before",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "labels: Json<Labels>",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "paths",
+            "name": "labels"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "rotation_before",
+        "type_info": "Text",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Jsonb",
+        "TextArray"
+      ]
+    },
+    "nullable": [
+      false,
+      null
+    ]
+  },
+  "hash": "ce9299b7e4bba92e192d8a328776297f23a5c5dbf1f849cddef56b9dd91de6cb"
+}

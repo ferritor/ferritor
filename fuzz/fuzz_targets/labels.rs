@@ -41,8 +41,9 @@ fn key_ok(key: &str) -> bool {
 /// By the key: `description` printable ASCII without a space at either end,
 /// up to `MAX_DESCRIPTION_LEN`; `contact` the shape's alphabet with `@` and
 /// `#`, beginning with a letter, digit or `#`; `owner` the shape's alphabet
-/// with `/`, no `//`; `ferritor.rotation` `true` only; any other key the
-/// shape.
+/// with `/`, no `//`; `ferritor.rotation` `true` or a rotation class's
+/// name (lowercase letters, digits, `-` and `_`, a letter first, a letter
+/// or digit last, at most 32, never `false`); any other key the shape.
 fn value_ok(key: &str, value: &str) -> bool {
     let bytes = value.as_bytes();
     match key {
@@ -69,7 +70,17 @@ fn value_ok(key: &str, value: &str) -> bool {
                 && bytes[bytes.len() - 1].is_ascii_alphanumeric()
                 && !value.contains("//")
         }
-        "ferritor.rotation" => value == "true",
+        "ferritor.rotation" => {
+            value == "true"
+                || ((1..=32).contains(&value.len())
+                    && bytes
+                        .iter()
+                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"-_".contains(b))
+                    && bytes[0].is_ascii_lowercase()
+                    && (bytes[bytes.len() - 1].is_ascii_lowercase()
+                        || bytes[bytes.len() - 1].is_ascii_digit())
+                    && value != "false")
+        }
         _ => label_shape(value, MAX_VALUE_LEN),
     }
 }

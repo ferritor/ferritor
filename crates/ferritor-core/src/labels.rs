@@ -12,12 +12,14 @@
 //! **Reserved keys.** Keys starting with `ferritor.` ([`RESERVED_PREFIX`])
 //! are ferritor's own, and only those it knows are allowed, so a typo is an
 //! error rather than a label silently ignored:
-//! - [`ROTATION`] (`ferritor.rotation`), on a secret's path only: `true`
-//!   says the secret must be rotated (a new version) within the server's
-//!   `rotation_max_age_days`, and counts it in the rotation reminders.
-//!   Only `true` is stored: absent is off, and `false` is refused (remove
-//!   the label instead), so no write stores something other than what was
-//!   sent.
+//! - [`ROTATION`] (`ferritor.rotation`), on a secret's path only: the
+//!   secret must be rotated (a new version) within a maximum age, and
+//!   counts in the rotation reminders. `true` is the server's
+//!   `rotation_max_age_days`; a rotation class's name (`pci`, `sox`:
+//!   [`check_rotation_class`]) is that class's age, from the server's
+//!   `[rotation_class]` (which classes exist is the server's to check).
+//!   Absent is off, and `false` is refused (remove the label instead), so
+//!   no write stores something other than what was sent.
 //!
 //! A namespace takes no reserved key at all ([`check_namespace`]): it never
 //! rotates, its secrets do.
@@ -70,8 +72,11 @@ pub const MAX_LABELS_SIZE: usize =
 pub const RESERVED_PREFIX: &str = "ferritor.";
 /// The rotation flag: `true` on a secret that must be rotated on schedule.
 pub const ROTATION: &str = "ferritor.rotation";
-/// The one value [`ROTATION`] takes.
+/// The value of [`ROTATION`] for the server's default age; any other is a
+/// rotation class.
 pub const ROTATION_ON: &str = "true";
+/// The longest rotation class name.
+pub const MAX_ROTATION_CLASS_LEN: usize = 32;
 
 /// A path's labels, ordered by key.
 pub type Labels = BTreeMap<String, String>;
@@ -114,7 +119,12 @@ pub enum LabelError {
         "`ferritor.rotation` is `true` or absent: remove the label to turn rotation reminders off"
     )]
     RotationFalse,
-    #[error("`ferritor.rotation` takes only `true`, not `{0}`")]
+    #[error(
+        "`ferritor.rotation` takes `true` or a rotation class's name (lowercase letters, digits, \
+         `-` and `_`, starting with a letter, ending with a letter or digit, at most {max}), not \
+         `{0}`",
+        max = MAX_ROTATION_CLASS_LEN
+    )]
     RotationValue(String),
     #[error("label `{0}` is a secret's: a namespace takes no `ferritor.` label (it never rotates)")]
     ReservedOnNamespace(String),
@@ -256,8 +266,31 @@ pub fn check_value(key: &str, value: &str) -> Result<(), LabelError> {
     match (key, value) {
         (ROTATION, ROTATION_ON) => Ok(()),
         (ROTATION, "false") => Err(LabelError::RotationFalse),
-        (ROTATION, other) => Err(LabelError::RotationValue(other.to_owned())),
+        (ROTATION, class) => check_rotation_class(class),
         _ => Ok(()),
+    }
+}
+
+/// Checks a rotation class's name, as a [`ROTATION`] value and as the
+/// server's `[rotation_class]` names it: lowercase letters, digits, `-`
+/// and `_`, starting with a letter, ending with a letter or digit, at most
+/// [`MAX_ROTATION_CLASS_LEN`], and neither `true` (the default age) nor
+/// `false`.
+pub fn check_rotation_class(name: &str) -> Result<(), LabelError> {
+    let bytes = name.as_bytes();
+    let shaped = !bytes.is_empty()
+        && bytes.len() <= MAX_ROTATION_CLASS_LEN
+        && bytes.first().is_some_and(u8::is_ascii_lowercase)
+        && bytes
+            .last()
+            .is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-' || *b == b'_');
+    if shaped && name != ROTATION_ON && name != "false" {
+        Ok(())
+    } else {
+        Err(LabelError::RotationValue(name.to_owned()))
     }
 }
 
@@ -317,11 +350,14 @@ fn refuse_reserved<'a>(keys: impl IntoIterator<Item = &'a String>) -> Result<(),
     }
 }
 
-/// Whether `labels` has the rotation flag on.
+/// Whether `labels` has the rotation flag, with any class.
 pub fn rotates(labels: &Labels) -> bool {
-    labels
-        .get(ROTATION)
-        .is_some_and(|value| value == ROTATION_ON)
+    labels.contains_key(ROTATION)
+}
+
+/// The rotation flag's value: `true` (the default age) or a class's name.
+pub fn rotation_class(labels: &Labels) -> Option<&str> {
+    labels.get(ROTATION).map(String::as_str)
 }
 
 /// Parses `key=value` (split at the first `=`, so the key never holds one;
@@ -423,19 +459,38 @@ mod tests {
     /// `false` is refused with its own hint. Any other `ferritor.` key is
     /// refused, a near miss included. A namespace takes none.
     #[test]
-    fn the_rotation_flag_is_true_or_absent() {
+    fn the_rotation_flag_is_true_a_class_or_absent() {
         assert_eq!(check_key(ROTATION), Ok(()));
         assert_eq!(check_value(ROTATION, "true"), Ok(()));
         assert_eq!(
             check_value(ROTATION, "false"),
             Err(LabelError::RotationFalse)
         );
-        for other in ["yes", "True", "1", "on"] {
+        // Classes: the server checks it has them.
+        for class in ["pci", "sox", "iso27001", "pci-dss_4"] {
+            assert_eq!(check_value(ROTATION, class), Ok(()), "{class}");
+        }
+        let longest = "a".repeat(MAX_ROTATION_CLASS_LEN);
+        assert_eq!(check_rotation_class(&longest), Ok(()));
+        for other in [
+            "True",
+            "1",
+            "Pci",
+            "pci-",
+            "-pci",
+            "p.c.i",
+            "true",
+            &format!("{longest}a"),
+        ] {
             assert_eq!(
-                check_value(ROTATION, other),
+                check_rotation_class(other),
                 Err(LabelError::RotationValue(other.to_owned())),
                 "{other}"
             );
+            // `true` is the flag itself, never a class.
+            if other != ROTATION_ON {
+                assert!(check_value(ROTATION, other).is_err(), "{other}");
+            }
         }
         for typo in [
             "ferritor.rotate",

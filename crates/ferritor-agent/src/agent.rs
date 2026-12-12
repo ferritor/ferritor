@@ -1303,6 +1303,7 @@ async fn list(
                         labels: HashMap::new(),
                         overdue: false,
                         older_than_days: None,
+                        flagged: false,
                     })
                     .await,
             );

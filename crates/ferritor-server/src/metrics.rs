@@ -443,21 +443,51 @@ pub fn observe_rotation(counts: Arc<crate::rotation::RotationCounts>) -> Vec<Obs
             })
             .build()
     };
+    // The secrets', by class: the config's names, `default` and `unknown`,
+    // a set as small as the config.
+    let by_class = |name: &'static str, description: &'static str, field: fn(Tally) -> u64| {
+        let counts = Arc::clone(&counts);
+        meter
+            .u64_observable_gauge(name)
+            .with_description(description)
+            .with_callback(move |gauge| {
+                if let Some(tallies) = counts.secrets() {
+                    for (class, tally) in tallies.by_class {
+                        gauge.observe(field(tally), &[KeyValue::new("class", class)]);
+                    }
+                }
+            })
+            .build()
+    };
+    let unknown_class = {
+        let counts = Arc::clone(&counts);
+        meter
+            .u64_observable_gauge("ferritor.secrets.rotation_unknown_class")
+            .with_description(
+                "Secrets flagged with a rotation class the config doesn't have (counted by the \
+                 shortest age)",
+            )
+            .with_callback(move |gauge| {
+                if let Some(tallies) = counts.secrets() {
+                    gauge.observe(tallies.unknown_class, &[]);
+                }
+            })
+            .build()
+    };
     let overdue = |tally: Tally| tally.overdue;
     let due_soon = |tally: Tally| tally.due_soon;
     vec![
-        gauge(
+        by_class(
             "ferritor.secrets.rotation_overdue",
-            "Secrets with the rotation flag whose current version is past rotation_max_age_days",
-            RotationCounts::secrets,
+            "Secrets with the rotation flag whose current version is past their class's maximum age",
             overdue,
         ),
-        gauge(
+        by_class(
             "ferritor.secrets.rotation_due_soon",
-            "Secrets with the rotation flag within rotation_warn_days of rotation_max_age_days",
-            RotationCounts::secrets,
+            "Secrets with the rotation flag within rotation_warn_days of their class's maximum age",
             due_soon,
         ),
+        unknown_class,
         gauge(
             "ferritor.keks.rotation_overdue",
             "Namespaces whose active KEK is past kek_max_age_days",

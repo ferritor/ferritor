@@ -393,29 +393,38 @@ impl Now {
     }
 }
 
-async fn secrets_listed(
-    client: &mut SecretsClient,
-    overdue: bool,
-) -> anyhow::Result<Vec<pb::SecretMetadata>> {
+/// Every secret flagged for rotation, any class's. A server older than
+/// this CLI ignores `flagged` and would list every secret: it gives no due
+/// dates, so its first page is refused, and no other asked for.
+async fn secrets_listed(client: &mut SecretsClient) -> anyhow::Result<Vec<pb::SecretMetadata>> {
     let mut found = Vec::new();
     let mut token = String::new();
     loop {
         let reply = answer(
             client
                 .list_secrets(pb::ListSecretsRequest {
-                    labels: [("ferritor.rotation".to_owned(), "true".to_owned())].into(),
-                    overdue,
+                    flagged: true,
                     page_token: token,
                     ..Default::default()
                 })
                 .await,
         )?;
+        if reply.secrets.iter().any(|s| s.rotation_due_unix.is_none()) {
+            return Err(older_server());
+        }
         found.extend(reply.secrets);
         if reply.next_page_token.is_empty() {
             return Ok(found);
         }
         token = reply.next_page_token;
     }
+}
+
+fn older_server() -> anyhow::Error {
+    anyhow::anyhow!(
+        "the server gave no due dates: it's older than this CLI, so use a CLI of the server's \
+         version"
+    )
 }
 
 /// The ages, as far as the server will tell this caller: what it won't
@@ -456,17 +465,9 @@ async fn now(system: &mut SystemClient, secrets: &mut SecretsClient) -> Now {
         return now;
     }
     match flagged_and_overdue(secrets).await {
-        Ok((flagged, Some(overdue))) => {
+        Ok((flagged, overdue)) => {
             now.flagged = flagged;
             now.overdue = Some(overdue);
-        }
-        Ok((flagged, None)) => {
-            now.flagged = flagged;
-            now.problems.push(
-                "the server's maximum age for flagged secrets couldn't be read: which are \
-                 overdue isn't known"
-                    .to_owned(),
-            );
         }
         Err(e) => now
             .problems
@@ -476,64 +477,37 @@ async fn now(system: &mut SystemClient, secrets: &mut SecretsClient) -> Now {
 }
 
 /// The flagged secrets from one listing, and which of those versions are
-/// overdue: each version's creation against the server's maximum age
-/// (`rotation_max_age_days`, read from one secret's metadata: its due date
-/// less its creation), at the time the listing began, by this machine's
-/// clock (the server doesn't give its own). Separate listings of the
-/// overdue ones would be separate observations, which writes in between
-/// can split. `None` for the overdue state if the maximum age couldn't be
-/// read: the listing stands, its history with it.
+/// overdue: each version's due date, which the listing gives by its own
+/// class's maximum age (`true`'s `rotation_max_age_days`, or its rotation
+/// class's), against the time the listing began, by this machine's clock
+/// (the server doesn't give its own). Separate listings of the overdue
+/// ones would be separate observations, which writes in between can split.
 async fn flagged_and_overdue(secrets: &mut SecretsClient) -> anyhow::Result<FlaggedAndOverdue> {
     let at = OffsetDateTime::now_utc().unix_timestamp();
-    let flagged = secrets_listed(secrets, false).await?;
-    let mut max_age = None;
-    // Any flagged one will do; one changed meanwhile (unflagged, deleted)
-    // gives no due date, so try a few.
-    for secret in flagged.iter().take(LISTING_ATTEMPTS as usize) {
-        let reply = answer(
-            secrets
-                .get_metadata(pb::GetMetadataRequest {
-                    path: secret.path.clone(),
-                })
-                .await,
-        );
-        if let Ok(reply) = reply
-            && let Some(m) = reply.metadata
-            && let (Some(due), Some(created)) = (m.rotation_due_unix, m.current_created_at_unix)
-        {
-            max_age = Some(due - created);
-            break;
-        }
-    }
-    let overdue = match max_age {
-        Some(max_age) => Some(overdue_at(&flagged, max_age, at)),
-        None if flagged.is_empty() => Some(Default::default()),
-        None => None,
-    };
+    let flagged = secrets_listed(secrets).await?;
+    let overdue = overdue_at(&flagged, at).ok_or_else(older_server)?;
     Ok((flagged, overdue))
 }
 
 type FlaggedAndOverdue = (
     Vec<pb::SecretMetadata>,
-    Option<std::collections::BTreeSet<(String, u32)>>,
+    std::collections::BTreeSet<(String, u32)>,
 );
 
-/// How many flagged secrets [`flagged_and_overdue`] asks for the maximum
-/// age before giving up (each one changed meanwhile).
-const LISTING_ATTEMPTS: u32 = 3;
-
-/// The versions of `flagged` past `max_age` seconds at `at`: as the server's
-/// overdue listing decides (created at or before the cutoff).
+/// The versions of `flagged` due at or before `at`: as the server's overdue
+/// listing decides (created at or before its class's cutoff). `None` if
+/// one has no due date.
 fn overdue_at(
     flagged: &[pb::SecretMetadata],
-    max_age: i64,
     at: i64,
-) -> std::collections::BTreeSet<(String, u32)> {
-    flagged
-        .iter()
-        .filter(|s| s.created_at_unix.saturating_add(max_age) <= at)
-        .map(|s| (s.path.clone(), s.version))
-        .collect()
+) -> Option<std::collections::BTreeSet<(String, u32)>> {
+    let mut overdue = std::collections::BTreeSet::new();
+    for secret in flagged {
+        if secret.rotation_due_unix? <= at {
+            overdue.insert((secret.path.clone(), secret.version));
+        }
+    }
+    Some(overdue)
 }
 
 /// What no report can show, whatever its logs: in every one, so it's never
@@ -955,17 +929,28 @@ mod tests {
     /// itself counts, as the server's listing counts it.
     #[test]
     fn a_version_is_overdue_from_its_deadline() {
-        let secret = |path: &str, version: u32, created: i64| pb::SecretMetadata {
+        let secret = |path: &str, version: u32, due: Option<i64>| pb::SecretMetadata {
             path: path.to_owned(),
             version,
-            created_at_unix: created,
+            created_at_unix: 0,
+            rotation_due_unix: due,
         };
-        let flagged = [secret("a", 1, 0), secret("b", 3, 50), secret("c", 2, 100)];
-        let overdue = overdue_at(&flagged, 100, 150);
+        // Each by its own due date (its class's age): a 30-day class's is
+        // overdue before a 90-day one made earlier.
+        let flagged = [
+            secret("a", 1, Some(100)),
+            secret("b", 3, Some(150)),
+            secret("c", 2, Some(151)),
+        ];
+        let overdue = overdue_at(&flagged, 150);
         assert_eq!(
-            overdue.into_iter().collect::<Vec<_>>(),
-            [("a".to_owned(), 1), ("b".to_owned(), 3)]
+            overdue.map(|o| o.into_iter().collect::<Vec<_>>()),
+            Some(vec![("a".to_owned(), 1), ("b".to_owned(), 3)])
         );
+        // One without a due date (an older server): unknown, never "not
+        // overdue".
+        let older = [secret("a", 1, Some(100)), secret("b", 3, None)];
+        assert_eq!(overdue_at(&older, 150), None);
     }
 
     /// Only lines a verified seal covers are history, by their position in

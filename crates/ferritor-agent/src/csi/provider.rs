@@ -1045,6 +1045,7 @@ impl Provider {
                         labels: HashMap::new(),
                         overdue: false,
                         older_than_days: None,
+                        flagged: false,
                     })
                     .await,
             );

@@ -7,9 +7,17 @@
 //! versions' times are the evidence).
 //!
 //! The ages are the config's (`rotation_max_age_days`, `kek_max_age_days`,
-//! `root_key_max_age_days`, `rotation_warn_days`), reloaded on SIGHUP into
-//! [`Rotation`], which everything that reports a due date reads.
+//! `root_key_max_age_days`, `rotation_warn_days`, and `[rotation_class]`'s
+//! named ages), reloaded on SIGHUP into [`Rotation`], which everything that
+//! reports a due date reads.
+//!
+//! A secret's age is its class's: `ferritor.rotation=true` the default
+//! (`rotation_max_age_days`), `ferritor.rotation=<class>` that class's. A
+//! class the config no longer has (its secrets were labelled before it was
+//! taken out) counts by the shortest age configured, never as unflagged,
+//! and is counted apart ([`UNKNOWN_CLASS`]), so it shows.
 
+use std::collections::BTreeMap;
 use std::sync::{PoisonError, RwLock};
 
 use time::{Duration, OffsetDateTime};
@@ -17,10 +25,18 @@ use time::{Duration, OffsetDateTime};
 /// The longest any maximum may be: ten years.
 pub const MAX_DAYS: u32 = 3650;
 
-/// The four ages, in days. Checked (by [`Policy::new`]): each from 1 to
-/// [`MAX_DAYS`], and the warning shorter than the shortest maximum, so
-/// "due soon" always comes before "overdue".
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// What the counts call `ferritor.rotation=true`'s age; no class takes the
+/// name.
+pub const DEFAULT_CLASS: &str = "default";
+/// What the counts call a class the config doesn't have; no class takes the
+/// name.
+pub const UNKNOWN_CLASS: &str = "unknown";
+
+/// The four ages, in days, and the classes'. Checked (by [`Policy::new`]
+/// and [`Policy::with_classes`]): each from 1 to [`MAX_DAYS`], and the
+/// warning shorter than the shortest maximum, so "due soon" always comes
+/// before "overdue".
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Policy {
     /// A secret with the rotation flag, from its current version's
     /// creation.
@@ -31,6 +47,9 @@ pub struct Policy {
     pub root_key_max_age_days: u32,
     /// How long before its maximum something counts as due soon.
     pub warn_days: u32,
+    /// A secret flagged with a class (`ferritor.rotation=<class>`), by
+    /// class: from its current version's creation.
+    classes: BTreeMap<String, u32>,
 }
 
 /// The defaults: 90 days for secrets (the usual SOX period), a year for
@@ -41,6 +60,7 @@ pub const DEFAULT: Policy = Policy {
     kek_max_age_days: 365,
     root_key_max_age_days: 365,
     warn_days: 14,
+    classes: BTreeMap::new(),
 };
 
 impl Default for Policy {
@@ -49,10 +69,10 @@ impl Default for Policy {
     }
 }
 
-/// What can be due for rotation.
+/// What can be due for rotation besides secrets, whose age is their
+/// class's ([`Policy::secret_due`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
-    Secret,
     Kek,
     RootKey,
 }
@@ -99,12 +119,83 @@ impl Policy {
             kek_max_age_days,
             root_key_max_age_days,
             warn_days,
+            classes: BTreeMap::new(),
         })
+    }
+
+    /// These ages with `classes` (`[rotation_class]`: a name, as
+    /// `ferritor_core::labels::check_rotation_class` allows it but for
+    /// [`DEFAULT_CLASS`] and [`UNKNOWN_CLASS`], and its age), each age from
+    /// 1 to [`MAX_DAYS`] and longer than the warning.
+    pub fn with_classes(mut self, classes: BTreeMap<String, u32>) -> Result<Self, String> {
+        for (name, days) in &classes {
+            if ferritor_core::labels::check_rotation_class(name).is_err()
+                || name == DEFAULT_CLASS
+                || name == UNKNOWN_CLASS
+            {
+                return Err(format!(
+                    "rotation_class {name:?}: lowercase letters, digits, `-` and `_`, starting \
+                     with a letter, ending with a letter or digit, at most {} characters; not \
+                     `true`, `false`, `{DEFAULT_CLASS}` or `{UNKNOWN_CLASS}`",
+                    ferritor_core::labels::MAX_ROTATION_CLASS_LEN
+                ));
+            }
+            if !(1..=MAX_DAYS).contains(days) {
+                return Err(format!(
+                    "rotation_class `{name}` ({days}) must be from 1 to {MAX_DAYS} days"
+                ));
+            }
+            if self.warn_days >= *days {
+                return Err(format!(
+                    "rotation_warn_days ({}) must be below rotation_class `{name}` ({days} days), \
+                     or nothing of it would be due soon before it's overdue",
+                    self.warn_days
+                ));
+            }
+        }
+        self.classes = classes;
+        Ok(self)
+    }
+
+    /// The classes, by name, with their ages in days.
+    pub fn classes(&self) -> &BTreeMap<String, u32> {
+        &self.classes
+    }
+
+    /// Whether `value`, a `ferritor.rotation` value, names an age this
+    /// policy has: `true`, or one of its classes.
+    pub fn knows(&self, value: &str) -> bool {
+        value == ferritor_core::labels::ROTATION_ON || self.classes.contains_key(value)
+    }
+
+    /// The maximum age, in days, of a secret whose `ferritor.rotation` is
+    /// `value`: `true`'s, its class's, or for a class this policy lacks the
+    /// shortest of them all.
+    pub fn secret_max_age_days(&self, value: &str) -> u32 {
+        if value == ferritor_core::labels::ROTATION_ON {
+            return self.secret_max_age_days;
+        }
+        self.classes
+            .get(value)
+            .copied()
+            .unwrap_or_else(|| self.shortest_secret_age())
+    }
+
+    fn shortest_secret_age(&self) -> u32 {
+        self.classes
+            .values()
+            .copied()
+            .fold(self.secret_max_age_days, u32::min)
+    }
+
+    /// When a secret flagged `value` whose current version was made at
+    /// `since` is due for rotation.
+    pub fn secret_due(&self, value: &str, since: OffsetDateTime) -> OffsetDateTime {
+        since.saturating_add(Duration::days(i64::from(self.secret_max_age_days(value))))
     }
 
     fn max_age(&self, kind: Kind) -> Duration {
         let days = match kind {
-            Kind::Secret => self.secret_max_age_days,
             Kind::Kek => self.kek_max_age_days,
             Kind::RootKey => self.root_key_max_age_days,
         };
@@ -119,7 +210,20 @@ impl Policy {
     /// Where something of `kind` made at `since` stands at `now`: overdue
     /// once its due date has passed, due soon within the warning of it.
     pub fn standing(&self, kind: Kind, since: OffsetDateTime, now: OffsetDateTime) -> Standing {
-        let due = self.due(kind, since);
+        self.standing_by(self.due(kind, since), now)
+    }
+
+    /// [`Policy::standing`] for a secret flagged `value`.
+    pub fn secret_standing(
+        &self,
+        value: &str,
+        since: OffsetDateTime,
+        now: OffsetDateTime,
+    ) -> Standing {
+        self.standing_by(self.secret_due(value, since), now)
+    }
+
+    fn standing_by(&self, due: OffsetDateTime, now: OffsetDateTime) -> Standing {
         if now >= due {
             Standing::Overdue
         } else if now >= due.saturating_sub(Duration::days(i64::from(self.warn_days))) {
@@ -140,7 +244,10 @@ impl Rotation {
     }
 
     pub fn policy(&self) -> Policy {
-        *self.0.read().unwrap_or_else(PoisonError::into_inner)
+        self.0
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 
     /// Puts `policy` in force for every due date reported from now on.
@@ -176,20 +283,32 @@ impl Tally {
     }
 }
 
+/// The secrets' count, by class ([`DEFAULT_CLASS`] for `true`,
+/// [`UNKNOWN_CLASS`] for every class the config lacks), and how many are
+/// flagged with a class the config lacks, whatever their age.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SecretTallies {
+    pub by_class: BTreeMap<String, Tally>,
+    pub unknown_class: u64,
+}
+
 /// The last counts, for the gauges (`metrics::observe_rotation`): each kind
 /// absent until it's been counted once, and kept as it was when a count
 /// fails (the stores unreachable), so a gauge never drops to 0 for want of
 /// an answer.
 #[derive(Debug, Default)]
 pub struct RotationCounts {
-    secrets: RwLock<Option<Tally>>,
+    secrets: RwLock<Option<SecretTallies>>,
     keks: RwLock<Option<Tally>>,
     root_key: RwLock<Option<Tally>>,
 }
 
 impl RotationCounts {
-    pub fn secrets(&self) -> Option<Tally> {
-        *self.secrets.read().unwrap_or_else(PoisonError::into_inner)
+    pub fn secrets(&self) -> Option<SecretTallies> {
+        self.secrets
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 
     pub fn keks(&self) -> Option<Tally> {
@@ -200,8 +319,8 @@ impl RotationCounts {
         *self.root_key.read().unwrap_or_else(PoisonError::into_inner)
     }
 
-    pub fn set_secrets(&self, tally: Tally) {
-        *self.secrets.write().unwrap_or_else(PoisonError::into_inner) = Some(tally);
+    pub fn set_secrets(&self, tallies: SecretTallies) {
+        *self.secrets.write().unwrap_or_else(PoisonError::into_inner) = Some(tallies);
     }
 
     pub fn set_keks(&self, tally: Tally) {
@@ -216,16 +335,59 @@ impl RotationCounts {
     }
 }
 
-/// The two moments the secrets' count is cut at: a version created at or
-/// before the first is overdue, after it and at or before the second due
-/// soon.
-pub fn secret_cutoffs(policy: &Policy, now: OffsetDateTime) -> (OffsetDateTime, OffsetDateTime) {
-    let max = Duration::days(i64::from(policy.secret_max_age_days));
-    let warn = Duration::days(i64::from(policy.warn_days));
-    (
-        now.saturating_sub(max),
-        now.saturating_sub(max).saturating_add(warn),
-    )
+/// The two moments a secret's count is cut at, for one maximum age: a
+/// version created at or before the first is overdue, after it and at or
+/// before the second due soon.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Cutoffs {
+    pub overdue_at: OffsetDateTime,
+    pub due_soon_at: OffsetDateTime,
+}
+
+impl Cutoffs {
+    fn new(max_days: u32, warn_days: u32, now: OffsetDateTime) -> Self {
+        let max = Duration::days(i64::from(max_days));
+        let warn = Duration::days(i64::from(warn_days));
+        Self {
+            overdue_at: now.saturating_sub(max),
+            due_soon_at: now.saturating_sub(max).saturating_add(warn),
+        }
+    }
+}
+
+/// The secrets' cutoffs: per `ferritor.rotation` value the policy knows
+/// (`true` and each class), and for any other (a class the config lacks).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SecretCutoffs {
+    pub known: Vec<(String, Cutoffs)>,
+    pub unknown: Cutoffs,
+}
+
+pub fn secret_cutoffs(policy: &Policy, now: OffsetDateTime) -> SecretCutoffs {
+    let mut known = vec![(
+        ferritor_core::labels::ROTATION_ON.to_owned(),
+        Cutoffs::new(policy.secret_max_age_days, policy.warn_days, now),
+    )];
+    known.extend(
+        policy
+            .classes
+            .iter()
+            .map(|(name, days)| (name.clone(), Cutoffs::new(*days, policy.warn_days, now))),
+    );
+    SecretCutoffs {
+        known,
+        unknown: Cutoffs::new(policy.shortest_secret_age(), policy.warn_days, now),
+    }
+}
+
+/// What a count's class is called: `true` [`DEFAULT_CLASS`], a class the
+/// policy lacks (`None`) [`UNKNOWN_CLASS`].
+pub fn class_name(value: Option<&str>) -> &str {
+    match value {
+        Some(ferritor_core::labels::ROTATION_ON) => DEFAULT_CLASS,
+        Some(class) => class,
+        None => UNKNOWN_CLASS,
+    }
 }
 
 #[cfg(test)]
@@ -258,9 +420,9 @@ mod tests {
         let policy = DEFAULT;
         let made = OffsetDateTime::UNIX_EPOCH;
         let day = |n: i64| made + Duration::days(n);
-        assert_eq!(policy.due(Kind::Secret, made), day(90));
+        assert_eq!(policy.secret_due("true", made), day(90));
         assert_eq!(policy.due(Kind::Kek, made), day(365));
-        let secret = |now| policy.standing(Kind::Secret, made, now);
+        let secret = |now| policy.secret_standing("true", made, now);
         assert_eq!(secret(day(0)), Standing::Current);
         assert_eq!(secret(day(75)), Standing::Current);
         assert_eq!(secret(day(76)), Standing::DueSoon);
@@ -297,7 +459,13 @@ mod tests {
                 due_soon: 2
             }
         );
-        let (overdue_at, due_soon_at) = secret_cutoffs(&policy, now);
+        let cutoffs = secret_cutoffs(&policy, now);
+        assert_eq!(cutoffs.known.len(), 1);
+        let Cutoffs {
+            overdue_at,
+            due_soon_at,
+        } = cutoffs.known[0].1;
+        assert_eq!(cutoffs.unknown, cutoffs.known[0].1);
         for days in [0, 75, 76, 77, 89, 90, 91, 400] {
             let made = ago(days);
             let by_cutoff = if made <= overdue_at {
@@ -309,10 +477,78 @@ mod tests {
             };
             assert_eq!(
                 by_cutoff,
-                policy.standing(Kind::Secret, made, now),
+                policy.secret_standing("true", made, now),
                 "{days} days"
             );
         }
+    }
+
+    fn classes(pairs: &[(&str, u32)]) -> BTreeMap<String, u32> {
+        pairs.iter().map(|(n, d)| ((*n).to_owned(), *d)).collect()
+    }
+
+    /// `true` is the default age, a class its own, and a class the policy
+    /// lacks the shortest of them all, never none.
+    #[test]
+    fn a_secret_is_due_by_its_class() {
+        let policy = DEFAULT
+            .with_classes(classes(&[("pci", 30), ("archive", 400)]))
+            .unwrap();
+        let made = OffsetDateTime::UNIX_EPOCH;
+        let day = |n: i64| made + Duration::days(n);
+        assert_eq!(policy.secret_due("true", made), day(90));
+        assert_eq!(policy.secret_due("pci", made), day(30));
+        assert_eq!(policy.secret_due("archive", made), day(400));
+        assert_eq!(
+            policy.secret_due("sox", made),
+            day(30),
+            "unknown: the shortest"
+        );
+        assert!(policy.knows("true") && policy.knows("pci") && !policy.knows("sox"));
+        assert_eq!(
+            policy.secret_standing("pci", made, day(16)),
+            Standing::DueSoon
+        );
+        assert_eq!(
+            policy.secret_standing("true", made, day(16)),
+            Standing::Current
+        );
+        // Without classes, an unknown one is the default's.
+        assert_eq!(DEFAULT.secret_due("sox", made), day(90));
+
+        let now = day(1000);
+        let cutoffs = secret_cutoffs(&policy, now);
+        let names: Vec<&str> = cutoffs.known.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(names, ["true", "archive", "pci"]);
+        assert_eq!(cutoffs.known[2].1.overdue_at, now - Duration::days(30));
+        assert_eq!(cutoffs.unknown.overdue_at, now - Duration::days(30));
+        assert_eq!(
+            cutoffs.unknown.due_soon_at,
+            now - Duration::days(30) + Duration::days(14)
+        );
+        assert_eq!(class_name(Some("true")), DEFAULT_CLASS);
+        assert_eq!(class_name(Some("pci")), "pci");
+        assert_eq!(class_name(None), UNKNOWN_CLASS);
+    }
+
+    #[test]
+    fn classes_are_checked() {
+        for (bad, says) in [
+            (classes(&[("PCI", 30)]), "rotation_class \"PCI\""),
+            (classes(&[("default", 30)]), "rotation_class \"default\""),
+            (classes(&[("unknown", 30)]), "rotation_class \"unknown\""),
+            (classes(&[("true", 30)]), "rotation_class \"true\""),
+            (classes(&[("pci", 0)]), "rotation_class `pci` (0)"),
+            (classes(&[("pci", 3651)]), "rotation_class `pci` (3651)"),
+            (
+                classes(&[("pci", 14)]),
+                "below rotation_class `pci` (14 days)",
+            ),
+        ] {
+            let error = DEFAULT.with_classes(bad).unwrap_err();
+            assert!(error.contains(says), "{error}");
+        }
+        assert!(DEFAULT.with_classes(classes(&[("pci", 15)])).is_ok());
     }
 
     #[test]
@@ -320,7 +556,7 @@ mod tests {
         let rotation = Rotation::default();
         assert_eq!(rotation.policy(), DEFAULT);
         let shorter = Policy::new(30, 180, 365, 7).unwrap();
-        rotation.reload(shorter);
+        rotation.reload(shorter.clone());
         assert_eq!(rotation.policy(), shorter);
     }
 }

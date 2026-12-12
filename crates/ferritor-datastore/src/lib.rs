@@ -116,6 +116,14 @@ pub struct SecretMetadata {
     pub created_at: OffsetDateTime,
 }
 
+/// A listed secret ([`Datastore::list`]): its latest version, and its
+/// rotation flag (`true` or a class), for its due date.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Listed {
+    pub metadata: SecretMetadata,
+    pub rotation: Option<String>,
+}
+
 /// One version in a path's history ([`Datastore::versions`]): live, or
 /// deleted and not yet purged.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -334,10 +342,10 @@ impl StagedPut {
     }
 
     /// Sets `labels` on the path (merged with what it has), in this put's
-    /// transaction; returns the path's labels now. Checked by the caller
-    /// (`ferritor_core::labels`), except the total, checked here
-    /// ([`DatastoreError::TooManyLabels`]).
-    pub async fn set_labels(&mut self, labels: &Labels) -> Result<Labels> {
+    /// transaction; returns the path's labels now, and its rotation flag
+    /// before. Checked by the caller (`ferritor_core::labels`), except the
+    /// total, checked here ([`DatastoreError::TooManyLabels`]).
+    pub async fn set_labels(&mut self, labels: &Labels) -> Result<Changed> {
         // The put's upsert holds the `paths` row locked, and the version it
         // just wrote is there: nothing to check.
         bounded(
@@ -366,26 +374,43 @@ async fn update_labels(
     path_id: Uuid,
     set: &Labels,
     remove: &[String],
-) -> Result<Labels> {
-    let Json(labels) = sqlx::query_scalar!(
-        r#"UPDATE paths
-           SET labels = (labels || $2::jsonb) - $3::text[],
-               labels_updated_at = CASE WHEN (labels || $2::jsonb) - $3::text[] = '{}'
+) -> Result<Changed> {
+    // `before` is the row as this statement found it: the caller holds it
+    // locked, so nothing changed it since.
+    let row = sqlx::query!(
+        r#"UPDATE paths p
+           SET labels = (p.labels || $2::jsonb) - $3::text[],
+               labels_updated_at = CASE WHEN (p.labels || $2::jsonb) - $3::text[] = '{}'
                                         THEN NULL ELSE now() END
-           WHERE id = $1
-           RETURNING labels AS "labels: Json<Labels>""#,
+           FROM paths before
+           WHERE p.id = $1 AND before.id = p.id
+           RETURNING p.labels AS "labels: Json<Labels>",
+                     before.labels ->> 'ferritor.rotation' AS rotation_before"#,
         path_id,
         Json(set) as _,
         remove,
     )
     .fetch_one(&mut **tx)
     .await?;
+    let Json(labels) = row.labels;
     if labels.len() > MAX_LABELS {
         return Err(DatastoreError::TooManyLabels {
             count: labels.len(),
         });
     }
-    Ok(labels)
+    Ok(Changed {
+        labels,
+        rotation_before: row.rotation_before,
+    })
+}
+
+/// A label change made: the path's labels after it, and its
+/// `ferritor.rotation` before it (for the audit log: a class changed is
+/// what an auditor asks about).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Changed {
+    pub labels: Labels,
+    pub rotation_before: Option<String>,
 }
 
 /// A label change on `path` in `tx` ([`Datastore::change_labels`]): locks
@@ -403,7 +428,7 @@ async fn change_labels(
     path: &SecretPath,
     set: &Labels,
     remove: &[String],
-) -> Result<Labels> {
+) -> Result<Changed> {
     let path_id = sqlx::query_scalar!(
         "SELECT id FROM paths WHERE path = $1 FOR UPDATE",
         path.as_str()
@@ -427,20 +452,20 @@ async fn change_labels(
 /// [`StagedLabels::commit`] to keep it; dropping it rolls back.
 pub struct StagedLabels {
     tx: Transaction<'static, Postgres>,
-    labels: Labels,
+    changed: Changed,
     timeout: Duration,
 }
 
 impl StagedLabels {
     /// The path's labels once committed.
     pub fn labels(&self) -> &Labels {
-        &self.labels
+        &self.changed.labels
     }
 
-    pub async fn commit(self) -> Result<Labels> {
+    pub async fn commit(self) -> Result<Changed> {
         bounded(self.timeout, async move {
             self.tx.commit().await?;
-            Ok(self.labels)
+            Ok(self.changed)
         })
         .await
     }
@@ -1755,10 +1780,10 @@ impl Datastore {
         let timeout = self.timeout;
         bounded(timeout, async move {
             let mut tx = self.pool.begin().await?;
-            let labels = change_labels(&mut tx, path, set, remove).await?;
+            let changed = change_labels(&mut tx, path, set, remove).await?;
             Ok(StagedLabels {
                 tx,
-                labels,
+                changed,
                 timeout,
             })
         })
@@ -1766,46 +1791,64 @@ impl Datastore {
     }
 
     /// The rotation reminders' count of secrets (ferritor-server
-    /// `rotation`): of the paths with the rotation flag and a live version,
-    /// how many have that version created at or before `overdue_at` (past
-    /// their maximum age), and how many after it but at or before
-    /// `due_soon_at` (within the warning). The flag through the labels
-    /// index (`paths_labels`), the version by one probe of the live
-    /// versions' index each.
+    /// `rotation`): of the paths with the rotation flag (any value) and a
+    /// live version, by class, how many have that version created at or
+    /// before their class's `overdue_at` (past their maximum age), and how
+    /// many after it but at or before its `due_soon_at` (within the
+    /// warning). `known` gives each value's cutoffs (`true` and the
+    /// classes); a value it lacks counts by `unknown`'s, in the row whose
+    /// class is `None`, with how many such paths there are whatever their
+    /// age. The flag through `paths_rotation` (the flagged paths alone),
+    /// the version by one probe of the live versions' index each.
     pub async fn rotation_counts(
         &self,
-        overdue_at: OffsetDateTime,
-        due_soon_at: OffsetDateTime,
-    ) -> Result<(u64, u64)> {
+        known: &[(String, OffsetDateTime, OffsetDateTime)],
+        unknown: (OffsetDateTime, OffsetDateTime),
+    ) -> Result<Vec<RotationCount>> {
+        let classes: Vec<String> = known.iter().map(|(c, _, _)| c.clone()).collect();
+        let overdue_at: Vec<OffsetDateTime> = known.iter().map(|(_, o, _)| *o).collect();
+        let due_soon_at: Vec<OffsetDateTime> = known.iter().map(|(_, _, d)| *d).collect();
         bounded(self.timeout, async move {
-            let row = sqlx::query!(
-                r#"SELECT count(*) FILTER (WHERE v.created_at <= $2) AS "overdue!",
-                          count(*) FILTER (WHERE v.created_at > $2 AND v.created_at <= $3)
-                              AS "due_soon!"
+            let rows = sqlx::query!(
+                r#"SELECT c.class AS "class?",
+                          count(*) FILTER (WHERE v.created_at <= COALESCE(c.overdue_at, $4))
+                              AS "overdue!",
+                          count(*) FILTER (WHERE v.created_at > COALESCE(c.overdue_at, $4)
+                                             AND v.created_at <= COALESCE(c.due_soon_at, $5))
+                              AS "due_soon!",
+                          count(*) AS "flagged!"
                    FROM paths p
+                   LEFT JOIN unnest($1::text[], $2::timestamptz[], $3::timestamptz[])
+                       AS c(class, overdue_at, due_soon_at)
+                       ON c.class = p.labels ->> 'ferritor.rotation'
                    CROSS JOIN LATERAL (
                        SELECT v.created_at FROM secret_versions v
                        WHERE v.path_id = p.id AND v.version = p.current_version
                          AND v.deleted_at IS NULL
                        LIMIT 1) v
-                   WHERE p.current_version IS NOT NULL AND p.labels @> $1
-                     AND p.labels <> '{}'"#,
-                Json(Labels::from([(
-                    ferritor_core::labels::ROTATION.to_owned(),
-                    ferritor_core::labels::ROTATION_ON.to_owned(),
-                )])) as _,
-                overdue_at,
-                due_soon_at,
+                   WHERE p.current_version IS NOT NULL AND p.labels ? 'ferritor.rotation'
+                   GROUP BY c.class"#,
+                &classes,
+                &overdue_at,
+                &due_soon_at,
+                unknown.0,
+                unknown.1,
             )
-            .fetch_one(&self.pool)
+            .fetch_all(&self.pool)
             .await?;
             let count = |field: &'static str, value: i64| {
                 u64::try_from(value).map_err(|_| DatastoreError::OutOfRange { field, value })
             };
-            Ok((
-                count("overdue", row.overdue)?,
-                count("due_soon", row.due_soon)?,
-            ))
+            rows.into_iter()
+                .map(|row| {
+                    Ok(RotationCount {
+                        class: row.class,
+                        overdue: count("overdue", row.overdue)?,
+                        due_soon: count("due_soon", row.due_soon)?,
+                        flagged: count("flagged", row.flagged)?,
+                    })
+                })
+                .collect()
         })
         .await
     }
@@ -1880,13 +1923,16 @@ impl Datastore {
     /// past them. The probe checks the version is live too (a filter after
     /// the lookup, free): were `current_version` ever wrong, a listing
     /// would leave the path out rather than show a deleted version.
+    /// `flagged` keeps only the paths with the rotation flag, any class: a
+    /// condition on top of that walk, never a variant of its own.
     pub async fn list(
         &self,
         prefix: Option<&SecretPath>,
         after: Option<&SecretPath>,
         limit: u32,
         labels: &Labels,
-    ) -> Result<Vec<SecretMetadata>> {
+        flagged: bool,
+    ) -> Result<Vec<Listed>> {
         bounded(self.timeout, async move {
             // Every path is non-empty, so `path > ''` is "from the start". It
             // keeps `after` an indexed bound rather than an optional one.
@@ -1897,11 +1943,11 @@ impl Datastore {
             // can't use `paths_live` and becomes a sequential scan. The label
             // filter is a condition on the same `paths` row, in queries of
             // their own, so a listing without one is exactly what it was.
-            let rows: Vec<(String, i32, OffsetDateTime)> = match (prefix, labels.is_empty()) {
+            let rows: Vec<(String, i32, OffsetDateTime, Option<String>)> = match (prefix, labels.is_empty()) {
                 (Some(prefix), false) => {
                     let (lo, hi) = prefix.descendant_range();
                     sqlx::query!(
-                        "SELECT p.path, v.version, v.created_at
+                        "SELECT p.path, v.version, v.created_at, p.labels ->> 'ferritor.rotation' AS rotation
                          FROM paths p
                          CROSS JOIN LATERAL (
                              SELECT version, created_at FROM secret_versions
@@ -1910,22 +1956,24 @@ impl Datastore {
                          ) v
                          WHERE p.current_version IS NOT NULL AND p.path >= $1 AND p.path < $2 AND p.path > $3
                            AND p.labels @> $4 AND p.labels <> '{}'
+                         AND (NOT $5 OR p.labels ? 'ferritor.rotation')
                          ORDER BY p.path
-                         LIMIT $5",
+                         LIMIT $6",
                         lo,
                         hi,
                         after,
                         Json(labels) as _,
+                        flagged,
                         limit,
                     )
                     .fetch_all(&self.pool)
                     .await?
                     .into_iter()
-                    .map(|r| (r.path, r.version, r.created_at))
+                    .map(|r| (r.path, r.version, r.created_at, r.rotation))
                     .collect()
                 }
                 (None, false) => sqlx::query!(
-                    "SELECT p.path, v.version, v.created_at
+                    "SELECT p.path, v.version, v.created_at, p.labels ->> 'ferritor.rotation' AS rotation
                      FROM paths p
                      CROSS JOIN LATERAL (
                          SELECT version, created_at FROM secret_versions
@@ -1933,23 +1981,25 @@ impl Datastore {
                          LIMIT 1
                      ) v
                      WHERE p.current_version IS NOT NULL AND p.path > $1 AND p.labels @> $2 AND p.labels <> '{}'
+                     AND (NOT $3 OR p.labels ? 'ferritor.rotation')
                      ORDER BY p.path
-                     LIMIT $3",
+                     LIMIT $4",
                     after,
                     Json(labels) as _,
+                    flagged,
                     limit,
                 )
                 .fetch_all(&self.pool)
                 .await?
                 .into_iter()
-                .map(|r| (r.path, r.version, r.created_at))
+                .map(|r| (r.path, r.version, r.created_at, r.rotation))
                 .collect(),
                 (Some(prefix), true) => {
                     // Relies on `paths.path` being COLLATE "C". Both lower
                     // bounds stay: `after` alone must never widen the range.
                     let (lo, hi) = prefix.descendant_range();
                     sqlx::query!(
-                        "SELECT p.path, v.version, v.created_at
+                        "SELECT p.path, v.version, v.created_at, p.labels ->> 'ferritor.rotation' AS rotation
                          FROM paths p
                          CROSS JOIN LATERAL (
                              SELECT version, created_at FROM secret_versions
@@ -1957,21 +2007,23 @@ impl Datastore {
                              LIMIT 1
                          ) v
                          WHERE p.current_version IS NOT NULL AND p.path >= $1 AND p.path < $2 AND p.path > $3
+                         AND (NOT $4 OR p.labels ? 'ferritor.rotation')
                          ORDER BY p.path
-                         LIMIT $4",
+                         LIMIT $5",
                         lo,
                         hi,
                         after,
+                        flagged,
                         limit,
                     )
                     .fetch_all(&self.pool)
                     .await?
                     .into_iter()
-                    .map(|r| (r.path, r.version, r.created_at))
+                    .map(|r| (r.path, r.version, r.created_at, r.rotation))
                     .collect()
                 }
                 (None, true) => sqlx::query!(
-                    "SELECT p.path, v.version, v.created_at
+                    "SELECT p.path, v.version, v.created_at, p.labels ->> 'ferritor.rotation' AS rotation
                      FROM paths p
                      CROSS JOIN LATERAL (
                          SELECT version, created_at FROM secret_versions
@@ -1979,46 +2031,64 @@ impl Datastore {
                          LIMIT 1
                      ) v
                      WHERE p.current_version IS NOT NULL AND p.path > $1
+                     AND (NOT $2 OR p.labels ? 'ferritor.rotation')
                      ORDER BY p.path
-                     LIMIT $2",
+                     LIMIT $3",
                     after,
+                    flagged,
                     limit,
                 )
                 .fetch_all(&self.pool)
                 .await?
                 .into_iter()
-                .map(|r| (r.path, r.version, r.created_at))
+                .map(|r| (r.path, r.version, r.created_at, r.rotation))
                 .collect(),
             };
             rows.into_iter()
-                .map(|(path, version, created_at)| metadata(path, version, created_at))
+                .map(|(path, version, created_at, rotation)| {
+                    Ok(Listed {
+                        metadata: metadata(path, version, created_at)?,
+                        rotation,
+                    })
+                })
                 .collect()
         })
         .await
     }
 
     /// [`Datastore::list`], only the paths whose live version was created
-    /// at or before `created_before` (what `ferritor list --older-than`
-    /// and `--overdue` ask). The age is the version's, read by the same
-    /// probe a listing makes, so it costs no more reads: but every path of
-    /// the range is probed, and a page may read far past `limit` paths to
-    /// find enough that old. Separate queries per variant, as `list`'s.
+    /// at or before their cutoff (`created_before`: by the rotation class,
+    /// for `ferritor list --overdue`, or one for all, `--older-than`). The
+    /// age is the version's, read by the same probe a listing makes, so it
+    /// costs no more reads: but every path of the range is probed, and a
+    /// page may read far past `limit` paths to find enough that old.
+    /// Separate queries per variant, as `list`'s; `flagged` is a condition
+    /// on top of the walk, like `list`'s.
     pub async fn list_created_before(
         &self,
         prefix: Option<&SecretPath>,
         after: Option<&SecretPath>,
         limit: u32,
         labels: &Labels,
-        created_before: OffsetDateTime,
-    ) -> Result<Vec<SecretMetadata>> {
+        flagged: bool,
+        created_before: &CreatedBefore,
+    ) -> Result<Vec<Listed>> {
+        let classes: Vec<String> = created_before
+            .by_class
+            .iter()
+            .map(|(c, _)| c.clone())
+            .collect();
+        let cutoffs: Vec<OffsetDateTime> =
+            created_before.by_class.iter().map(|(_, t)| *t).collect();
+        let otherwise = created_before.otherwise;
         bounded(self.timeout, async move {
             let after = after.map_or("", SecretPath::as_str);
             let limit = i64::from(limit);
-            let rows: Vec<(String, i32, OffsetDateTime)> = match (prefix, labels.is_empty()) {
+            let rows: Vec<(String, i32, OffsetDateTime, Option<String>)> = match (prefix, labels.is_empty()) {
                 (Some(prefix), false) => {
                     let (lo, hi) = prefix.descendant_range();
                     sqlx::query!(
-                    "SELECT p.path, v.version, v.created_at
+                    "SELECT p.path, v.version, v.created_at, p.labels ->> 'ferritor.rotation' AS rotation
                      FROM paths p
                      CROSS JOIN LATERAL (
                          SELECT version, created_at FROM secret_versions
@@ -2026,24 +2096,31 @@ impl Datastore {
                          LIMIT 1
                      ) v
                      WHERE p.current_version IS NOT NULL AND p.path >= $1 AND p.path < $2 AND p.path > $3
-                       AND p.labels @> $4 AND p.labels <> '{}' AND v.created_at <= $5
+                       AND p.labels @> $4 AND p.labels <> '{}' AND v.created_at <= COALESCE(
+                             (SELECT c.cutoff FROM unnest($6::text[], $7::timestamptz[]) AS c(class, cutoff)
+                              WHERE c.class = p.labels ->> 'ferritor.rotation'),
+                             $5)
+                         AND (NOT $8 OR p.labels ? 'ferritor.rotation')
                      ORDER BY p.path
-                     LIMIT $6",
+                     LIMIT $9",
                     lo,
                     hi,
                     after,
                     Json(labels) as _,
-                    created_before,
+                    otherwise,
+                    &classes,
+                    &cutoffs,
+                    flagged,
                     limit,
                 )
                     .fetch_all(&self.pool)
                     .await?
                     .into_iter()
-                    .map(|r| (r.path, r.version, r.created_at))
+                    .map(|r| (r.path, r.version, r.created_at, r.rotation))
                     .collect()
                 }
                 (None, false) => sqlx::query!(
-                    "SELECT p.path, v.version, v.created_at
+                    "SELECT p.path, v.version, v.created_at, p.labels ->> 'ferritor.rotation' AS rotation
                      FROM paths p
                      CROSS JOIN LATERAL (
                          SELECT version, created_at FROM secret_versions
@@ -2051,23 +2128,30 @@ impl Datastore {
                          LIMIT 1
                      ) v
                      WHERE p.current_version IS NOT NULL AND p.path > $1 AND p.labels @> $2 AND p.labels <> '{}'
-                       AND v.created_at <= $3
+                       AND v.created_at <= COALESCE(
+                             (SELECT c.cutoff FROM unnest($4::text[], $5::timestamptz[]) AS c(class, cutoff)
+                              WHERE c.class = p.labels ->> 'ferritor.rotation'),
+                             $3)
+                         AND (NOT $6 OR p.labels ? 'ferritor.rotation')
                      ORDER BY p.path
-                     LIMIT $4",
+                     LIMIT $7",
                     after,
                     Json(labels) as _,
-                    created_before,
+                    otherwise,
+                    &classes,
+                    &cutoffs,
+                    flagged,
                     limit,
                 )
                 .fetch_all(&self.pool)
                 .await?
                 .into_iter()
-                .map(|r| (r.path, r.version, r.created_at))
+                .map(|r| (r.path, r.version, r.created_at, r.rotation))
                 .collect(),
                 (Some(prefix), true) => {
                     let (lo, hi) = prefix.descendant_range();
                     sqlx::query!(
-                    "SELECT p.path, v.version, v.created_at
+                    "SELECT p.path, v.version, v.created_at, p.labels ->> 'ferritor.rotation' AS rotation
                      FROM paths p
                      CROSS JOIN LATERAL (
                          SELECT version, created_at FROM secret_versions
@@ -2075,48 +2159,87 @@ impl Datastore {
                          LIMIT 1
                      ) v
                      WHERE p.current_version IS NOT NULL AND p.path >= $1 AND p.path < $2 AND p.path > $3
-                       AND v.created_at <= $4
+                       AND v.created_at <= COALESCE(
+                             (SELECT c.cutoff FROM unnest($5::text[], $6::timestamptz[]) AS c(class, cutoff)
+                              WHERE c.class = p.labels ->> 'ferritor.rotation'),
+                             $4)
+                         AND (NOT $7 OR p.labels ? 'ferritor.rotation')
                      ORDER BY p.path
-                     LIMIT $5",
+                     LIMIT $8",
                     lo,
                     hi,
                     after,
-                    created_before,
+                    otherwise,
+                    &classes,
+                    &cutoffs,
+                    flagged,
                     limit,
                 )
                     .fetch_all(&self.pool)
                     .await?
                     .into_iter()
-                    .map(|r| (r.path, r.version, r.created_at))
+                    .map(|r| (r.path, r.version, r.created_at, r.rotation))
                     .collect()
                 }
                 (None, true) => sqlx::query!(
-                    "SELECT p.path, v.version, v.created_at
+                    "SELECT p.path, v.version, v.created_at, p.labels ->> 'ferritor.rotation' AS rotation
                      FROM paths p
                      CROSS JOIN LATERAL (
                          SELECT version, created_at FROM secret_versions
                          WHERE path_id = p.id AND version = p.current_version AND deleted_at IS NULL
                          LIMIT 1
                      ) v
-                     WHERE p.current_version IS NOT NULL AND p.path > $1 AND v.created_at <= $2
+                     WHERE p.current_version IS NOT NULL AND p.path > $1 AND v.created_at <= COALESCE(
+                           (SELECT c.cutoff FROM unnest($3::text[], $4::timestamptz[]) AS c(class, cutoff)
+                            WHERE c.class = p.labels ->> 'ferritor.rotation'),
+                           $2)
+                       AND (NOT $5 OR p.labels ? 'ferritor.rotation')
                      ORDER BY p.path
-                     LIMIT $3",
+                     LIMIT $6",
                     after,
-                    created_before,
+                    otherwise,
+                    &classes,
+                    &cutoffs,
+                    flagged,
                     limit,
                 )
                 .fetch_all(&self.pool)
                 .await?
                 .into_iter()
-                .map(|r| (r.path, r.version, r.created_at))
+                .map(|r| (r.path, r.version, r.created_at, r.rotation))
                 .collect(),
             };
             rows.into_iter()
-                .map(|(path, version, created_at)| metadata(path, version, created_at))
+                .map(|(path, version, created_at, rotation)| {
+                    Ok(Listed {
+                        metadata: metadata(path, version, created_at)?,
+                        rotation,
+                    })
+                })
                 .collect()
         })
         .await
     }
+}
+
+/// One class's row of [`Datastore::rotation_counts`]: `class` the
+/// `ferritor.rotation` value, `None` for every value it wasn't given.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RotationCount {
+    pub class: Option<String>,
+    pub overdue: u64,
+    pub due_soon: u64,
+    pub flagged: u64,
+}
+
+/// A listing's age cutoff ([`Datastore::list_created_before`]): a path is
+/// kept if its live version was created at or before its class's cutoff
+/// (its `ferritor.rotation` value, `true` or a class, found in `by_class`),
+/// or `otherwise` (unflagged, or a class not in `by_class`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CreatedBefore {
+    pub by_class: Vec<(String, OffsetDateTime)>,
+    pub otherwise: OffsetDateTime,
 }
 
 /// A stored secret version, encrypted ([`Datastore::version_per_kek`]).
