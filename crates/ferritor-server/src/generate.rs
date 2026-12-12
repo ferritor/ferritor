@@ -71,25 +71,56 @@ pub struct ProfileSettings {
     /// How many random bytes, written in `encoding`.
     #[serde(default)]
     pub bytes: Option<u32>,
+    /// `hex`, `base64` or `base64url` ([`Encoding::NAMES`]), read as a
+    /// string and checked by [`Profile::new`], so a wrong name gets a
+    /// message saying which ones there are.
     #[serde(default)]
-    pub encoding: Option<Encoding>,
+    pub encoding: Option<String>,
 }
 
 /// How a bytes profile writes its bytes.
-#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Encoding {
     /// Two lowercase hex digits a byte.
-    #[serde(rename = "hex")]
     Hex,
     /// RFC 4648's base64, padded with `=`.
-    #[serde(rename = "base64")]
     Base64,
     /// RFC 4648's URL-safe base64 (`-` and `_`), unpadded.
-    #[serde(rename = "base64url")]
     Base64Url,
 }
 
 impl Encoding {
+    /// Every encoding, by the name a profile gives it.
+    pub const NAMES: [(&str, Self); 3] = [
+        ("hex", Self::Hex),
+        ("base64", Self::Base64),
+        ("base64url", Self::Base64Url),
+    ];
+
+    /// The encoding named `name`, exactly (no other case).
+    pub fn from_name(name: &str) -> Option<Self> {
+        Self::NAMES
+            .iter()
+            .find(|(n, _)| *n == name)
+            .map(|(_, encoding)| *encoding)
+    }
+
+    pub fn name(self) -> &'static str {
+        Self::NAMES
+            .iter()
+            .find(|(_, e)| *e == self)
+            .map_or("", |(n, _)| n)
+    }
+
+    /// The names, for a message: `"hex", "base64" or "base64url"`.
+    fn listed() -> String {
+        let names: Vec<String> = Self::NAMES.iter().map(|(n, _)| format!("{n:?}")).collect();
+        match names.split_last() {
+            Some((last, rest)) if !rest.is_empty() => format!("{} or {last}", rest.join(", ")),
+            _ => names.concat(),
+        }
+    }
+
     fn encode(self, raw: &[u8]) -> Zeroizing<Vec<u8>> {
         match self {
             Self::Hex => {
@@ -188,10 +219,14 @@ impl Profile {
                         "bytes are raw bytes: leave out charsets and first".into()
                     ));
                 }
-                let Some(encoding) = settings.encoding else {
-                    return Err(at(
-                        "bytes needs an encoding: \"hex\", \"base64\" or \"base64url\"".into(),
-                    ));
+                let Some(name) = &settings.encoding else {
+                    return Err(at(format!(
+                        "bytes needs an encoding: {}",
+                        Encoding::listed()
+                    )));
+                };
+                let Some(encoding) = Encoding::from_name(name) else {
+                    return Err(at(format!("encoding {name:?}: {}", Encoding::listed())));
                 };
                 if bytes > MAX_BYTES {
                     return Err(at(format!("bytes ({bytes}) must be at most {MAX_BYTES}")));
@@ -802,7 +837,7 @@ mod tests {
         ProfileSettings {
             name: "key".to_owned(),
             bytes: Some(bytes),
-            encoding,
+            encoding: encoding.map(|e| e.name().to_owned()),
             ..ProfileSettings::default()
         }
     }
@@ -862,7 +897,10 @@ mod tests {
             let error = Profile::new(&s).err().unwrap_or_default();
             assert!(error.contains(why), "{error:?} lacks {why:?}");
         };
-        refused(bytes(32, None), "bytes needs an encoding");
+        refused(
+            bytes(32, None),
+            "bytes needs an encoding: \"hex\", \"base64\" or \"base64url\"",
+        );
         refused(bytes(9, Some(Encoding::Hex)), "9 bytes carry 72 bits");
         refused(bytes(0, Some(Encoding::Hex)), "0 bytes carry 0 bits");
         refused(bytes(257, Some(Encoding::Hex)), "bytes (257)");
@@ -875,8 +913,16 @@ mod tests {
         let mut with_first = bytes(32, Some(Encoding::Hex));
         with_first.first = Some("a".to_owned());
         refused(with_first, "leave out charsets and first");
+        for wrong in ["base32", "Base64", "base64 ", ""] {
+            let mut misnamed = bytes(32, None);
+            misnamed.encoding = Some(wrong.to_owned());
+            refused(
+                misnamed,
+                &format!("encoding {wrong:?}: \"hex\", \"base64\" or \"base64url\""),
+            );
+        }
         let mut encoding_alone = settings(20, &[(LOWER, 0)]);
-        encoding_alone.encoding = Some(Encoding::Base64);
+        encoding_alone.encoding = Some("base64".to_owned());
         refused(encoding_alone, "encoding is for bytes");
         let mut neither = settings(20, &[(LOWER, 0)]);
         neither.length = None;

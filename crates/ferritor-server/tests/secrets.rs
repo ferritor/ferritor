@@ -2187,7 +2187,7 @@ async fn a_generated_secret_follows_its_profile() {
     let key = ferritor_server::generate::ProfileSettings {
         name: "key".to_owned(),
         bytes: Some(32),
-        encoding: Some(ferritor_server::generate::Encoding::Base64),
+        encoding: Some("base64".to_owned()),
         ..Default::default()
     };
     let profiles = ferritor_server::generate::profiles(&[pin, key]).unwrap();

@@ -2028,7 +2028,7 @@ mod tests {
             ),
             (
                 "[[generate_profile]]\nname = \"key\"\nbytes = 32\nencoding = \"base32\"",
-                "variant constructor base32",
+                "generate_profile `key`: encoding \"base32\": \"hex\", \"base64\" or \"base64url\"",
             ),
         ] {
             let error = parse(bad).unwrap_err();
