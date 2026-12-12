@@ -273,7 +273,11 @@ jobs:
           curl -fsSL -o "$RUNNER_TEMP/protoc.zip" \
             "https://github.com/protocolbuffers/protobuf/releases/download/v$PROTOC_VERSION/protoc-$PROTOC_VERSION-win64.zip"
           echo "$PROTOC_SHA256  $RUNNER_TEMP/protoc.zip" | sha256sum -c -
-          unzip -q "$RUNNER_TEMP/protoc.zip" -d "$RUNNER_TEMP/protoc"
+          # Windows' own tar (bsdtar) reads zips; unzip isn't on every
+          # runner image, and Git Bash's tar is GNU tar, which doesn't.
+          mkdir -p "$RUNNER_TEMP/protoc"
+          "$(cygpath -S)/tar.exe" -xf "$(cygpath -w "$RUNNER_TEMP/protoc.zip")" \
+            -C "$(cygpath -w "$RUNNER_TEMP/protoc")"
           cygpath -w "$RUNNER_TEMP/protoc/bin" >>"$GITHUB_PATH"
       - uses: dtolnay/rust-toolchain@9522411a9bce8484da960823fc2f46e52f981f71 # 1.100.0
         with:
