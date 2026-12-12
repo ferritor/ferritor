@@ -110,8 +110,16 @@ pub struct Settings {
     /// share holders). Default 365.
     pub root_key_max_age_days: u32,
     /// How many days before its maximum something counts as due soon:
-    /// below the shortest of the three. Default 14.
+    /// below the shortest of the three and of every class. Default 14.
     pub rotation_warn_days: u32,
+    /// Rotation classes (`[rotation_class]`, `pci = 30`): a secret flagged
+    /// `ferritor.rotation=<class>` may go that many days without a new
+    /// version, instead of `rotation_max_age_days`. Each from 1 to 3650;
+    /// none by default; reloaded on SIGHUP. A flag naming a class missing
+    /// here is refused when written; one written before its class was
+    /// taken out counts by the shortest age.
+    #[serde(default)]
+    pub rotation_class: std::collections::BTreeMap<String, u32>,
     /// Scheduled tasks (see `schedule`): how often purge runs, in minutes.
     /// Default 1440 (daily). From 1 to 43200 (30 days); reloaded on
     /// SIGHUP. Every server shares one schedule: keep it alike on all of
@@ -664,7 +672,8 @@ impl Settings {
             self.kek_max_age_days,
             self.root_key_max_age_days,
             self.rotation_warn_days,
-        )
+        )?
+        .with_classes(self.rotation_class.clone())
     }
 
     /// The scheduled tasks' intervals, checked (see [`crate::schedule`]).
@@ -1072,6 +1081,7 @@ pub const KNOWN_KEYS: &[&str] = &[
     "kek_max_age_days",
     "root_key_max_age_days",
     "rotation_warn_days",
+    "rotation_class",
     "purge_interval_minutes",
     "rewrap_interval_minutes",
     "generate_profile",
@@ -1935,6 +1945,7 @@ mod tests {
                 "tls",
                 "policy",
                 "generate_profile",
+                "rotation_class",
                 "rate_limit",
                 "identity",
                 "seal",
@@ -1955,6 +1966,8 @@ mod tests {
         assert!(EXAMPLE.contains("#[seal.awskms]") && EXAMPLE.contains("#[seal.gcpkms]"));
         // An array of tables, commented out as a whole.
         assert!(EXAMPLE.contains("#[[generate_profile]]"));
+        // A table of names, commented out.
+        assert!(EXAMPLE.contains("#[rotation_class]"));
         assert_eq!(dev.metrics().unwrap(), Metrics::OtlpIfConfigured);
         assert_eq!(
             secured.metrics().unwrap(),
@@ -1986,6 +1999,7 @@ mod tests {
              {IDENTITY}\n\
              [seal]\nprovider = \"shamir\"\n\
              [metrics]\nexporter = \"prometheus\"\nlisten_addr = \"0.0.0.0:9464\"\ntls = true\nclient_ca = \"ca.pem\"\n\
+             [rotation_class]\npci = 30\nsox = 90\n\
              [[generate_profile]]\nname = \"pin\"\nlength = 30\ncharsets = [{{ chars = \"0123456789\", min = 0 }}]\n\
              [[generate_profile]]\nname = \"key\"\nbytes = 32\nencoding = \"base64url\"\n"
         );
@@ -1997,7 +2011,7 @@ mod tests {
         assert_eq!(parse("").unwrap().policy_refresh_secs, 5);
         assert_eq!(all.shutdown_delay_secs, 5);
         assert_eq!(parse("").unwrap().shutdown_delay_secs, 0);
-        assert_eq!(KNOWN_KEYS.len(), 31);
+        assert_eq!(KNOWN_KEYS.len(), 32);
         assert_eq!(all.schedule(), crate::schedule::Intervals::new(720, 30));
         let profiles = all.generate_profiles().unwrap();
         assert_eq!(
@@ -2008,7 +2022,9 @@ mod tests {
         assert_eq!(parse("").unwrap().schedule(), Ok(crate::schedule::DEFAULT));
         assert_eq!(
             all.rotation(),
-            crate::rotation::Policy::new(60, 180, 400, 10)
+            crate::rotation::Policy::new(60, 180, 400, 10).and_then(
+                |p| p.with_classes([("pci".to_owned(), 30), ("sox".to_owned(), 90)].into())
+            )
         );
         assert_eq!(parse("").unwrap().rotation(), Ok(crate::rotation::DEFAULT));
         // Checked at load: out of range, or a warning no shorter than a
@@ -2017,6 +2033,14 @@ mod tests {
             ("rotation_max_age_days = 0", "rotation_max_age_days (0)"),
             ("kek_max_age_days = 4000", "kek_max_age_days (4000)"),
             ("rotation_warn_days = 90", "below the shortest"),
+            (
+                "rotation_warn_days = 10\n[rotation_class]\npci = 7",
+                "below rotation_class `pci` (7 days)",
+            ),
+            (
+                "[rotation_class]\nPCI-DSS = 30",
+                "rotation_class \"PCI-DSS\"",
+            ),
             ("purge_interval_minutes = 0", "purge_interval_minutes (0)"),
             (
                 "rewrap_interval_minutes = 50000",

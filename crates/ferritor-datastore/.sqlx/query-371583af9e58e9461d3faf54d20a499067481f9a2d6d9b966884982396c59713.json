@@ -1,0 +1,48 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT c.class AS \"class?\",\n                          count(*) FILTER (WHERE v.created_at <= COALESCE(c.overdue_at, $4))\n                              AS \"overdue!\",\n                          count(*) FILTER (WHERE v.created_at > COALESCE(c.overdue_at, $4)\n                                             AND v.created_at <= COALESCE(c.due_soon_at, $5))\n                              AS \"due_soon!\",\n                          count(*) AS \"flagged!\"\n                   FROM paths p\n                   LEFT JOIN unnest($1::text[], $2::timestamptz[], $3::timestamptz[])\n                       AS c(class, overdue_at, due_soon_at)\n                       ON c.class = p.labels ->> 'ferritor.rotation'\n                   CROSS JOIN LATERAL (\n                       SELECT v.created_at FROM secret_versions v\n                       WHERE v.path_id = p.id AND v.version = p.current_version\n                         AND v.deleted_at IS NULL\n                       LIMIT 1) v\n                   WHERE p.current_version IS NOT NULL AND p.labels ? 'ferritor.rotation'\n                   GROUP BY c.class",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "class?",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 1,
+        "name": "overdue!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 2,
+        "name": "due_soon!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 3,
+        "name": "flagged!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "TextArray",
+        "TimestamptzArray",
+        "TimestamptzArray",
+        "Timestamptz",
+        "Timestamptz"
+      ]
+    },
+    "nullable": [
+      null,
+      null,
+      null,
+      null
+    ]
+  },
+  "hash": "371583af9e58e9461d3faf54d20a499067481f9a2d6d9b966884982396c59713"
+}

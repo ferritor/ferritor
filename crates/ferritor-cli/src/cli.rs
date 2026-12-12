@@ -281,7 +281,8 @@ pub enum Command {
         #[arg(long, value_name = "VERSION")]
         expected_version: Option<u32>,
         /// Set a label on the secret with it (repeatable), as `put`'s:
-        /// `--label ferritor.rotation=true` to be reminded to rotate it.
+        /// `--label ferritor.rotation=true` (or a rotation class of the
+        /// server's, `=pci`) to be reminded to rotate it.
         #[arg(long = "label", value_name = "KEY=VALUE", value_parser = parse_label)]
         labels: Vec<(String, String)>,
     },
@@ -319,14 +320,20 @@ pub enum Command {
         /// Only secrets with this label (repeatable: every one must match).
         #[arg(long = "label", value_name = "KEY=VALUE", value_parser = parse_label)]
         labels: Vec<(String, String)>,
-        /// Only secrets with the rotation flag (ferritor.rotation=true) past
-        /// the server's rotation_max_age_days; with --older-than, older than
-        /// that instead (an age cutoff: the overdue ones included, to see
-        /// what's coming up).
+        /// Only secrets with the rotation flag (ferritor.rotation), whatever
+        /// its class: `--label ferritor.rotation=pci` for one class.
+        #[arg(long)]
+        flagged: bool,
+        /// Only secrets with the rotation flag past their class's maximum
+        /// age (the server's rotation_max_age_days for `true`, its
+        /// `[rotation_class]` for a class); with --older-than, older than that
+        /// instead (an age cutoff: the overdue ones included, to see what's
+        /// coming up).
         #[arg(long)]
         overdue: bool,
         /// Only secrets whose latest version is at least this old, in days
-        /// (`60d`, 1 to 3650d): flagged or not, unless --overdue.
+        /// (`60d`, 1 to 3650d): flagged or not, unless --flagged or
+        /// --overdue.
         #[arg(long, value_name = "DAYSd", value_parser = parse_days)]
         older_than: Option<u32>,
     },

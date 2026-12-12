@@ -71,7 +71,7 @@ data_database_url = "postgres://ferritor:ferritor@localhost:5434/ferritor_data"
 #shutdown_delay_secs = 0
 
 # Rotation reminders: how many days a secret with the rotation flag
-# (ferritor.rotation=true) may go without a new version, a namespace's active
+# (ferritor.rotation=true; a class's, below) may go without a new version, a namespace's active
 # KEK may live, and the root key may go without a rekey; and how many days
 # before its maximum something counts as due soon (below the shortest). A
 # reminder only: nothing is refused for age. 1 to 3650; reloaded on SIGHUP.
@@ -252,6 +252,17 @@ data_database_url = "postgres://ferritor:ferritor@localhost:5434/ferritor_data"
 #[[identity.revoke]]
 #identity = "k8s-prod/billing/api"
 #not_before = "2026-10-24T12:00:00Z"
+
+# Rotation classes: a secret flagged ferritor.rotation=<class> may go that
+# many days without a new version instead of rotation_max_age_days (`ferritor
+# metadata set <path> ferritor.rotation=pci`; set again to move it, unset to
+# stop). Names: lowercase letters, digits, - and _, starting with a letter.
+# Each 1 to 3650 and above rotation_warn_days. A flag naming a class missing
+# here is refused; one written before its class was taken out counts by the
+# shortest age. Reloaded on SIGHUP.
+#[rotation_class]
+#pci = 30
+#sox = 90
 
 # How `ferritor generate` makes a value: a profile is a length (up to 100)
 # and character sets, each with the fewest of its characters a value must

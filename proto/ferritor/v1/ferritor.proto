@@ -761,15 +761,20 @@ message ListSecretsRequest {
   // Only paths whose labels include every one of these (empty: no filter).
   // Keep the same filter for every page.
   map<string, string> labels = 4;
-  // Only the secrets with the rotation flag (the label
-  // ferritor.rotation=true) whose live version is past the server's
-  // rotation_max_age_days, or older than older_than_days if that's set too
-  // (an age cutoff, the overdue ones included). Keep it for every page.
+  // Only the secrets with the rotation flag (the label ferritor.rotation,
+  // true or a rotation class) whose live version is past their class's
+  // maximum age (rotation_max_age_days for true, the server's
+  // [rotation_class] for a class), or older than older_than_days if that's
+  // set too (an age cutoff, the overdue ones included). Keep it for every
+  // page.
   bool overdue = 5;
   // Only the secrets whose live version was created at least this many days
-  // ago (1 to 3650), flagged or not unless overdue is set. Keep it for every
-  // page. Every path of the range is read to find them.
+  // ago (1 to 3650), flagged or not unless overdue or flagged is set. Keep
+  // it for every page. Every path of the range is read to find them.
   optional uint32 older_than_days = 6;
+  // Only the secrets with the rotation flag, whatever its class (labels
+  // can only ask for one value). Keep it for every page.
+  bool flagged = 7;
 }
 
 message ListSecretsResponse {
@@ -859,6 +864,10 @@ message SecretMetadata {
   string path = 1;
   uint32 version = 2;
   int64 created_at_unix = 3;
+  // In a listing, for a secret with the rotation flag (the label
+  // ferritor.rotation): when this version is due for rotation, by its
+  // class's maximum age. Unset elsewhere, and without the flag.
+  optional int64 rotation_due_unix = 4;
 }
 
 message Secret {

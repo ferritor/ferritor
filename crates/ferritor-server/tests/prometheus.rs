@@ -77,7 +77,10 @@ async fn prometheus_scrapes_every_documented_metric_and_no_path() {
         overdue: 1,
         due_soon: 0,
     };
-    rotation_counts.set_secrets(counted);
+    rotation_counts.set_secrets(ferritor_server::rotation::SecretTallies {
+        by_class: [("default".to_owned(), counted), ("pci".to_owned(), counted)].into(),
+        unknown_class: 0,
+    });
     rotation_counts.set_keks(counted);
     rotation_counts.set_root_key(counted);
     let _rotation_gauges = metrics::observe_rotation(rotation_counts);
@@ -133,7 +136,7 @@ async fn prometheus_scrapes_every_documented_metric_and_no_path() {
     // Exactly the documented families, under their Prometheus names.
     let documented = documented_families().unwrap();
     assert_eq!(families(&unsealed), documented);
-    assert_eq!(documented.len(), 39);
+    assert_eq!(documented.len(), 40);
     let line = |body: &str, prefix: &str| {
         body.lines()
             .find(|l| l.starts_with(prefix))

@@ -501,6 +501,13 @@ impl ListQuery {
                         _ => return Err(ApiError::invalid("`overdue` must be true or false")),
                     };
                 }
+                "flagged" => {
+                    query.age.flagged = match value.as_str() {
+                        "true" => true,
+                        "false" => false,
+                        _ => return Err(ApiError::invalid("`flagged` must be true or false")),
+                    };
+                }
                 "older_than_days" => {
                     query.age.older_than_days = Some(value.parse().map_err(|_| {
                         ApiError::invalid("`older_than_days` must be a number of days")
@@ -516,7 +523,7 @@ impl ListQuery {
                 other => {
                     return Err(ApiError::invalid(&format!(
                         "unknown query parameter `{other}`; known: prefix, page_size, \
-                         page_token, label, overdue, older_than_days"
+                         page_token, label, flagged, overdue, older_than_days"
                     )));
                 }
             }
@@ -574,10 +581,23 @@ struct SecretBody {
     value: String,
 }
 
+/// A listed secret: its latest version, and for one with the rotation flag
+/// when it's due.
+#[derive(Serialize, ToSchema)]
+struct ListedBody {
+    #[serde(flatten)]
+    metadata: Metadata,
+    /// With the rotation flag (`ferritor.rotation`): when this version is
+    /// due for rotation, by its class's maximum age. Absent without it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(format = DateTime, nullable = false)]
+    rotation_due: Option<String>,
+}
+
 #[derive(Serialize, ToSchema)]
 struct ListBody {
     /// The latest version of each secret.
-    secrets: Vec<Metadata>,
+    secrets: Vec<ListedBody>,
     /// Empty when there's no next page.
     next_page_token: String,
 }
@@ -803,8 +823,9 @@ async fn generate(
         ("label" = Option<Vec<String>>, Query, style = Form, explode, description = "`key=value`; repeatable, every one must match."),
         ("page_size" = Option<u32>, Query, description = "0 or absent: 100; capped at 1000."),
         ("page_token" = Option<String>, Query, description = "The previous page's `next_page_token`."),
-        ("overdue" = Option<bool>, Query, description = "`true`: only secrets with the rotation flag (`ferritor.rotation=true`) past the server's `rotation_max_age_days`, or past `older_than_days` if given."),
-        ("older_than_days" = Option<u32>, Query, minimum = 1, maximum = 3650, description = "1 to 3650: only secrets whose live version is at least this many days old (flagged or not, without `overdue`). Every path of the range is read."),
+        ("flagged" = Option<bool>, Query, description = "`true`: only secrets with the rotation flag (`ferritor.rotation`), whatever its class."),
+        ("overdue" = Option<bool>, Query, description = "`true`: only secrets with the rotation flag (`ferritor.rotation`) past their class's maximum age (`rotation_max_age_days` for `true`, the server's `[rotation_class]` for a class), or past `older_than_days` if given."),
+        ("older_than_days" = Option<u32>, Query, minimum = 1, maximum = 3650, description = "1 to 3650: only secrets whose live version is at least this many days old (flagged or not, without `flagged` or `overdue`). Every path of the range is read."),
     ),
     responses((status = 200, description = "One page.", body = ListBody), (status = "default", description = "An error: see `error.code`.", body = ErrorBody))
 )]
@@ -829,8 +850,18 @@ async fn list(
         secrets: page
             .secrets
             .into_iter()
-            .map(metadata)
-            .collect::<Result<_, _>>()?,
+            .map(|m| {
+                let rotation_due = page
+                    .rotation_due
+                    .get(&m.path)
+                    .map(|due| rfc3339(*due, &m.path))
+                    .transpose()?;
+                Ok(ListedBody {
+                    metadata: metadata(m)?,
+                    rotation_due,
+                })
+            })
+            .collect::<Result<_, ApiError>>()?,
         next_page_token: page.next_page_token,
     }))
 }
@@ -956,6 +987,7 @@ pub(crate) enum ErrorCode {
     LiveVersion,
     NoNamespace,
     UnknownProfile,
+    UnknownRotationClass,
     Busy,
     Aborted,
     MisdirectedRequest,
@@ -1051,6 +1083,9 @@ impl From<Status> for ApiError {
             // Name another profile, or add it to this server's config;
             // retrying as is fails the same way.
             (Some(reason::UNKNOWN_PROFILE), _) => (StatusCode::CONFLICT, ErrorCode::UnknownProfile),
+            (Some(reason::UNKNOWN_ROTATION_CLASS), _) => {
+                (StatusCode::CONFLICT, ErrorCode::UnknownRotationClass)
+            }
             // Repair the stored policies; retrying as is fails the same way.
             (Some(reason::POLICY_UNVERIFIED), _) => {
                 (StatusCode::SERVICE_UNAVAILABLE, ErrorCode::PolicyUnverified)

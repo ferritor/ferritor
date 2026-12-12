@@ -112,6 +112,10 @@ pub mod reason {
     /// no generate profile of that name (profiles are each server's
     /// config). The `ErrorInfo` metadata carries `profile`.
     pub const UNKNOWN_PROFILE: &str = "UNKNOWN_PROFILE";
+    /// A write refused (`FAILED_PRECONDITION`): its `ferritor.rotation`
+    /// names a rotation class the server reached doesn't have (classes are
+    /// each server's config). The `ErrorInfo` metadata carries `class`.
+    pub const UNKNOWN_ROTATION_CLASS: &str = "UNKNOWN_ROTATION_CLASS";
 }
 
 /// The message for [`reason::SEALED`].

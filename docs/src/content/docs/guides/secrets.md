@@ -81,7 +81,7 @@ A path as a whole has metadata, never its values:
 | created | when the path was first written |
 | updated | when it was last written by a put (a new version, e.g. a rotation) |
 | current version | the latest live version, and when it was created; none if every version is deleted |
-| rotation due | with the rotation flag (`ferritor.rotation=true`, below): when it's due for a new version, the server's `rotation_max_age_days` after the current version's creation (a restore of an older version counts from that version's) |
+| rotation due | with the rotation flag (`ferritor.rotation`, below): when it's due for a new version, its class's maximum age (the server's `rotation_max_age_days` for `true`) after the current version's creation (a restore of an older version counts from that version's) |
 | oldest version | the oldest version still stored (live or deleted, not purged) |
 | versions stored | how many, live and deleted |
 | labels | custom `key=value` metadata (`team=a`, `project=b`) |
@@ -139,18 +139,44 @@ stored (never written, or every version purged) is `NOT_FOUND`.
 - **Keys starting with `ferritor.` are reserved**, ferritor's own: only
   those it knows are accepted, so a typo is refused rather than stored and
   ignored. The one there is:
-  - **`ferritor.rotation=true`**, the rotation flag: the secret must be
-    rotated (given a new version) on a schedule, and the rotation reminders
-    count it. Only `true` is stored: without the label it's off, and
-    `false` is refused (remove the label instead), so a write never stores
-    something other than what was sent. A namespace takes no `ferritor.`
-    label: it never rotates, its secrets do.
+  - **`ferritor.rotation`**, the rotation flag: the secret must be rotated
+    (given a new version) within a maximum age, and the rotation reminders
+    count it. `true` is the server's `rotation_max_age_days`; a **rotation
+    class**'s name (`pci`, `sox`) is that class's age, from the server's
+    [`[rotation_class]`](/reference/configuration#rotation-classes), for
+    secrets under different rules (a compliance regime, say). Without the
+    label it's off, and `false` is refused (remove the label instead), so a
+    write never stores something other than what was sent. A namespace takes
+    no `ferritor.` label: it never rotates, its secrets do.
 
   ```sh
   ferritor metadata set billing/db ferritor.rotation=true   # remind me to rotate it
+  ferritor metadata set billing/card ferritor.rotation=pci  # by the pci class's age
   ferritor metadata unset billing/db ferritor.rotation      # and not any more
-  ferritor list billing --label ferritor.rotation=true      # what's on a schedule
+  ferritor list billing --flagged                           # what's on a schedule, any class
+  ferritor list billing --label ferritor.rotation=pci       # one class's
   ```
+
+  A secret's class changes whenever its rules do: set the label again (a
+  secret becoming PCI, or moving from `sox` to `pci`) or remove it. That
+  writes no version and rotates nothing: the next reminder simply measures
+  the current value against the new class's age, so a value 60 days old
+  moved to a 30-day class is overdue at once (the next `put` or `generate`
+  clears it). A class the server's config doesn't have is refused
+  (`UNKNOWN_ROTATION_CLASS`), never stored; a secret flagged with a class
+  later taken out of the config is still counted, by the shortest age
+  configured, and shows as `unknown` in the gauges. Changing the flag is
+  the `label` action, like any label: a [policy](/guides/policy) can keep it
+  to the people who decide a secret's rules, and the [audit
+  log](/operations/audit) records its value before and after (the one label
+  whose value it shows).
+
+  Upgrading from a server without classes (before 1.5.0), finish the
+  rolling upgrade and give every server the same `[rotation_class]` before
+  flagging a secret with a class: an older server refuses any value but
+  `true`, and leaves a classed secret out of its gauges and its `--overdue`
+  listings. A `ferritor` CLI older than the server lists and reports only
+  the `true` ones.
 
 ## Generated secrets
 
@@ -187,7 +213,7 @@ ferritor get billing/api-token                              # the value: generat
   refused (`UNKNOWN_PROFILE`), never swapped for another. Keep them alike
   on every server.
 - Nothing rotates it on its own. To be reminded, give it the rotation flag
-  (`--label ferritor.rotation=true`): the [rotation
+  (`--label ferritor.rotation=true`, or a class): the [rotation
   reminders](#listing-by-age) then count it, and `ferritor generate` again
   is the rotation.
 
@@ -198,16 +224,17 @@ listing can keep only the secrets of a certain age, by their live version's
 creation (a restore of an older version counts from that version's):
 
 ```sh
-ferritor list billing --overdue                     # flagged, past rotation_max_age_days
+ferritor list billing --overdue                     # flagged, past their class's age
+ferritor list billing --overdue --label ferritor.rotation=pci   # one class's overdue
 ferritor list billing --overdue --older-than 60d    # flagged, at least 60 days old
 ferritor list billing --older-than 365d             # any secret a year old, flagged or not
 ```
 
-They compose with `--label` and the paging, and need `list` on the
-prefix, as any listing: a caller sees only what it may list. With either,
-each line also gives when its version was created. Over the APIs it's
-`overdue` and `older_than_days` on the listing (gRPC `ListSecrets`, the
-JSON API's query parameters). Each path of the range is read to find the
+They compose with `--label`, `--flagged` and the paging, and need `list`
+on the prefix, as any listing: a caller sees only what it may list. With
+`--overdue` or `--older-than`, each line also gives when its version was
+created. Over the APIs it's `flagged`, `overdue` and `older_than_days` on
+the listing (gRPC `ListSecrets`, the JSON API's query parameters). Each path of the range is read to find the
 old ones (one probe each, as a listing makes), so a page may take longer
 than an unfiltered one. Server-wide counts, without names, are the
 [rotation gauges](/operations/monitoring#the-server).

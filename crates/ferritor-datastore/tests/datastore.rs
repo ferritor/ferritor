@@ -279,7 +279,7 @@ async fn delete_hides_every_version_and_numbers_are_never_reused() {
     );
     assert!(
         db.store
-            .list(None, None, 100, &Labels::new())
+            .list(None, None, 100, &Labels::new(), false)
             .await
             .unwrap()
             .is_empty()
@@ -318,11 +318,11 @@ async fn list_matches_whole_segments_and_returns_latest_versions() {
         let prefix = prefix.map(|s| p(s).unwrap());
         async move {
             store
-                .list(prefix.as_ref(), None, 100, &Labels::new())
+                .list(prefix.as_ref(), None, 100, &Labels::new(), false)
                 .await
                 .unwrap()
                 .into_iter()
-                .map(|m| (m.path.to_string(), m.version))
+                .map(|m| (m.metadata.path.to_string(), m.metadata.version))
                 .collect::<Vec<_>>()
         }
     };
@@ -350,11 +350,17 @@ async fn list_pages_by_the_last_path_without_leaving_the_prefix() {
         let after = after.map(|s| p(s).unwrap());
         async move {
             store
-                .list(prefix.as_ref(), after.as_ref(), limit, &Labels::new())
+                .list(
+                    prefix.as_ref(),
+                    after.as_ref(),
+                    limit,
+                    &Labels::new(),
+                    false,
+                )
                 .await
                 .unwrap()
                 .into_iter()
-                .map(|m| m.path.to_string())
+                .map(|m| m.metadata.path.to_string())
                 .collect::<Vec<_>>()
         }
     };
@@ -1101,17 +1107,30 @@ async fn labels_merge_and_are_only_for_written_paths() {
     assert_eq!(
         change(labels(&[("team", "a"), ("project", "b")]), &[])
             .await
-            .unwrap(),
+            .unwrap()
+            .labels,
         labels(&[("project", "b"), ("team", "a")])
     );
     assert_eq!(
         change(labels(&[("team", "c")]), &["project"])
             .await
-            .unwrap(),
+            .unwrap()
+            .labels,
         labels(&[("team", "c")])
     );
+    // The rotation flag as it was before each change, for the audit log.
+    let flagged = change(labels(&[("ferritor.rotation", "sox")]), &[])
+        .await
+        .unwrap();
+    assert_eq!(flagged.rotation_before, None);
+    let moved = change(labels(&[("ferritor.rotation", "pci")]), &[])
+        .await
+        .unwrap();
+    assert_eq!(moved.rotation_before.as_deref(), Some("sox"));
+    let unflagged = change(Labels::new(), &["ferritor.rotation"]).await.unwrap();
+    assert_eq!(unflagged.rotation_before.as_deref(), Some("pci"));
     assert_eq!(
-        change(Labels::new(), &["team"]).await.unwrap(),
+        change(Labels::new(), &["team"]).await.unwrap().labels,
         Labels::new()
     );
     let left = db.store.path_metadata(&path).await.unwrap().unwrap();
@@ -1166,7 +1185,11 @@ async fn path_metadata_follows_puts_deletes_and_labels() {
     let pending = db.store.begin_put(&path).await.unwrap();
     let mut staged = pending.insert(b"ct", b"dek", 1).await.unwrap();
     assert_eq!(
-        staged.set_labels(&labels(&[("team", "a")])).await.unwrap(),
+        staged
+            .set_labels(&labels(&[("team", "a")]))
+            .await
+            .unwrap()
+            .labels,
         labels(&[("team", "a")])
     );
     staged.commit().await.unwrap();
@@ -1218,11 +1241,11 @@ async fn listing_filters_by_labels() {
         let after = after.map(|s| SecretPath::parse(s).unwrap());
         async move {
             store
-                .list(prefix.as_ref(), after.as_ref(), limit, &filter)
+                .list(prefix.as_ref(), after.as_ref(), limit, &filter, false)
                 .await
                 .map(|rows| {
                     rows.into_iter()
-                        .map(|m| m.path.to_string())
+                        .map(|m| m.metadata.path.to_string())
                         .collect::<Vec<_>>()
                 })
         }
@@ -1418,7 +1441,7 @@ async fn a_label_change_does_not_wait_for_a_purge_of_versions() {
     .commit()
     .await
     .unwrap();
-    assert_eq!(changed, labels(&[("team", "a")]));
+    assert_eq!(changed.labels, labels(&[("team", "a")]));
     purge.commit().await.unwrap();
     // Version 1 is still there, and so are the labels.
     let after = db.store.path_metadata(&path).await.unwrap().unwrap();
@@ -1452,11 +1475,11 @@ async fn listing_skips_paths_with_no_live_version() {
         for prefix in [None, Some(p("app").unwrap())] {
             let listed: Vec<String> = db
                 .store
-                .list(prefix.as_ref(), None, 1, &filter)
+                .list(prefix.as_ref(), None, 1, &filter, false)
                 .await
                 .unwrap()
                 .into_iter()
-                .map(|m| m.path.to_string())
+                .map(|m| m.metadata.path.to_string())
                 .collect();
             assert_eq!(listed, ["app/d"], "{filter:?} {prefix:?}");
         }
@@ -1852,10 +1875,16 @@ async fn run_against_model(db: &TestDb, ns: &str, ops: &[Op]) -> TestResult<()> 
         }
         let listed: Vec<(String, u32)> = db
             .store
-            .list(Some(&SecretPath::parse(ns)?), None, 100, &Labels::new())
+            .list(
+                Some(&SecretPath::parse(ns)?),
+                None,
+                100,
+                &Labels::new(),
+                false,
+            )
             .await?
             .into_iter()
-            .map(|m| (m.path.to_string(), m.version))
+            .map(|m| (m.metadata.path.to_string(), m.metadata.version))
             .collect();
         let expected: Vec<(String, u32)> = paths
             .iter()

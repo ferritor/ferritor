@@ -578,6 +578,7 @@ pub async fn run(cli: &Cli) -> anyhow::Result<()> {
         Command::List {
             prefix,
             labels,
+            flagged,
             overdue,
             older_than,
         } => {
@@ -585,7 +586,7 @@ pub async fn run(cli: &Cli) -> anyhow::Result<()> {
                 secrets_client(&addr().await?).await?,
                 prefix,
                 label_map(labels)?,
-                (*overdue, *older_than),
+                (*flagged, *overdue, *older_than),
                 out,
             )
             .await
@@ -1451,7 +1452,7 @@ async fn list(
     mut client: SecretsClient,
     prefix: &str,
     labels: HashMap<String, String>,
-    (overdue, older_than_days): (bool, Option<u32>),
+    (flagged, overdue, older_than_days): (bool, bool, Option<u32>),
     out: &mut impl Write,
 ) -> anyhow::Result<()> {
     let mut secrets = Vec::new();
@@ -1467,6 +1468,7 @@ async fn list(
                     labels: labels.clone(),
                     overdue,
                     older_than_days,
+                    flagged,
                 })
                 .await,
         )?;
@@ -1481,6 +1483,13 @@ async fn list(
         );
         page_token = reply.next_page_token;
     }
+    // A server older than `flagged` ignores it and lists everything; this
+    // one gives every flagged secret its due date.
+    anyhow::ensure!(
+        !flagged || secrets.iter().all(|s| s.rotation_due_unix.is_some()),
+        "the server doesn't know --flagged (it's older than this CLI): \
+         `--label ferritor.rotation=true` lists what it flags"
+    );
     // Filtered by age: the age it was judged by, too.
     let by_age = overdue || older_than_days.is_some();
     for secret in secrets {
@@ -1960,6 +1969,12 @@ pub fn hint(command: &Command, error: &anyhow::Error) -> Option<&'static str> {
             "a secret's path starts with its namespace, and that one doesn't exist (`ferritor \
              namespace list`). Check the path, or create it: `ferritor namespace create <name>` \
              (needs the namespace permission).",
+        ),
+        _ if reason == Some(reason::UNKNOWN_ROTATION_CLASS) => Some(
+            "nothing was written: the server you reached has no rotation class of that name \
+             ([rotation_class] in ferritor.toml, each server's own). Use `true` for its \
+             rotation_max_age_days, name another class, or add it to every server's config and \
+             reload them (SIGHUP).",
         ),
         _ if reason == Some(reason::UNKNOWN_PROFILE) => Some(
             "the server you reached has no generate profile of that name: profiles are each \

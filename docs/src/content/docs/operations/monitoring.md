@@ -110,15 +110,17 @@ to 10 s.
 | `ferritor.schedule.run.duration` | `ferritor_schedule_run_duration_seconds` | histogram (s) | `task` |
 | `ferritor.schedule.last_success` | `ferritor_schedule_last_success_seconds` | gauge (unix s) | `task`: when a run, on any server, last finished everything; from the shared schedule, so every server reports the same; absent before the first |
 | `ferritor.schedule.paused` | `ferritor_schedule_paused` | gauge | `task`: 1 paused for every server (`ferritor schedule pause`), 0 not |
-| `ferritor.secrets.rotation_overdue` | `ferritor_secrets_rotation_overdue` | gauge | secrets with the rotation flag (`ferritor.rotation=true`) whose current version is older than `rotation_max_age_days` (below) |
-| `ferritor.secrets.rotation_due_soon` | `ferritor_secrets_rotation_due_soon` | gauge | the same, within `rotation_warn_days` of it |
+| `ferritor.secrets.rotation_overdue` | `ferritor_secrets_rotation_overdue` | gauge | `class` (`default` for `ferritor.rotation=true`, each [rotation class](/reference/configuration#rotation-classes) of the config, `unknown` for a class it lacks): secrets with the rotation flag whose current version is older than their class's maximum age (below) |
+| `ferritor.secrets.rotation_due_soon` | `ferritor_secrets_rotation_due_soon` | gauge | `class`: the same, within `rotation_warn_days` of it |
+| `ferritor.secrets.rotation_unknown_class` | `ferritor_secrets_rotation_unknown_class` | gauge | secrets flagged with a rotation class the config doesn't have (taken out while they carried it), whatever their age: counted by the shortest age configured; flag them again or put the class back |
 | `ferritor.keks.rotation_overdue` | `ferritor_keks_rotation_overdue` | gauge | namespaces whose active KEK is older than `kek_max_age_days` |
 | `ferritor.keks.rotation_due_soon` | `ferritor_keks_rotation_due_soon` | gauge | the same, within `rotation_warn_days` of it |
 | `ferritor.root_key.rotation_overdue` | `ferritor_root_key_rotation_overdue` | gauge | 1 if the root key is older than `root_key_max_age_days` since its last rekey (or init) |
 | `ferritor.root_key.rotation_due_soon` | `ferritor_root_key_rotation_due_soon` | gauge | 1 within `rotation_warn_days` of it |
 
-**Rotation reminders.** The six `rotation_*` gauges count, server-wide and
-with no attribute (never a path or a namespace), what's past its maximum age
+**Rotation reminders.** The `rotation_*` gauges count, server-wide and
+with no attribute but the secrets' `class` (never a path or a namespace;
+the classes are the config's few names), what's past its maximum age
 and what's within `rotation_warn_days` of it
 ([configuration](/reference/configuration)). A reminder only: nothing is
 refused for age. Each server counts every 5 minutes, so they move by the day
@@ -142,7 +144,8 @@ secret's due date.
   a person ([key management](/operations/key-management#auto-unseal)).
 - `ferritor_kek_vanished` above 0: urgent, see [high
   availability](/operations/high-availability).
-- `max(ferritor_secrets_rotation_overdue) > 0`, `max(ferritor_keks_rotation_overdue) > 0`
+- `max(ferritor_secrets_rotation_overdue) > 0` (by `class`, for a regime of its own:
+  `max by (class) (…)`), `max(ferritor_keks_rotation_overdue) > 0`
   and `max(ferritor_root_key_rotation_overdue) > 0`: something is past its
   rotation's maximum age, a ticket rather than a page; the `due_soon`
   gauges as an earlier warning. Rotate a secret with a new version, a

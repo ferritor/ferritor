@@ -187,6 +187,7 @@ may be added; treat an unknown one by its HTTP status.
 | 409 | `live_version` | a restore without a version while one is live | name the version |
 | 409 | `no_namespace` | the path's namespace doesn't exist | an operator creates it |
 | 409 | `unknown_profile` | a generate naming a profile the server's config doesn't have | another profile, or an operator adds it to every server |
+| 409 | `unknown_rotation_class` | a write (put, generate, label change) setting `ferritor.rotation` to a class the server's config (`[rotation_class]`) doesn't have; nothing was written | `true`, another class, or an operator adds it to every server |
 | 409 | `busy` | too many concurrent writes to one path | retry as is |
 | 409 | `aborted` | a conflict that a retry resolves | retry |
 | 413 | `invalid_argument` | the body is over the limit | |
@@ -286,14 +287,16 @@ All optional (`{}`: the `default` profile). Answers like a put, never with
 the value: read it. `409 unknown_profile` if the server has no such
 profile.
 
-### `GET /v1/secrets?prefix=…&label=key=value&overdue=true&older_than_days=…&page_size=…&page_token=…` (`list`)
+### `GET /v1/secrets?prefix=…&label=key=value&flagged=true&overdue=true&older_than_days=…&page_size=…&page_token=…` (`list`)
 
-`overdue=true` keeps only the secrets with the rotation flag past the
-server's `rotation_max_age_days`, or past `older_than_days` if given too;
-`older_than_days` (1 to 3650) alone keeps any secret whose live version is
-at least that many days old ([listing by
-age](/guides/secrets#listing-by-age)). Both compose with `label` and the
-paging: keep them for every page.
+`flagged=true` keeps only the secrets with the rotation flag, whatever its
+class (`label=ferritor.rotation=pci` for one class). `overdue=true` keeps
+only the secrets with the rotation flag past their class's maximum age
+(the server's `rotation_max_age_days` for `true`, its `[rotation_class]`
+for a class), or past `older_than_days` if given too; `older_than_days` (1
+to 3650) alone keeps any secret whose live version is at least that many
+days old ([listing by age](/guides/secrets#listing-by-age)). They compose
+with `label` and the paging: keep them for every page.
 
 The latest version of every secret below `prefix` (whole segments; empty:
 everything, which needs `list` on all paths), with every `label` given
@@ -326,8 +329,8 @@ A secret's history, newest first, deleted versions included (with
 
 `current_version` and `current_created_at` are `null` when every version is
 deleted. `rotation_due` is set only for a secret with the rotation flag
-(`ferritor.rotation=true`) and a live version: the server's
-`rotation_max_age_days` after `current_created_at`
+(`ferritor.rotation`) and a live version: its class's maximum age (the
+server's `rotation_max_age_days` for `true`) after `current_created_at`
 ([configuration](/reference/configuration)). A reminder only: nothing is
 refused past it.
 
