@@ -272,7 +272,9 @@ impl Syslog {
                 let batch = messages.concat();
                 let deadline = tokio::time::Instant::from_std(deadline);
                 let sent = runtime
-                    .block_on(async { tokio::time::timeout_at(deadline, link.send(&batch)).await })
+                    .block_on(async {
+                        tokio::time::timeout_at(deadline, link.send(&batch, deadline)).await
+                    })
                     .unwrap_or_else(|_| Err(timed_out()));
                 if sent.is_err() {
                     // Never written again: part of it may have arrived.
@@ -285,7 +287,7 @@ impl Syslog {
 }
 
 impl Link {
-    async fn send(&mut self, batch: &[u8]) -> io::Result<()> {
+    async fn send(&mut self, batch: &[u8], deadline: tokio::time::Instant) -> io::Result<()> {
         if let Some(stream) = &mut self.stream
             && closed(stream).await
         {
@@ -293,7 +295,7 @@ impl Link {
             self.stream = None;
         }
         if self.stream.is_none() {
-            self.stream = Some(self.connect().await?);
+            self.stream = Some(self.connect(deadline).await?);
         }
         match &mut self.stream {
             Some(Stream::Tcp(stream)) => write(stream, batch).await,
@@ -302,13 +304,26 @@ impl Link {
         }
     }
 
-    async fn connect(&mut self) -> io::Result<Stream> {
+    /// A connection to the first of the host's addresses that takes one,
+    /// each tried for an equal share of the time left (so an address that
+    /// drops connection attempts leaves the next one time to answer).
+    async fn connect(&mut self, deadline: tokio::time::Instant) -> io::Result<Stream> {
         let mut last = io::Error::new(
             io::ErrorKind::NotFound,
             format!("{} has no address", self.host),
         );
-        for address in self.resolve().await? {
-            match TcpStream::connect(address).await {
+        let addresses = self.resolve().await?;
+        for (tried, address) in addresses.iter().enumerate() {
+            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+            let share = left / u32::try_from(addresses.len() - tried).unwrap_or(u32::MAX);
+            let attempt = match tokio::time::timeout(share, TcpStream::connect(address)).await {
+                Ok(attempt) => attempt,
+                Err(_) => Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!("connecting to {address} timed out"),
+                )),
+            };
+            match attempt {
                 Ok(stream) => {
                     stream.set_nodelay(true)?;
                     let Some(tls) = &self.tls else {
@@ -394,7 +409,7 @@ fn send_datagrams(
             Ok(_) => next += 1,
             Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
             // A message the socket can't take whole: no retry helps.
-            Err(e) if e.raw_os_error() == Some(rustix::io::Errno::MSGSIZE.raw_os_error()) => {
+            Err(e) if too_large(&e) => {
                 return Err(io::Error::new(
                     e.kind(),
                     format!(
@@ -413,6 +428,19 @@ fn send_datagrams(
         }
     }
     Ok(())
+}
+
+/// Whether a send failed for a datagram larger than the socket takes
+/// (`EMSGSIZE`). Linux only, the server's platform; elsewhere (built only
+/// for other crates' tests) such a send is retried like any other.
+#[cfg(target_os = "linux")]
+fn too_large(error: &io::Error) -> bool {
+    error.raw_os_error() == Some(rustix::io::Errno::MSGSIZE.raw_os_error())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn too_large(_error: &io::Error) -> bool {
+    false
 }
 
 fn timed_out() -> io::Error {

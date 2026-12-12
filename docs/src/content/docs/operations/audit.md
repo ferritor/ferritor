@@ -215,18 +215,24 @@ stderr gives journald under the same name and PID):
 journalctl -t ferritor-server _PID=<pid> _TRANSPORT=syslog -o cat | ferritor audit verify --public-key audit.pub.pem
 ```
 
-When rsyslog reads the socket itself (`imuxsock`), its `%msg%` starts with
-the space after the tag's colon; a template without it writes lines that
-verify. When it reads from journald (`imjournal`), `%msg%` is the line as it
-is: use `%msg%\n` there.
+In rsyslog, select the messages by their name **and** their facility: under
+systemd, journald passes the server's stderr on under the same name, with
+the unit's `SyslogFacility` (`daemon` unless set), and a file that also
+holds those lines doesn't verify. So keep `facility` different from the
+unit's. When rsyslog reads the socket itself (`imuxsock`), its `%msg%`
+starts with the space after the tag's colon; a template without it writes
+lines that verify:
 
 ```text
 template(name="ferritor_audit" type="string" string="%msg:2:$%\n")
-if $programname == "ferritor-server" then {
+if $programname == "ferritor-server" and $syslogfacility-text == "authpriv" then {
   action(type="omfile" file="/var/log/ferritor-audit.log" template="ferritor_audit")
   stop
 }
 ```
+
+When it reads from journald (`imjournal`), `%msg%` is the line as it is:
+use `string="%msg%\n"` there, with the same rule.
 
 For RFC 5424 messages over TCP, `%msg%` is the line as it is (no space to
 drop). Each server process's messages carry its `PROCID`: verify one
