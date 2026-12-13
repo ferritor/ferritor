@@ -1665,6 +1665,60 @@ async fn run_reloads_when_the_config_file_changes() {
     env.destroy().await.unwrap();
 }
 
+/// Asked to reload (the Windows service's `paramchange`), `run` reloads at
+/// once, though the file's check is an hour off; asked while busy, it
+/// reloads at its next wait.
+#[tokio::test]
+async fn run_reloads_when_asked() {
+    let env = Env::new().await.unwrap();
+    env.grants.allow(AGENT, Action::Read, "billing/app");
+    env.put("billing/app/db", "d1").await.unwrap();
+    env.put("billing/app/api", "a1").await.unwrap();
+    let out = env.out("app");
+    let top = "interval_secs = 3600\nwatch = false";
+    let path = env.dir.join("agent.toml");
+    std::fs::write(
+        &path,
+        env.config_text(top, &output(&out, "", &["path = \"billing/app/db\""])),
+    )
+    .unwrap();
+    let asked = std::sync::Arc::new(tokio::sync::Notify::new());
+    let reloading = Reloading::new(&path)
+        .every(Duration::from_secs(3600))
+        .on_request(std::sync::Arc::clone(&asked), "the test");
+    let mut agent = Agent::new(Config::load(&path).unwrap()).unwrap();
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    std::fs::write(
+        &path,
+        env.config_text(
+            top,
+            &output(
+                &out,
+                "",
+                &["path = \"billing/app/db\"", "path = \"billing/app/api\""],
+            ),
+        ),
+    )
+    .unwrap();
+    // Before `run` waits: kept for its first wait.
+    asked.notify_one();
+    let running = tokio::spawn(async move {
+        ferritor_agent::run::run(&mut agent, Some(reloading), async {
+            stopped.await.ok();
+        })
+        .await;
+    });
+    assert!(wait_for_file(&out.join("db")).await);
+    assert!(
+        wait_for_file(&out.join("api")).await,
+        "the reload asked for wasn't made"
+    );
+    assert_eq!(read(&out, "api").as_deref(), Some("a1"));
+    stop.send(()).ok();
+    running.await.unwrap();
+    env.destroy().await.unwrap();
+}
+
 /// Waits up to 5 s for `path` to exist.
 async fn wait_for_file(path: &Path) -> bool {
     for _ in 0..100 {

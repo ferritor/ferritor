@@ -172,7 +172,8 @@ openssl pkey -in audit-key.pem -pubout -out audit.pub.pem   # for whoever verifi
 every setting; see [configuration](/reference/configuration)). `[tls]`, at least one
 `[[policy]]` and `audit_signing_key` together make it secured, with
 somewhere for the audit log: `audit_file` (here), a collector
-(`[audit_otlp]`), or both. Anything in between refuses to start.
+(`[audit_otlp]`), syslog (`[audit_syslog]`), or several. Anything in
+between refuses to start.
 
 ```toml
 listen_addr = "0.0.0.0:7070"
@@ -206,8 +207,9 @@ stored policies, over the API, in the next steps.
 The server reads `ferritor.toml` from its working directory. Its own logs
 go to stderr; the **audit log goes to `audit_file`** alone: ship that file
 off the host as it's written (see [audit log](/operations/audit)), or send
-it to a collector instead (`[audit_otlp]`). A systemd unit, as a starting
-point:
+it to a collector instead (`[audit_otlp]`), or to syslog (`[audit_syslog]`,
+whose limits [the audit log](/operations/audit#to-syslog) lists). A systemd
+unit, as a starting point:
 
 ```ini
 # /etc/systemd/system/ferritor.service
@@ -260,6 +262,14 @@ WantedBy=multi-user.target
 ```
 
 (systemd takes comments only on lines of their own, never after a setting.)
+
+With the audit log to journald instead (`[audit_syslog]` with `socket =
+"/dev/log"`), add `LogRateLimitIntervalSec=0` to `[Service]`: journald
+otherwise drops a busy server's messages past its rate limit, and the
+server can't tell ([audit log](/operations/audit#to-syslog)). The unit's
+hardening keeps `/dev/log`: with every hardening setting above, on Debian
+13, every entry of 30,000 requests reached journald, and its copy verified
+as complete.
 
 These settings were tested as a system service (systemd 262, a non-root
 user, every setting as above) with the server serving gRPC and the JSON API

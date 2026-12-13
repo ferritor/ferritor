@@ -9,6 +9,7 @@
 //! ([`Reloading`]).
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use ferritor_core::path::SecretPath;
@@ -107,8 +108,9 @@ impl Snapshot {
 }
 
 /// When `run` reloads the config: its file or a template `source` it
-/// names changed (looked at every [`RELOAD_CHECK`]), or, on Unix, at
-/// SIGHUP ([`Reloading::on_hangup`]).
+/// names changed (looked at every [`RELOAD_CHECK`]), on Unix at SIGHUP
+/// ([`Reloading::on_hangup`]), or when asked ([`Reloading::on_request`]:
+/// the Windows service's `paramchange`).
 pub struct Reloading {
     path: PathBuf,
     /// The files as they were last loaded (or found not to load).
@@ -119,6 +121,9 @@ pub struct Reloading {
     ticks: Option<tokio::time::Interval>,
     #[cfg(unix)]
     hangup: Option<tokio::signal::unix::Signal>,
+    /// Someone else asking (the Windows service's `paramchange`), and what
+    /// to log for it.
+    requests: Option<(Arc<tokio::sync::Notify>, &'static str)>,
 }
 
 impl Reloading {
@@ -133,7 +138,16 @@ impl Reloading {
             ticks: None,
             #[cfg(unix)]
             hangup: None,
+            requests: None,
         }
+    }
+
+    /// Reloads whenever `requests` is notified too (a notification while
+    /// no one waits is kept for the next wait), logging `why`.
+    #[must_use]
+    pub fn on_request(mut self, requests: Arc<tokio::sync::Notify>, why: &'static str) -> Self {
+        self.requests = Some((requests, why));
+        self
     }
 
     /// Looks at the file this often instead (the tests).
@@ -175,6 +189,15 @@ impl Reloading {
             };
             #[cfg(not(unix))]
             let hangup = std::future::pending::<()>();
+            let requested = async {
+                match &self.requests {
+                    Some((requests, why)) => {
+                        requests.notified().await;
+                        *why
+                    }
+                    None => std::future::pending().await,
+                }
+            };
             tokio::select! {
                 _ = ticks.tick() => {
                     if Snapshot::take(&self.path) != self.snapshot {
@@ -183,6 +206,10 @@ impl Reloading {
                 }
                 () = hangup => {
                     tracing::info!("SIGHUP: reloading the config");
+                    return;
+                }
+                why = requested => {
+                    tracing::info!("{why}: reloading the config");
                     return;
                 }
             }

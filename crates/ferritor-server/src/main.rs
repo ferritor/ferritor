@@ -776,9 +776,23 @@ async fn main() -> anyhow::Result<()> {
     let audit_otlp = settings
         .audit_otlp()
         .context("reading [audit_otlp]'s files")?;
-    if settings.audit_file.is_none() && audit_otlp.is_none() {
-        tracing::info!("dev mode without audit_file or [audit_otlp]: the audit log goes to stdout");
+    let audit_syslog = settings
+        .audit_syslog()
+        .context("reading [audit_syslog]'s files")?;
+    if settings.audit_file.is_none() && audit_otlp.is_none() && audit_syslog.is_none() {
+        tracing::info!(
+            "dev mode without audit_file, [audit_otlp] or [audit_syslog]: the audit log goes to \
+             stdout"
+        );
     }
+    let syslog_target = settings.audit_syslog.as_ref().map(|syslog| {
+        syslog
+            .socket
+            .as_ref()
+            .map(|socket| socket.display().to_string())
+            .or_else(|| syslog.endpoint.clone())
+            .unwrap_or_default()
+    });
     let collector = audit_otlp.as_ref().map(|otlp| otlp.endpoint.clone());
     let file_options = settings.audit_file_options().map_err(anyhow::Error::msg)?;
     let rotation = file_options.rotation;
@@ -788,6 +802,7 @@ async fn main() -> anyhow::Result<()> {
             .as_deref()
             .map(|path| (path, file_options)),
         audit_otlp,
+        audit_syslog,
         AUDIT_TIMEOUT,
         security.audit_key.clone(),
     )
@@ -800,6 +815,13 @@ async fn main() -> anyhow::Result<()> {
             keep = rotation.map(|r| r.keep),
             sync = file_options.sync,
             "audit log to its file (reopened on SIGHUP)"
+        );
+    }
+    if let Some(target) = syslog_target {
+        tracing::info!(
+            target,
+            "audit log to syslog: requests are refused while it can't be sent there (syslog \
+             acknowledges nothing: what the daemon drops isn't known)"
         );
     }
     if let Some(endpoint) = collector {

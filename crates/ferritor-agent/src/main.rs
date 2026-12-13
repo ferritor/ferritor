@@ -179,24 +179,32 @@ fn block_on(future: impl Future<Output = ExitCode>) -> ExitCode {
 /// Loads the config and runs the agent as `mode` says, until stopped by a
 /// signal, Ctrl+C or a console's close (or, once, done).
 async fn serve(path: &Path, mode: Mode) -> ExitCode {
-    serve_until(path, mode, stopped(), |message| {
+    serve_until(path, mode, stopped(), None, |message| {
         eprintln!("error: {message}")
     })
     .await
 }
 
 /// As `serve`, stopped by `stop` (the service manager's stop, for a
-/// service), telling `fail` why it couldn't start or finish (stderr on a
-/// console; a service has none, so the log).
+/// service), reloading also when `reload` is notified (its `paramchange`),
+/// telling `fail` why it couldn't start or finish (stderr on a console; a
+/// service has none, so the log).
 async fn serve_until(
     path: &Path,
     mode: Mode,
     stop: impl Future<Output = ()>,
+    reload: Option<std::sync::Arc<tokio::sync::Notify>>,
     fail: fn(&str),
 ) -> ExitCode {
     let once = matches!(mode, Mode::Once(_));
     // Before the config is read, so an edit while it's read is a change.
-    let reloading = (!once).then(|| reloading(path));
+    let reloading = (!once).then(|| {
+        let reloading = reloading(path);
+        match reload {
+            Some(reload) => reloading.on_request(reload, "the service's paramchange"),
+            None => reloading,
+        }
+    });
     let config = match Config::load(path) {
         Ok(config) => config,
         Err(e) => {

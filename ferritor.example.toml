@@ -12,7 +12,7 @@
 # As shipped, this is dev mode: no [tls], no [[policy]]. Plaintext, everyone
 # may do everything, loopback only: for trying ferritor out, never for real
 # secrets. Uncomment [tls], the [[policy]] entries, audit_signing_key and
-# audit_file (or [audit_otlp]) together for secured mode; anything in between
+# audit_file (or [audit_otlp], or [audit_syslog]) together for secured mode; anything in between
 # refuses to start.
 
 # Where gRPC and the JSON API listen (one port). Dev mode: loopback only;
@@ -98,8 +98,8 @@ data_database_url = "postgres://ferritor:ferritor@localhost:5434/ferritor_data"
 #audit_signing_key = "/etc/ferritor/audit-key.pem"
 
 # The file the audit log is appended to, created 0600 if missing. Secured mode
-# needs it or [audit_otlp] (or both), and never writes the audit log to stdout;
-# dev mode without either writes it to stdout (the server logs to stderr).
+# needs it, [audit_otlp] or [audit_syslog] (or several), and never writes the
+# audit log to stdout; dev mode without any writes it to stdout (the server logs to stderr).
 # Reopened on SIGHUP: logrotate renames it, then sends SIGHUP (postrotate).
 # The server refuses requests while it can't write to it.
 #audit_file = "/var/log/ferritor/audit.log"
@@ -128,6 +128,22 @@ data_database_url = "postgres://ferritor:ferritor@localhost:5434/ferritor_data"
 #ca = "/etc/ferritor/collector-ca.pem"
 #cert = "/etc/ferritor/audit-client.pem"
 #key = "/etc/ferritor/audit-client-key.pem"
+
+# The audit log to syslog, each message's text the line as written: instead of
+# the others or with them (then an entry is recorded only once every output
+# has it). A send that fails refuses requests; syslog acknowledges nothing, so
+# what the daemon or collector then drops (its rate or size limits: rsyslog
+# keeps 8 KiB of a message by default) isn't known. The local daemon's socket:
+#[audit_syslog]
+#socket = "/dev/log"
+# Or a collector over TCP instead (RFC 5425): tls://host:port, tcp:// on
+# loopback only, with an optional CA and client certificate (PEM):
+# endpoint = "tls://syslog.internal:6514"
+# ca = "/etc/ferritor/syslog-ca.pem"
+# cert = "/etc/ferritor/audit-client.pem"
+# key = "/etc/ferritor/audit-client-key.pem"
+# The facility (default authpriv: auth.log on Debian, secure on Red Hat).
+#facility = "authpriv"
 
 # TLS with client certificates (secured mode). Reloaded on SIGHUP: the
 # server certificate and key, and the CRL; the client CA needs a restart.

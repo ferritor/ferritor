@@ -21,8 +21,9 @@
 //! denied either way.
 //!
 //! **Where it goes.** A file of its own (`audit_file`, [`AuditLog::open`]),
-//! a collector over OTLP (`[audit_otlp]`, `audit_otlp`), or both; secured
-//! mode needs one. Only dev mode without either writes it to stdout
+//! a collector over OTLP (`[audit_otlp]`, `audit_otlp`), syslog
+//! (`[audit_syslog]`, `audit_syslog`), or several; secured mode needs one.
+//! Only dev mode without any writes it to stdout
 //! ([`AuditLog::stdout`]); the server's logs go to stderr. The file is
 //! reopened on SIGHUP ([`AuditLog::reopen`]) and rotated by size with
 //! `audit_file_max_bytes` ([`Rotation`]): either way the chain ends in the
@@ -124,6 +125,8 @@ use ferritor_core::audit_chain::{Chain, Seal};
 
 use crate::audit_otlp::Otlp;
 pub use crate::audit_otlp::OtlpSettings;
+use crate::audit_syslog::Syslog;
+pub use crate::audit_syslog::SyslogSettings;
 use crate::authz::{Action, Authorizer, Caller, Denied, Stored, StoredPolicies, Target};
 use crate::crl::CrlInfo;
 use crate::metrics::metrics;
@@ -610,7 +613,14 @@ impl AuditLog {
     /// [`AuditLog::stdout`], the server's, come with a [`Drain`] for that. Chained, but
     /// unsigned: no checkpoints.
     pub fn new(out: impl Write + Send + 'static, timeout: Duration) -> io::Result<Self> {
-        Self::start(Stream(out), None, timeout, None, CHECKPOINT_INTERVAL).map(|(log, _)| log)
+        Self::start(
+            Stream(out),
+            Shipped::none(),
+            timeout,
+            None,
+            CHECKPOINT_INTERVAL,
+        )
+        .map(|(log, _)| log)
     }
 
     /// Like [`AuditLog::new`], with checkpoints signed by `key`, and a
@@ -620,13 +630,19 @@ impl AuditLog {
         timeout: Duration,
         key: SigningKey,
     ) -> io::Result<(Self, Drain)> {
-        Self::start(Stream(out), None, timeout, Some(key), CHECKPOINT_INTERVAL)
+        Self::start(
+            Stream(out),
+            Shipped::none(),
+            timeout,
+            Some(key),
+            CHECKPOINT_INTERVAL,
+        )
     }
 
     /// `every`: [`CHECKPOINT_INTERVAL`], except in tests.
     fn start(
         out: impl Sink,
-        otlp: Option<(OtlpSettings, Duration)>,
+        shipped: Shipped,
         timeout: Duration,
         key: Option<SigningKey>,
         every: Duration,
@@ -641,20 +657,28 @@ impl AuditLog {
         std::thread::Builder::new()
             .name("ferritor-audit".to_owned())
             .spawn(move || {
-                let otlp = match otlp
-                    .map(|(settings, timeout)| Otlp::new(&settings, timeout))
+                let built_outputs = shipped
+                    .otlp
+                    .map(|settings| Otlp::new(&settings, shipped.timeout))
                     .transpose()
-                {
-                    Ok(otlp) => {
+                    .and_then(|otlp| {
+                        let syslog = shipped
+                            .syslog
+                            .map(|settings| Syslog::new(&settings, shipped.timeout))
+                            .transpose()?;
+                        Ok((otlp, syslog))
+                    });
+                let (otlp, syslog) = match built_outputs {
+                    Ok(outputs) => {
                         built.send(Ok(())).ok();
-                        otlp
+                        outputs
                     }
                     Err(e) => {
                         built.send(Err(e)).ok();
                         return;
                     }
                 };
-                write_chain(out, otlp, chain, entries);
+                write_chain(out, otlp, syslog, shipped.timeout, chain, entries);
             })?;
         ready
             .recv()
@@ -692,7 +716,7 @@ impl AuditLog {
         let fd = io::stdout().as_fd().try_clone_to_owned()?;
         Self::start(
             Stream(File::from(fd)),
-            None,
+            Shipped::none(),
             timeout,
             key,
             CHECKPOINT_INTERVAL,
@@ -709,7 +733,13 @@ impl AuditLog {
         timeout: Duration,
         key: Option<SigningKey>,
     ) -> io::Result<(Self, Drain)> {
-        Self::open(Some((path, FileOptions::default())), None, timeout, key)
+        Self::open(
+            Some((path, FileOptions::default())),
+            None,
+            None,
+            timeout,
+            key,
+        )
     }
 
     /// The server's audit devices: the file at `file` (rotated by size,
@@ -725,21 +755,28 @@ impl AuditLog {
     pub fn open(
         file: Option<(&Path, FileOptions)>,
         otlp: Option<OtlpSettings>,
+        syslog: Option<SyslogSettings>,
         timeout: Duration,
         key: Option<SigningKey>,
     ) -> io::Result<(Self, Drain)> {
-        let otlp = otlp.map(|settings| (settings, timeout.mul_f32(0.75)));
+        let shipped = Shipped {
+            otlp,
+            syslog,
+            timeout: timeout.mul_f32(0.75),
+        };
         match file {
             // The file first: a path that won't open fails before anything
             // else is built.
             Some((path, options)) => Self::start(
                 AuditFile::open(path, options)?,
-                otlp,
+                shipped,
                 timeout,
                 key,
                 CHECKPOINT_INTERVAL,
             ),
-            None if otlp.is_some() => Self::start(Nowhere, otlp, timeout, key, CHECKPOINT_INTERVAL),
+            None if shipped.any() => {
+                Self::start(Nowhere, shipped, timeout, key, CHECKPOINT_INTERVAL)
+            }
             None => Self::stdout(timeout, key),
         }
     }
@@ -784,6 +821,28 @@ impl AuditLog {
                 TrySendError::Full(_) => AuditError::Full,
                 TrySendError::Closed(_) => AuditError::Stopped,
             })
+    }
+}
+
+/// The outputs every batch is sent to once written (`[audit_otlp]`'s
+/// collector, `[audit_syslog]`), and how long a send may take.
+struct Shipped {
+    otlp: Option<OtlpSettings>,
+    syslog: Option<SyslogSettings>,
+    timeout: Duration,
+}
+
+impl Shipped {
+    fn none() -> Self {
+        Self {
+            otlp: None,
+            syslog: None,
+            timeout: Duration::ZERO,
+        }
+    }
+
+    fn any(&self) -> bool {
+        self.otlp.is_some() || self.syslog.is_some()
     }
 }
 
@@ -2052,6 +2111,8 @@ impl<'a> From<Target<'a>> for TargetEntry<'a> {
 fn write_chain(
     out: impl Sink,
     otlp: Option<Otlp>,
+    syslog: Option<Syslog>,
+    ship_timeout: Duration,
     chain: Chain,
     mut entries: mpsc::Receiver<Pending>,
 ) {
@@ -2062,6 +2123,8 @@ fn write_chain(
     let mut writer = Writer {
         out,
         otlp,
+        syslog,
+        ship_timeout,
         chain,
         cut: false,
         broken: false,
@@ -2135,6 +2198,10 @@ struct Writer<W> {
     /// `[audit_otlp]`'s collector: every line written to `out` also goes to
     /// it, at the batch's end ([`Writer::ship`]).
     otlp: Option<Otlp>,
+    /// `[audit_syslog]`: the same, to the syslog daemon or collector.
+    syslog: Option<Syslog>,
+    /// How long a batch's sends may take, all outputs together.
+    ship_timeout: Duration,
     chain: Chain,
     /// The last write failed partway: the file ends in part of a line.
     cut: bool,
@@ -2161,13 +2228,29 @@ impl<W: Sink> Writer<W> {
     /// waits for its acknowledgement. One that doesn't come breaks the
     /// chain off: the collector may lack those lines, so the next line
     /// starts a new chain, which both outputs get.
+    /// The same for syslog: sent, and (the local socket) taken by the
+    /// daemon, but never acknowledged. Both are sent, whatever the other
+    /// did, so neither keeps lines for the next batch.
     fn ship(&mut self) -> io::Result<()> {
-        let Some(otlp) = &mut self.otlp else {
-            return Ok(());
-        };
-        let shipped = otlp.export();
-        if let Err(error) = &shipped {
+        let mut shipped = Ok(());
+        // One budget for the batch, whichever outputs it goes to: each waits
+        // only for what the one before left.
+        let deadline = Instant::now() + self.ship_timeout;
+        if let Some(otlp) = &mut self.otlp
+            && let Err(error) = otlp.export(deadline)
+        {
             tracing::error!(%error, "AUDIT LOG NOT DELIVERED to the collector: entries refused");
+            shipped = Err(error);
+        }
+        if let Some(syslog) = &mut self.syslog
+            && let Err(error) = syslog.export(deadline)
+        {
+            tracing::error!(%error, "AUDIT LOG NOT DELIVERED to syslog: entries refused");
+            if shipped.is_ok() {
+                shipped = Err(error);
+            }
+        }
+        if shipped.is_err() {
             self.chain.write_failed();
             self.broken = true;
         }
@@ -2311,6 +2394,9 @@ impl<W: Sink> Writer<W> {
         }
         if let Some(otlp) = &mut self.otlp {
             otlp.push(line, self.chain.id(), self.chain.next_seq());
+        }
+        if let Some(syslog) = &mut self.syslog {
+            syslog.push(line);
         }
         self.chain.written(line, seal);
         self.out.flush()
@@ -2531,7 +2617,7 @@ mod tests {
         let audit = Captured::default();
         let (log, drain) = AuditLog::start(
             Stream(Slow(audit.clone())),
-            None,
+            Shipped::none(),
             Duration::from_secs(1),
             None,
             CHECKPOINT_INTERVAL,
@@ -2551,7 +2637,7 @@ mod tests {
         let (unblock, blocked) = mpsc::channel();
         let (log, drain) = AuditLog::start(
             Stream(Stalled(blocked)),
-            None,
+            Shipped::none(),
             Duration::from_secs(1),
             None,
             CHECKPOINT_INTERVAL,
@@ -2845,6 +2931,7 @@ mod tests {
         let (log, drain) = AuditLog::open(
             None,
             Some(settings),
+            None,
             Duration::from_secs(2),
             Some(signing_key()),
         )
@@ -2870,6 +2957,127 @@ mod tests {
         }
     }
 
+    /// A local syslog daemon for the tests: its socket in a directory of its
+    /// own, the text of every message it got (the `syslog(3)` header
+    /// dropped), and whether it's listening.
+    struct Daemon {
+        dir: TempDir,
+        texts: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl Daemon {
+        fn new(name: &str) -> Self {
+            Self {
+                dir: TempDir::new(name),
+                texts: Arc::default(),
+            }
+        }
+
+        fn path(&self) -> PathBuf {
+            self.dir.0.join("log")
+        }
+
+        /// Listens (again) on the socket, until it's removed.
+        fn listen(&self) {
+            let path = self.path();
+            std::fs::remove_file(&path).ok();
+            let socket = std::os::unix::net::UnixDatagram::bind(&path).unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_millis(50)))
+                .unwrap();
+            let texts = Arc::clone(&self.texts);
+            std::thread::spawn(move || {
+                let mut buffer = vec![0u8; 65536];
+                while path.exists() {
+                    if let Ok(n) = socket.recv(&mut buffer) {
+                        let message = String::from_utf8(buffer[..n].to_vec()).unwrap();
+                        let (_, text) = message.split_once("]: ").unwrap();
+                        texts.lock().unwrap().push(text.to_owned());
+                    }
+                }
+            });
+        }
+
+        fn stop(&self) {
+            std::fs::remove_file(self.path()).unwrap();
+            std::thread::sleep(Duration::from_millis(100));
+        }
+
+        fn settings(&self) -> SyslogSettings {
+            SyslogSettings {
+                target: crate::audit_syslog::SyslogTarget::Socket(self.path()),
+                facility: 10,
+            }
+        }
+
+        fn verified(&self) -> audit_chain::Report {
+            let mut log = self.texts.lock().unwrap().join("\n");
+            log.push('\n');
+            audit_chain::verify(log.as_bytes(), &[signing_key().verifying_key()]).unwrap()
+        }
+    }
+
+    /// `[audit_syslog]` alone: every line reaches the daemon as a message
+    /// whose text is the line, so the chain verifies from what it got,
+    /// proven whole once the drain has ended it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn over_syslog_the_daemon_holds_a_chain_that_verifies() {
+        let daemon = Daemon::new("syslog");
+        daemon.listen();
+        let (log, drain) = AuditLog::open(
+            None,
+            None,
+            Some(daemon.settings()),
+            Duration::from_secs(2),
+            Some(signing_key()),
+        )
+        .unwrap();
+        let gate = Gate::new(Arc::new(Refusing(Action::Delete)), log);
+        for action in [Action::Read, Action::List, Action::Write] {
+            gate.check(&alice(), action, Target::System).await.unwrap();
+        }
+        assert!(drain.wait(Duration::from_secs(5)).await);
+        std::thread::sleep(Duration::from_millis(100));
+        let report = daemon.verified();
+        assert_eq!(report.verdict(), Verdict::Proven, "{report:?}");
+        assert_eq!((report.chains.len(), report.chains[0].entries), (1, 5));
+    }
+
+    /// A daemon gone (its socket too) fails closed: the request is refused
+    /// unaudited. Once it's back, the next entry starts a new chain there.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_syslog_daemon_gone_refuses_requests_until_it_is_back() {
+        let daemon = Daemon::new("syslog-gone");
+        daemon.listen();
+        let (log, drain) = AuditLog::open(
+            None,
+            None,
+            Some(daemon.settings()),
+            Duration::from_secs(2),
+            Some(signing_key()),
+        )
+        .unwrap();
+        let gate = Gate::new(Arc::new(Refusing(Action::Delete)), log);
+        gate.check(&alice(), Action::Read, Target::System)
+            .await
+            .unwrap();
+        daemon.stop();
+        assert!(matches!(
+            gate.check(&alice(), Action::List, Target::System).await,
+            Err(Refused::Unaudited(AuditError::Write(_)))
+        ));
+        daemon.listen();
+        gate.check(&alice(), Action::Write, Target::System)
+            .await
+            .unwrap();
+        assert!(drain.wait(Duration::from_secs(5)).await);
+        std::thread::sleep(Duration::from_millis(100));
+        let report = daemon.verified();
+        // The first chain, broken off; the second, ended by the drain.
+        assert_eq!(report.chains.len(), 2, "{report:?}");
+        assert_eq!(report.chains[1].state, ChainState::Complete, "{report:?}");
+    }
+
     /// A file that won't open fails `open` before anything else is built,
     /// and a collector's client that can't be built fails it too: errors,
     /// never a panic in the server's runtime (a runtime dropped there
@@ -2882,6 +3090,7 @@ mod tests {
             AuditLog::open(
                 Some((missing, FileOptions::default())),
                 Some(settings),
+                None,
                 Duration::from_secs(2),
                 None
             )
@@ -2892,7 +3101,7 @@ mod tests {
             ca_pem: None,
             client: None,
         };
-        assert!(AuditLog::open(None, Some(bad), Duration::from_secs(2), None).is_err());
+        assert!(AuditLog::open(None, Some(bad), None, Duration::from_secs(2), None).is_err());
     }
 
     /// A collector that doesn't acknowledge fails closed: the request is
@@ -2906,6 +3115,7 @@ mod tests {
         let (log, drain) = AuditLog::open(
             None,
             Some(settings),
+            None,
             Duration::from_secs(2),
             Some(signing_key()),
         )
@@ -2946,6 +3156,7 @@ mod tests {
         let (log, drain) = AuditLog::open(
             Some((&path, FileOptions::default())),
             Some(settings),
+            None,
             Duration::from_secs(2),
             Some(signing_key()),
         )
@@ -2979,7 +3190,7 @@ mod tests {
                 },
             )
             .unwrap(),
-            None,
+            Shipped::none(),
             Duration::from_secs(1),
             Some(signing_key()),
             CHECKPOINT_INTERVAL,
@@ -3046,6 +3257,7 @@ mod tests {
         let (log, drain) = AuditLog::open(
             None,
             Some(settings),
+            None,
             Duration::from_secs(2),
             Some(signing_key()),
         )
@@ -3095,7 +3307,7 @@ mod tests {
                 },
             )
             .unwrap(),
-            None,
+            Shipped::none(),
             Duration::from_secs(1),
             Some(signing_key()),
             CHECKPOINT_INTERVAL,
@@ -3201,7 +3413,7 @@ mod tests {
         };
         let (log, drain) = AuditLog::start(
             Stream(out),
-            None,
+            Shipped::none(),
             Duration::from_secs(1),
             Some(signing_key()),
             CHECKPOINT_INTERVAL,
@@ -3261,7 +3473,7 @@ mod tests {
         };
         let (log, drain) = AuditLog::start(
             out,
-            None,
+            Shipped::none(),
             Duration::from_secs(1),
             Some(signing_key()),
             CHECKPOINT_INTERVAL,
@@ -3306,6 +3518,7 @@ mod tests {
                     sync: true,
                 },
             )),
+            None,
             None,
             Duration::from_secs(1),
             Some(signing_key()),
@@ -3530,7 +3743,7 @@ mod tests {
         let audit = Captured::default();
         let (log, drain) = AuditLog::start(
             Stream(audit.clone()),
-            None,
+            Shipped::none(),
             Duration::from_secs(1),
             Some(signing_key()),
             Duration::from_secs(3600),
@@ -3552,7 +3765,7 @@ mod tests {
         let audit = Captured::default();
         let (log, _drain) = AuditLog::start(
             Stream(audit.clone()),
-            None,
+            Shipped::none(),
             Duration::from_secs(1),
             Some(signing_key()),
             Duration::from_millis(20),

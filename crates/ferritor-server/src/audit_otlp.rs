@@ -161,8 +161,10 @@ impl Otlp {
     }
 
     /// Sends everything pushed since the last export, and returns once the
-    /// collector has acknowledged all of it. Nothing pending: nothing sent.
-    pub(crate) fn export(&mut self) -> std::io::Result<()> {
+    /// collector has acknowledged all of it, failing at `deadline` (the
+    /// batch's, shared with the other outputs). Nothing pending: nothing
+    /// sent.
+    pub(crate) fn export(&mut self, deadline: std::time::Instant) -> std::io::Result<()> {
         if self.pending.is_empty() {
             return Ok(());
         }
@@ -184,7 +186,9 @@ impl Otlp {
             }],
         };
         let mut client = self.client.clone();
-        let timeout = self.timeout;
+        let timeout = self
+            .timeout
+            .min(deadline.saturating_duration_since(std::time::Instant::now()));
         let response = self
             .runtime
             .block_on(async move { tokio::time::timeout(timeout, client.export(request)).await });

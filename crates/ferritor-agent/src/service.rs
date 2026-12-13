@@ -81,6 +81,9 @@ fn status(
 fn run_service(config: &Path) -> windows_service::Result<()> {
     let stop = Arc::new(tokio::sync::Notify::new());
     let stopping = Arc::clone(&stop);
+    // `sc.exe control <name> paramchange`: the SIGHUP of a service.
+    let reload = Arc::new(tokio::sync::Notify::new());
+    let reloading = Arc::clone(&reload);
     // The handler needs the handle registering it returns.
     let registered = Arc::new(OnceLock::<ServiceStatusHandle>::new());
     let handler_handle = Arc::clone(&registered);
@@ -102,13 +105,20 @@ fn run_service(config: &Path) -> windows_service::Result<()> {
             stopping.notify_one();
             ServiceControlHandlerResult::NoError
         }
+        ServiceControl::ParamChange => {
+            // Kept as a permit if the agent isn't waiting yet.
+            reloading.notify_one();
+            ServiceControlHandlerResult::NoError
+        }
         ServiceControl::Interrogate => ServiceControlHandlerResult::NoError,
         _ => ServiceControlHandlerResult::NotImplemented,
     })?;
     let _ = registered.set(handle);
     handle.set_service_status(status(
         ServiceState::Running,
-        ServiceControlAccept::STOP | ServiceControlAccept::SHUTDOWN,
+        ServiceControlAccept::STOP
+            | ServiceControlAccept::SHUTDOWN
+            | ServiceControlAccept::PARAM_CHANGE,
         ServiceExitCode::Win32(0),
     ))?;
     let stopped = async move { stop.notified().await };
@@ -116,6 +126,7 @@ fn run_service(config: &Path) -> windows_service::Result<()> {
         config,
         crate::Mode::Run,
         stopped,
+        Some(reload),
         |message| tracing::error!("{message}"),
     ));
     let _ = EXIT.set(code);
