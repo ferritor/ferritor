@@ -163,8 +163,10 @@ facility = "authpriv"                      # the default
 Every line becomes one syslog message whose text is the line exactly as
 written (without the newline), severity informational, the facility as
 configured (`authpriv` by default: `auth.log` on Debian, `secure` on Red
-Hat; any of `syslog.conf`'s names but `kern`, the kernel's, which journald
-doesn't keep for a process). One of two transports:
+Hat; or one of `user`, `mail`, `daemon`, `auth`, `syslog`, `lpr`, `news`,
+`uucp`, `cron`, `ftp`, `local0` to `local7`. Not `kern`, the kernel's,
+which journald doesn't keep for a process, nor an alias such as `security`
+for `auth`). One of two transports:
 
 - **`socket`: the local daemon**, one datagram per message, in the format
   `syslog(3)` sends (`<86>ferritor-server[<pid>]: <line>`). A send returns

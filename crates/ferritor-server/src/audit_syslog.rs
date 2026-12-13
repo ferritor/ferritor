@@ -87,7 +87,8 @@ pub struct SyslogTls {
     pub client: Option<(Vec<u8>, Zeroizing<Vec<u8>>)>,
 }
 
-/// The facilities by name, as `syslog.conf` has them, but for `kern`
+/// The facilities by name, as `syslog.conf` has them (no aliases, such as
+/// `security` for `auth`), but for `kern`
 /// (0), the kernel's: `syslog(3)` makes it `user` for any process, and
 /// journald stores no facility for 0, so `imjournal` reads it as `user`
 /// and a rule selecting `kern` would match none of the entries.
@@ -307,35 +308,46 @@ impl Link {
     }
 
     /// A connection to the first of the host's addresses that takes one,
-    /// each tried for an equal share of the time left (so an address that
-    /// drops connection attempts leaves the next one time to answer).
+    /// each tried (its TLS handshake included) for an equal share of the
+    /// time left, so an address that drops connection attempts, or stalls
+    /// or fails the handshake, leaves the next one time to answer. Nothing
+    /// is written before a connection is made, so trying another sends
+    /// nothing twice.
     async fn connect(&mut self, deadline: tokio::time::Instant) -> io::Result<Stream> {
         let mut last = io::Error::new(
             io::ErrorKind::NotFound,
             format!("{} has no address", self.host),
         );
+        let name = match &self.tls {
+            Some(_) => Some(
+                ServerName::try_from(self.host.clone())
+                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?,
+            ),
+            None => None,
+        };
         let addresses = self.resolve().await?;
         for (tried, address) in addresses.iter().enumerate() {
             let left = deadline.saturating_duration_since(tokio::time::Instant::now());
             let share = left / u32::try_from(addresses.len() - tried).unwrap_or(u32::MAX);
-            let attempt = match tokio::time::timeout(share, TcpStream::connect(address)).await {
-                Ok(attempt) => attempt,
-                Err(_) => Err(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    format!("connecting to {address} timed out"),
-                )),
-            };
-            match attempt {
-                Ok(stream) => {
-                    stream.set_nodelay(true)?;
-                    let Some(tls) = &self.tls else {
-                        return Ok(Stream::Tcp(stream));
-                    };
-                    let name = ServerName::try_from(self.host.clone())
-                        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-                    return Ok(Stream::Tls(Box::new(tls.connect(name, stream).await?)));
+            let attempt = async {
+                let stream = TcpStream::connect(address).await?;
+                stream.set_nodelay(true)?;
+                match (&self.tls, &name) {
+                    (Some(tls), Some(name)) => Ok(Stream::Tls(Box::new(
+                        tls.connect(name.clone(), stream).await?,
+                    ))),
+                    _ => Ok(Stream::Tcp(stream)),
                 }
-                Err(e) => last = e,
+            };
+            match tokio::time::timeout(share, attempt).await {
+                Ok(Ok(stream)) => return Ok(stream),
+                Ok(Err(e)) => last = e,
+                Err(_) => {
+                    last = io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        format!("connecting to {address} timed out"),
+                    );
+                }
             }
         }
         Err(last)
@@ -408,7 +420,12 @@ fn send_datagrams(
         };
         connected.set_write_timeout(Some(remaining(deadline)?))?;
         match connected.send(message) {
-            Ok(_) => next += 1,
+            Ok(_) => {
+                next += 1;
+                // Each datagram gets its own retry: the daemon may restart
+                // more than once in a batch.
+                retried = false;
+            }
             Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
             // A message the socket can't take whole: no retry helps.
             Err(e) if too_large(&e) => {
