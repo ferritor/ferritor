@@ -394,7 +394,10 @@ impl Provider {
         // After the reads, so what they found refused is left out: a watch
         // needs every permission it names, and asking for one more than
         // the reads have would cost a denial and end the identity's stream.
-        if self.config.watch && !matches!(mounted, Err(Failed::Transient(_))) {
+        // Only for a mount that answered: a failed one may have stopped
+        // before reading some of its paths (a first mount's refused input,
+        // inputs over the volume's limit), whose refusals aren't known.
+        if self.config.watch && mounted.is_ok() {
             self.keep_watching(&identity, &client, volume);
         }
         mounted
@@ -570,6 +573,8 @@ impl Provider {
             .iter()
             .flat_map(|t| t.template.inputs())
             .collect();
+        // The values held for the volume: its files', then its inputs'.
+        let mut held: usize = files.values().map(|(_, read)| read.value.len()).sum();
         for (path, version) in wanted {
             if version.is_none() && files.contains_key(path) {
                 continue;
@@ -588,11 +593,13 @@ impl Provider {
                 .await?
             {
                 Outcome::Read(read) => {
+                    held = held.saturating_add(read.value.len());
                     inputs.insert(input, read);
                 }
                 Outcome::Refused(kind, message) => match (volume.on_revoked, kept_here) {
                     (OnRevoked::Keep, Some(read)) => {
                         tracing::warn!(pod = volume.pod, path = %path, refused = ?kind, "refused; keeping the value delivered");
+                        held = held.saturating_add(read.value.len());
                         inputs.insert(input, read);
                     }
                     _ if first => return Err(Failed::Refused(message)),
@@ -600,6 +607,17 @@ impl Provider {
                         tracing::warn!(pod = volume.pod, path = %path, refused = ?kind, "refused; the templates using it go");
                     }
                 },
+            }
+            // No filter writes a value shorter than it is: once the values
+            // held are over the volume's limit, so is any rendering of them.
+            // Stop reading rather than hold more (a template may name many
+            // versions of each path).
+            if held > self.config.max_volume_bytes {
+                return Err(Failed::Invalid(format!(
+                    "the templates' inputs alone are over max_volume_bytes ({}): split them \
+                     into volumes of their own",
+                    self.config.max_volume_bytes
+                )));
             }
         }
         let value = |path: &SecretPath, version: Option<u32>| {
@@ -1190,7 +1208,7 @@ impl Provider {
             pinned.map_or(Fetch::Read, Fetch::Pinned),
         );
         let path_refusal = (identity.to_owned(), path.clone(), Fetch::Read);
-        let previous = {
+        {
             let state = self.state();
             // Its own refusal, or the path's `PERMISSION_DENIED`, however
             // it was read when refused.
@@ -1223,13 +1241,11 @@ impl Provider {
                 metrics::provider().answered_from_memory("read");
                 return Ok(Outcome::Read(cached.value.clone()));
             }
-            state.refusals.get(&refusal).cloned()
-        };
-        // A pinned version's read is never vouched for by the watch.
-        let watched = match pinned {
-            None => self.watch_mark(identity, path),
-            Some(_) => None,
-        };
+        }
+        // A latest read is vouched for by the watch if it heard nothing
+        // during the call; a pinned one never is, but isn't kept at all if
+        // the watch heard a change during it (a delete the reply predates).
+        let watched = self.watch_mark(identity, path);
         let reply = answer(
             client
                 .get_secret(pb::GetSecretRequest {
@@ -1275,7 +1291,11 @@ impl Provider {
                             );
                         }
                     }
-                    Some(version) if !self.config.share_reads.is_zero() => {
+                    Some(version)
+                        if !self.config.share_reads.is_zero()
+                            && (watched.is_none()
+                                || still_marked(&state, identity, watched).is_some()) =>
+                    {
                         state.pinned.insert(
                             (identity.to_owned(), path.clone(), version),
                             Cached {
@@ -1292,29 +1312,26 @@ impl Provider {
             Err(e) => match classify(&e) {
                 Refusal::Authoritative(kind) => {
                     let message = format!("{path}: {e}");
-                    let refused = Refused::next(
-                        previous.as_ref(),
-                        kind,
-                        message.clone(),
-                        now,
-                        self.config.refusal_backoff,
-                    );
+                    // A `PERMISSION_DENIED` is the path's, whichever version
+                    // asked: kept as its read's alone, for every version to
+                    // answer from (and end with); others are the version's.
+                    let key = if kind == Revoked::PermissionDenied {
+                        path_refusal
+                    } else {
+                        refusal
+                    };
                     let mut state = self.state();
-                    if kind == Revoked::PermissionDenied && pinned.is_some() {
-                        // The path's: its other reads answer from it.
-                        let path_previous = state.refusals.get(&path_refusal).cloned();
-                        state.refusals.insert(
-                            path_refusal,
-                            Refused::next(
-                                path_previous.as_ref(),
-                                kind,
-                                message.clone(),
-                                now,
-                                self.config.refusal_backoff,
-                            ),
-                        );
-                    }
-                    state.refusals.insert(refusal, refused);
+                    let previous = state.refusals.get(&key).cloned();
+                    state.refusals.insert(
+                        key,
+                        Refused::next(
+                            previous.as_ref(),
+                            kind,
+                            message.clone(),
+                            now,
+                            self.config.refusal_backoff,
+                        ),
+                    );
                     Ok(Outcome::Refused(kind, message))
                 }
                 Refusal::Transient { .. } => {

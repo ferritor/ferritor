@@ -108,6 +108,11 @@ struct Refused {
     kind: Revoked,
     backoff: Duration,
     next_try: Instant,
+    /// The server refused reading the secret itself, not a listing of its
+    /// prefix (`detect = "list"`): only such a `PERMISSION_DENIED` is the
+    /// path's, for its other reads to take. A listing denied says nothing
+    /// about reading.
+    read: bool,
 }
 
 /// One read of the server, shared by every file of its output that uses
@@ -1174,7 +1179,7 @@ impl Agent {
                     Ok(reply) => accept(read, reply.clone()),
                     Err(e) => match classify(e) {
                         Refusal::Authoritative(kind) => {
-                            refuse(read, kind, now, interval);
+                            refuse(read, kind, now, interval, true);
                         }
                         Refusal::Transient { .. } => round.transient = true,
                     },
@@ -1201,30 +1206,33 @@ impl Agent {
         let interval = self.interval;
         for output in &mut self.outputs {
             let listed = list(&mut client, output, now, round).await?;
-            for i in 0..output.reads.len() {
-                // A `PERMISSION_DENIED` still in force on another read of the
-                // path (its latest version, a pinned one) is this one's too,
-                // taken as it is rather than asked again, in this round or
-                // after one a transient failure cut short: a path costs one
-                // denial of the identity's budget however many ways it's read.
-                let denied = output.reads.get(i).and_then(|read| {
-                    output
-                        .reads
-                        .iter()
-                        .enumerate()
-                        .filter(|&(j, other)| j != i && other.path == read.path)
-                        .filter_map(|(_, other)| other.refused)
-                        .filter(|r| r.kind == Revoked::PermissionDenied && now < r.next_try)
-                        .max_by_key(|r| r.next_try)
-                });
-                let Some(read) = output.reads.get_mut(i) else {
-                    break;
-                };
+            // A read's `PERMISSION_DENIED` still in force on one read of a
+            // path (its latest version, a pinned one) is its other reads'
+            // too, taken as it is rather than asked again, in this round or
+            // after one a transient failure cut short: a path costs one
+            // denial of the identity's budget however many ways it's read.
+            let mut denied: HashMap<SecretPath, Refused> = HashMap::new();
+            for read in &output.reads {
+                if let Some(refused) = read
+                    .refused
+                    .filter(|r| r.read && r.kind == Revoked::PermissionDenied && now < r.next_try)
+                {
+                    denied
+                        .entry(read.path.clone())
+                        .and_modify(|held| {
+                            if refused.next_try > held.next_try {
+                                *held = refused;
+                            }
+                        })
+                        .or_insert(refused);
+                }
+            }
+            for read in &mut output.reads {
                 if !read.due(now) {
                     continue;
                 }
-                if let Some(refused) = denied {
-                    take_refusal(read, refused);
+                if let Some(refused) = denied.get(&read.path) {
+                    take_refusal(read, *refused);
                     continue;
                 }
                 let version = match (read.version, read.detect) {
@@ -1234,7 +1242,7 @@ impl Agent {
                         // Under a prefix whose listing was refused: that
                         // refusal is this read's.
                         Some(Listed::Refused(kind)) => {
-                            refuse(read, *kind, now, interval);
+                            refuse(read, *kind, now, interval, false);
                             continue;
                         }
                         Some(Listed::Version(listed)) => {
@@ -1253,7 +1261,7 @@ impl Agent {
                         }
                         // Not in its listing: no live version.
                         None => {
-                            refuse(read, Revoked::NotFound, now, interval);
+                            refuse(read, Revoked::NotFound, now, interval, false);
                             continue;
                         }
                     },
@@ -1272,7 +1280,12 @@ impl Agent {
                     Ok(reply) => accept(read, reply),
                     Err(e) => match classify(&e) {
                         Refusal::Authoritative(kind) => {
-                            refuse(read, kind, now, interval);
+                            refuse(read, kind, now, interval, true);
+                            if let Some(refused) =
+                                read.refused.filter(|r| r.kind == Revoked::PermissionDenied)
+                            {
+                                denied.insert(read.path.clone(), refused);
+                            }
                         }
                         Refusal::Transient { retry_after } => {
                             return Err(Failure {
@@ -1398,7 +1411,8 @@ fn accept(read: &mut ReadState, reply: pb::GetSecretResponse) {
 
 /// An authoritative refusal: the read backs off from the full interval,
 /// doubling up to ten intervals; its files follow their `on_revoked`.
-fn refuse(read: &mut ReadState, kind: Revoked, now: Instant, interval: Duration) {
+/// `asked`: the server refused reading it (not its prefix's listing).
+fn refuse(read: &mut ReadState, kind: Revoked, now: Instant, interval: Duration, asked: bool) {
     let backoff = match &read.refused {
         None => interval,
         Some(refused) => (refused.backoff * 2).min(interval * MAX_REFUSAL_INTERVALS),
@@ -1409,6 +1423,7 @@ fn refuse(read: &mut ReadState, kind: Revoked, now: Instant, interval: Duration)
             kind,
             backoff,
             next_try: now + backoff,
+            read: asked,
         },
     );
 }

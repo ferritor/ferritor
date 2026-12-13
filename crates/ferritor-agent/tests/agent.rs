@@ -1992,6 +1992,45 @@ async fn a_denied_path_is_asked_once_however_it_is_read() {
     env.destroy().await.unwrap();
 }
 
+/// A listing denied is no read's denial: the path's other read, by `get`,
+/// still asks, and its file is written.
+#[tokio::test]
+async fn a_denied_listing_never_refuses_another_read_of_its_path() {
+    let env = Env::new().await.unwrap();
+    env.grants.allow(AGENT, Action::Read, "billing/app");
+    env.put("billing/app/db", "v1").await.unwrap();
+    let out = env.out("app");
+    let mut agent = env
+        .agent(
+            "",
+            &output(
+                &out,
+                "",
+                &[
+                    "path = \"billing/app/db\"\nfile = \"listed\"\ndetect = \"list\"\nrequired = false",
+                    "path = \"billing/app/db\"\nfile = \"got\"",
+                ],
+            ),
+        )
+        .unwrap();
+    let t0 = Instant::now();
+    let round = agent.poll(t0).await;
+    assert_eq!(
+        (round.calls, round.written),
+        (2, 1),
+        "the listing, then the read"
+    );
+    assert_eq!(read(&out, "got").as_deref(), Some("v1"));
+    assert!(read(&out, "listed").is_none());
+    // The listing still backing off, the read due: asked, not refused.
+    env.put("billing/app/db", "v2").await.unwrap();
+    let round = agent.poll(t0 + Duration::from_secs(1)).await;
+    assert_eq!((round.calls, round.written), (1, 1));
+    assert_eq!(read(&out, "got").as_deref(), Some("v2"));
+    assert_eq!(agent.secret_counts().refused, 1, "the listed one only");
+    env.destroy().await.unwrap();
+}
+
 /// A path's denial holds for its other reads past a round a transient
 /// failure cut short: the retry doesn't ask the server for the path again
 /// before the denial's backoff ends.

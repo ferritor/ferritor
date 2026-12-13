@@ -1182,6 +1182,87 @@ async fn a_pinned_versions_denial_is_the_paths() {
     env.destroy().await.unwrap();
 }
 
+/// A pinned version's `PERMISSION_DENIED` is the path's alone: once the
+/// path's backoff ends, a pin is asked again, however long its own
+/// `NOT_FOUND` backoffs had grown before.
+#[tokio::test]
+async fn a_pinned_denial_ends_with_the_paths() {
+    let env = Env::new().await.unwrap();
+    env.grants.allow(API, Action::Read, "billing/api");
+    env.put("billing/api/db", "v1").await.unwrap();
+    let token = env.token("billing", "api").unwrap();
+    let request = env
+        .request(
+            "api-1",
+            &token,
+            &[(
+                "templates",
+                "- file: old\n  content: \"{{ secret billing/api/db version=2 | raw }}\"\n",
+            )],
+        )
+        .unwrap();
+    let backoff = Duration::from_secs(60);
+    let t0 = Instant::now();
+    // No version 2 yet: refused twice, its backoff doubling to 2 minutes.
+    for at in [t0, t0 + backoff] {
+        let refused = env.provider.mount_at(&request, at).await.unwrap_err();
+        assert!(refused.message().contains("billing/api/db"), "{refused:?}");
+    }
+    env.grants.revoke(API, Action::Read, "billing/api");
+    let t2 = t0 + 3 * backoff;
+    env.provider.mount_at(&request, t2).await.unwrap_err();
+
+    env.grants.allow(API, Action::Read, "billing/api");
+    env.put("billing/api/db", "v2").await.unwrap();
+    let mounted = env.provider.mount_at(&request, t2 + backoff).await.unwrap();
+    assert_eq!(files(&mounted)[0].1, "v2");
+    env.destroy().await.unwrap();
+}
+
+/// The values a volume's templates name are bounded as they're read: no
+/// filter shortens a value, so once they're over `max_volume_bytes` no
+/// rendering fits, and the rest isn't read (many versions of one path).
+#[tokio::test]
+async fn template_inputs_over_the_volume_limit_stop_being_read() {
+    let env = Env::new().await.unwrap();
+    env.grants.allow(API, Action::Read, "billing/api");
+    for version in 1..=6 {
+        env.put("billing/api/big", &version.to_string().repeat(1_000_000))
+            .await
+            .unwrap();
+    }
+    let token = env.token("billing", "api").unwrap();
+    let pins: String = (1..=6)
+        .map(|v| format!("{{{{ secret billing/api/big version={v} | raw }}}}"))
+        .collect();
+    let request = env
+        .request(
+            "api-1",
+            &token,
+            &[(
+                "templates",
+                &format!("- file: big\n  content: |\n    {pins}\n"),
+            )],
+        )
+        .unwrap();
+    let refused = env
+        .provider
+        .mount_at(&request, Instant::now())
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code(), Code::InvalidArgument);
+    assert!(
+        refused
+            .message()
+            .contains("inputs alone are over max_volume_bytes"),
+        "{}",
+        refused.message()
+    );
+    // 4 MiB is passed at the fifth of 1 MB: the sixth is never read.
+    assert_eq!(env.decisions(API, "read"), 5);
+    env.destroy().await.unwrap();
+}
+
 /// A volume of templates alone; a first mount with an input refused fails
 /// (the pod waits); a refresh follows `onRevoked`: `keep` renders with the
 /// input's last value, `remove` drops the template's file.

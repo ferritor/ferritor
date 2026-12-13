@@ -118,11 +118,12 @@ many files use them, so a template can only use what that identity may
 read. Its file's object version is a hash of the template and its inputs'
 paths and versions (never a value): a new version of an input, or an
 edited template, reaches the pod at the next refresh. A pinned version is
-read again at a refresh past `share_reads` (it may have been deleted), never
-watched; a path refused with `permission_denied` is refused for its every
+read again at a refresh past `share_reads_secs` (it may have been deleted),
+never watched; a path refused with `permission_denied` is refused for its every
 version, answered from memory until its backoff ends. Templates count
 toward `max_volume_bytes`: one that wouldn't fit is refused before it's
-rendered. A template a filter
+rendered, and a volume whose templates' inputs alone are over it (no
+filter shortens a value) is refused without reading the rest. A template a filter
 refuses (a newline for `line`) fails a first mount, naming the template
 and never the value; at a refresh, `keep` keeps its last rendering and
 `remove` drops its file. Below a `prefix`, a secret whose file a template
@@ -192,8 +193,11 @@ node, on its volumes' paths and prefixes, and a read or a listing made
 while it's up stays in use until the stream says it changed (or a
 `resync`, or the stream ends). So a refresh of an unchanged volume asks the
 server nothing at all, however many pods and however often the driver
-calls; a change costs one read (and a listing for a `prefix`) at the next
-refresh, shared by the identity's pods. The stream needs what the volumes
+calls, but for a template's pinned versions: the stream doesn't cover
+those, so each is read again once past `share_reads_secs` (sooner if the
+stream hears its path change, which may be a delete); a change costs one
+read (and a listing for a `prefix`) at the next refresh, shared by the
+identity's pods. The stream needs what the volumes
 need (`read` on each object, `list` on each prefix), checked and audited
 when it opens; a refused path or prefix is left out of it. A stream that
 ends (a seal, a revoked permission, the certificate expiring, the server
