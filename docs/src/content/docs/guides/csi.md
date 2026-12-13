@@ -111,13 +111,16 @@ so the JSON lists `objects` took before still parse as they did.
 **Templates** render several secrets into one file, with the
 [agent's syntax and filters](/guides/agent#templates):
 `{{ secret <path> | <filter> }}`, each placeholder naming how its value is
-encoded. `content` is a block scalar (`content: |`, the template on the
+encoded, a version pinned if need be (`{{ secret <path> version=3 | line }}`). `content` is a block scalar (`content: |`, the template on the
 lines below, indented): a plain YAML value can't start with `{{`. Its
 inputs are read as the pod's identity like every object, once however
 many files use them, so a template can only use what that identity may
 read. Its file's object version is a hash of the template and its inputs'
 paths and versions (never a value): a new version of an input, or an
-edited template, reaches the pod at the next refresh. Templates count
+edited template, reaches the pod at the next refresh. A pinned version is
+read again at a refresh past `share_reads` (it may have been deleted), never
+watched; a path refused with `permission_denied` is refused for its every
+version, answered from memory until its backoff ends. Templates count
 toward `max_volume_bytes`: one that wouldn't fit is refused before it's
 rendered. A template a filter
 refuses (a newline for `line`) fails a first mount, naming the template

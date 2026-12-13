@@ -1909,6 +1909,130 @@ async fn a_template_renders_its_inputs_into_one_file() {
     env.destroy().await.unwrap();
 }
 
+/// A placeholder may pin a version beside the path's latest: two reads,
+/// the pinned one shared with a secret file pinning the same version and
+/// never asked again; a new version renders the latest placeholder only.
+#[tokio::test]
+async fn a_template_renders_a_pinned_version_beside_the_latest() {
+    let env = Env::new().await.unwrap();
+    env.grants.allow(AGENT, Action::Read, "billing/app");
+    env.put("billing/app/db", "old").await.unwrap();
+    env.put("billing/app/db", "new").await.unwrap();
+    let out = env.out("app");
+    let outputs = with_templates(
+        output(
+            &out,
+            "",
+            &["path = \"billing/app/db\"\nversion = 1\nfile = \"db.old\""],
+        ),
+        &[
+            "file = \"app.env\"\ncontent = \"NEW={{ secret billing/app/db | line }}\\n\
+           OLD={{ secret billing/app/db version=1 | line }}\\n\"",
+        ],
+    );
+    let mut agent = env.agent("", &outputs).unwrap();
+    let t0 = Instant::now();
+    let round = agent.poll(t0).await;
+    assert_eq!(round.calls, 2, "the latest, and version 1 once");
+    assert_eq!(round.written, 1);
+    assert_eq!(read(&out, "app.env").as_deref(), Some("NEW=new\nOLD=old\n"));
+    assert_eq!(read(&out, "db.old").as_deref(), Some("old"));
+    assert_eq!(
+        status(&out).unwrap()["templates"][0]["inputs"],
+        serde_json::json!([
+            { "path": "billing/app/db", "version": 2, "refused": null },
+            { "path": "billing/app/db", "pinned": 1, "version": 1, "refused": null },
+        ])
+    );
+
+    env.put("billing/app/db", "newer").await.unwrap();
+    let round = agent.poll(t0 + INTERVAL).await;
+    assert_eq!(
+        (round.calls, round.written),
+        (1, 1),
+        "the pinned one isn't asked"
+    );
+    assert_eq!(
+        read(&out, "app.env").as_deref(),
+        Some("NEW=newer\nOLD=old\n")
+    );
+    env.destroy().await.unwrap();
+}
+
+/// A path read several ways (its latest, pinned versions) costs one denial
+/// a step: the first read refused with `PERMISSION_DENIED` answers the
+/// others in its round, and they back off together.
+#[tokio::test]
+async fn a_denied_path_is_asked_once_however_it_is_read() {
+    let env = Env::new().await.unwrap();
+    env.put("billing/secret/db", "v1").await.unwrap();
+    env.put("billing/secret/db", "v2").await.unwrap();
+    let out = env.out("app");
+    let outputs = with_templates(
+        output(
+            &out,
+            "",
+            &["path = \"billing/secret/db\"\nversion = 2\nfile = \"db.2\""],
+        ),
+        &[
+            "file = \"app.env\"\ncontent = \"{{ secret billing/secret/db | raw }}\
+           {{ secret billing/secret/db version=1 | raw }}\"",
+        ],
+    );
+    let mut agent = env.agent("", &outputs).unwrap();
+    let t0 = Instant::now();
+    assert_eq!(agent.poll(t0).await.calls, 1);
+    assert_eq!(agent.poll(t0 + Duration::from_secs(1)).await.calls, 0);
+    assert_eq!(agent.poll(t0 + INTERVAL).await.calls, 1);
+
+    env.grants.allow(AGENT, Action::Read, "billing/secret");
+    let granted = agent.poll(t0 + 3 * INTERVAL).await;
+    assert_eq!((granted.calls, granted.written), (3, 1));
+    assert_eq!(read(&out, "app.env").as_deref(), Some("v2v1"));
+    env.destroy().await.unwrap();
+}
+
+/// A path's denial holds for its other reads past a round a transient
+/// failure cut short: the retry doesn't ask the server for the path again
+/// before the denial's backoff ends.
+#[tokio::test]
+async fn a_paths_denial_outlasts_a_round_cut_short() {
+    let env = Env::new().await.unwrap();
+    env.grants.allow(AGENT, Action::Read, "billing/app");
+    env.put("billing/app/a", "a1").await.unwrap();
+    env.put("billing/secret/db", "v1").await.unwrap();
+    env.put("billing/secret/db", "v2").await.unwrap();
+    let out = env.out("app");
+    // Read in this order: the pinned secret (denied, even sealed: the
+    // decision comes first), `a` (sealed: transient, the round stops),
+    // then the template's latest `db`, left for the retry.
+    let outputs = with_templates(
+        output(
+            &out,
+            "",
+            &[
+                "path = \"billing/secret/db\"\nversion = 2\nfile = \"db.2\"",
+                "path = \"billing/app/a\"",
+            ],
+        ),
+        &["file = \"t\"\ncontent = \"{{ secret billing/secret/db | raw }}\""],
+    );
+    let mut agent = env.agent("", &outputs).unwrap();
+    env.seal.seal().await;
+    let t0 = Instant::now();
+    let cut = agent.poll(t0).await;
+    assert!(cut.transient);
+    assert_eq!(cut.calls, 2);
+
+    for share in &env.shares[..2] {
+        env.seal.unseal(share, false).await.unwrap();
+    }
+    let retry = agent.poll(t0 + Duration::from_secs(2)).await;
+    assert!(!retry.transient, "{retry:?}");
+    assert_eq!(retry.calls, 1, "only `a`: the latest `db` takes the denial");
+    env.destroy().await.unwrap();
+}
+
 /// A template without placeholders is a static file: written with the
 /// set, never a read.
 #[tokio::test]

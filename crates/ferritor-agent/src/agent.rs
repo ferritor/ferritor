@@ -188,7 +188,8 @@ struct FileState {
     on_revoked: OnRevoked,
     content: Content,
     /// Its reads, in its output's `reads`: a secret's one, a template's one
-    /// per path it uses (in [`Template::paths`]' order).
+    /// per input (in [`Template::inputs`]' order: a path at its latest
+    /// version, or pinned to one).
     reads: Vec<usize>,
     /// The reads' generations the file holds (it's there, or, for a
     /// template that couldn't be rendered, known not to be), if any.
@@ -230,11 +231,11 @@ impl FileState {
                 Some(Ok(self.shown(read)?.value.clone()))
             }
             Content::Template(template) => Some(template.render_within(
-                |path| {
+                |path, version| {
                     self.reads
                         .iter()
                         .filter_map(|&i| reads.get(i))
-                        .find(|read| &read.path == path)
+                        .find(|read| &read.path == path && read.version == version)
                         .and_then(|read| self.shown(read))
                         .map(|delivered| delivered.value.as_slice())
                 },
@@ -346,14 +347,20 @@ struct OutputState {
 impl OutputState {
     fn new(config: Output, writer: Sink) -> Self {
         let mut reads: Vec<ReadState> = Vec::new();
-        let mut read_of = |path: &SecretPath, version: Option<u32>, detect: Detect| match reads
-            .iter()
-            .position(|r| r.same_as(path, version, detect))
-        {
-            Some(read) => read,
-            None => {
-                reads.push(ReadState::new(path.clone(), version, detect));
-                reads.len() - 1
+        let mut read_of = |path: &SecretPath, version: Option<u32>, detect: Detect| {
+            // A pinned version is asked for by its number, never listed: one
+            // read of it whatever `detect` its files say.
+            let detect = if version.is_some() {
+                Detect::Get
+            } else {
+                detect
+            };
+            match reads.iter().position(|r| r.same_as(path, version, detect)) {
+                Some(read) => read,
+                None => {
+                    reads.push(ReadState::new(path.clone(), version, detect));
+                    reads.len() - 1
+                }
             }
         };
         let mut files = Vec::with_capacity(config.secrets.len() + config.templates.len());
@@ -378,9 +385,9 @@ impl OutputState {
                 content: Content::Template(template.template.clone()),
                 reads: template
                     .template
-                    .paths()
+                    .inputs()
                     .into_iter()
-                    .map(|path| read_of(path, None, template.detect))
+                    .map(|(path, version)| read_of(path, version, template.detect))
                     .collect(),
                 in_file: None,
                 unrendered: None,
@@ -1194,8 +1201,30 @@ impl Agent {
         let interval = self.interval;
         for output in &mut self.outputs {
             let listed = list(&mut client, output, now, round).await?;
-            for read in &mut output.reads {
+            for i in 0..output.reads.len() {
+                // A `PERMISSION_DENIED` still in force on another read of the
+                // path (its latest version, a pinned one) is this one's too,
+                // taken as it is rather than asked again, in this round or
+                // after one a transient failure cut short: a path costs one
+                // denial of the identity's budget however many ways it's read.
+                let denied = output.reads.get(i).and_then(|read| {
+                    output
+                        .reads
+                        .iter()
+                        .enumerate()
+                        .filter(|&(j, other)| j != i && other.path == read.path)
+                        .filter_map(|(_, other)| other.refused)
+                        .filter(|r| r.kind == Revoked::PermissionDenied && now < r.next_try)
+                        .max_by_key(|r| r.next_try)
+                });
+                let Some(read) = output.reads.get_mut(i) else {
+                    break;
+                };
                 if !read.due(now) {
+                    continue;
+                }
+                if let Some(refused) = denied {
+                    take_refusal(read, refused);
                     continue;
                 }
                 let version = match (read.version, read.detect) {
@@ -1374,20 +1403,28 @@ fn refuse(read: &mut ReadState, kind: Revoked, now: Instant, interval: Duration)
         None => interval,
         Some(refused) => (refused.backoff * 2).min(interval * MAX_REFUSAL_INTERVALS),
     };
-    if read.refused.as_ref().is_none_or(|r| r.kind != kind) {
+    take_refusal(
+        read,
+        Refused {
+            kind,
+            backoff,
+            next_try: now + backoff,
+        },
+    );
+}
+
+/// `refused` becomes `read`'s: its files follow their `on_revoked`.
+fn take_refusal(read: &mut ReadState, refused: Refused) {
+    if read.refused.as_ref().is_none_or(|r| r.kind != refused.kind) {
         tracing::warn!(
             path = %read.path,
-            refused = ?kind,
+            refused = ?refused.kind,
             removes = read.removes,
             delivered = read.delivered.is_some(),
             "refused by the server; retrying slowly"
         );
     }
-    read.refused = Some(Refused {
-        kind,
-        backoff,
-        next_try: now + backoff,
-    });
+    read.refused = Some(refused);
     if read.removes && read.delivered.is_some() {
         read.set_delivered(None);
     }
@@ -1488,6 +1525,10 @@ struct TemplateStatus<'a> {
 #[derive(serde::Serialize)]
 struct InputStatus<'a> {
     path: &'a str,
+    /// The version the template pins, if it does (one path may be an
+    /// input twice: its latest version and a pinned one).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pinned: Option<u32>,
     /// The version rendered into the file, if it is.
     version: Option<u32>,
     refused: Option<Revoked>,
@@ -1529,6 +1570,7 @@ fn write_status(
                         .into_iter()
                         .map(|r| InputStatus {
                             path: r.path.as_str(),
+                            pinned: r.version,
                             version: file.shown(r).filter(|_| rendered).map(|d| d.version),
                             refused: r.refused.as_ref().map(|refused| refused.kind),
                         })

@@ -1102,6 +1102,86 @@ async fn a_template_renders_into_the_volume() {
     env.destroy().await.unwrap();
 }
 
+/// A template may pin a version beside the path's latest: read as its own
+/// input, its file's object version moving only with the latest's.
+#[tokio::test]
+async fn a_template_renders_a_pinned_version_beside_the_latest() {
+    let env = Env::new().await.unwrap();
+    env.grants.allow(API, Action::Read, "billing/api");
+    env.put("billing/api/db", "old").await.unwrap();
+    env.put("billing/api/db", "new").await.unwrap();
+    let token = env.token("billing", "api").unwrap();
+    let templates = "- file: app.env\n  content: |\n    NEW={{ secret billing/api/db | line }}\n    \
+                     OLD={{ secret billing/api/db version=1 | line }}\n";
+    let request = env
+        .request("api-1", &token, &[("templates", templates)])
+        .unwrap();
+    let t0 = Instant::now();
+    let mounted = env.provider.mount_at(&request, t0).await.unwrap();
+    assert_eq!(
+        files(&mounted),
+        [("app.env".to_owned(), "NEW=new\nOLD=old\n".to_owned(), 0o644)]
+    );
+    assert_eq!(env.decisions(API, "read"), 2, "the latest and version 1");
+
+    env.put("billing/api/db", "newer").await.unwrap();
+    let later = env
+        .provider
+        .mount_at(&request, t0 + Duration::from_secs(120))
+        .await
+        .unwrap();
+    assert_eq!(files(&later)[0].1, "NEW=newer\nOLD=old\n");
+    assert_ne!(versions(&later), versions(&mounted));
+    env.destroy().await.unwrap();
+}
+
+/// A pinned version refused with `PERMISSION_DENIED` is the path's
+/// refusal: another volume reading the path's latest version, mounting at
+/// the same time, answers from it rather than spend another denial.
+#[tokio::test]
+async fn a_pinned_versions_denial_is_the_paths() {
+    let env = Env::new().await.unwrap();
+    env.put("billing/secret/db", "v1").await.unwrap();
+    let token = env.token("billing", "api").unwrap();
+    let pinned = env
+        .request(
+            "api-1",
+            &token,
+            &[(
+                "templates",
+                "- file: old\n  content: \"{{ secret billing/secret/db version=1 | raw }}\"\n",
+            )],
+        )
+        .unwrap();
+    let latest = env
+        .request(
+            "api-2",
+            &token,
+            &[(
+                "templates",
+                "- file: new\n  content: \"{{ secret billing/secret/db | raw }}\"\n",
+            )],
+        )
+        .unwrap();
+    let t0 = Instant::now();
+    // Together: the second waits for the path's turn, then answers from
+    // the first one's denial.
+    let (a, b) = tokio::join!(
+        env.provider.mount_at(&pinned, t0),
+        env.provider.mount_at(&latest, t0)
+    );
+    for refused in [a.unwrap_err(), b.unwrap_err()] {
+        assert_eq!(refused.code(), Code::PermissionDenied);
+    }
+    assert_eq!(env.decisions(API, "read"), 1, "asked once");
+
+    env.grants.allow(API, Action::Read, "billing/secret");
+    let t1 = t0 + Duration::from_secs(3600);
+    let mounted = env.provider.mount_at(&pinned, t1).await.unwrap();
+    assert_eq!(files(&mounted)[0].1, "v1");
+    env.destroy().await.unwrap();
+}
+
 /// A volume of templates alone; a first mount with an input refused fails
 /// (the pod waits); a refresh follows `onRevoked`: `keep` renders with the
 /// input's last value, `remove` drops the template's file.
