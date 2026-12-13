@@ -911,6 +911,12 @@ impl Provider {
         Ok(client)
     }
 
+    /// `identity`'s watch as it is (its generation and changes heard), if
+    /// it has one, ready or not.
+    fn watch_state(&self, identity: &str) -> Option<(u64, u64)> {
+        watch_state(&self.state(), identity)
+    }
+
     /// The identity's watch generation and changes heard, if it's ready and
     /// covers `item`: taken before a call, so a change during it is seen.
     fn watch_mark(&self, identity: &str, item: &SecretPath) -> Option<(u64, u64)> {
@@ -1243,9 +1249,11 @@ impl Provider {
             }
         }
         // A latest read is vouched for by the watch if it heard nothing
-        // during the call; a pinned one never is, but isn't kept at all if
-        // the watch heard a change during it (a delete the reply predates).
+        // during the call. A pinned one never is, but isn't kept at all if
+        // the identity's watch, ready or not, opened, changed or heard
+        // anything during the call (a delete the reply predates).
         let watched = self.watch_mark(identity, path);
+        let before = self.watch_state(identity);
         let reply = answer(
             client
                 .get_secret(pb::GetSecretRequest {
@@ -1293,8 +1301,7 @@ impl Provider {
                     }
                     Some(version)
                         if !self.config.share_reads.is_zero()
-                            && (watched.is_none()
-                                || still_marked(&state, identity, watched).is_some()) =>
+                            && watch_state(&state, identity) == before =>
                     {
                         state.pinned.insert(
                             (identity.to_owned(), path.clone(), version),
@@ -1420,6 +1427,14 @@ fn fresh<T>(
                 w.generation == generation && w.ready && !w.ended && w.covers(item)
             })
         })
+}
+
+/// `identity`'s watch's generation and changes heard, if it has one.
+fn watch_state(state: &State, identity: &str) -> Option<(u64, u64)> {
+    state
+        .watches
+        .get(identity)
+        .map(|watch| (watch.generation, watch.heard))
 }
 
 /// What a call's result may be cached under: the watch's generation, if
