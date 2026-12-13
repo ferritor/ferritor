@@ -219,9 +219,10 @@ In rsyslog, select the messages by their name **and** their facility: under
 systemd, journald passes the server's stderr on under the same name, with
 the unit's `SyslogFacility` (`daemon` unless set), and a file that also
 holds those lines doesn't verify. So keep `facility` different from the
-unit's. When rsyslog reads the socket itself (`imuxsock`), its `%msg%`
-starts with the space after the tag's colon; a template without it writes
-lines that verify:
+unit's, and select the one `[audit_syslog]` names (`authpriv` below, the
+default: with `facility = "local0"`, `"local0"`). When rsyslog reads the
+socket itself (`imuxsock`), its `%msg%` starts with the space after the
+tag's colon; a template without it writes lines that verify:
 
 ```text
 template(name="ferritor_audit" type="string" string="%msg:2:$%\n")
