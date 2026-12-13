@@ -87,9 +87,11 @@ pub struct SyslogTls {
     pub client: Option<(Vec<u8>, Zeroizing<Vec<u8>>)>,
 }
 
-/// The facilities by name, as `syslog.conf` has them.
+/// The facilities by name, as `syslog.conf` has them, but for `kern`
+/// (0), the kernel's: `syslog(3)` makes it `user` for any process, and
+/// journald stores no facility for 0, so `imjournal` reads it as `user`
+/// and a rule selecting `kern` would match none of the entries.
 pub const FACILITIES: &[(&str, u8)] = &[
-    ("kern", 0),
     ("user", 1),
     ("mail", 2),
     ("daemon", 3),
@@ -774,5 +776,6 @@ mod tests {
         assert_eq!(facility(DEFAULT_FACILITY), Some(10));
         assert_eq!(facility("local7"), Some(23));
         assert_eq!(facility("security"), None);
+        assert_eq!(facility("kern"), None, "the kernel's");
     }
 }

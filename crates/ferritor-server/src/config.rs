@@ -1039,7 +1039,7 @@ fn audit_syslog_target(syslog: &AuditSyslogSettings) -> Result<(Target, u8), Str
             .map(|(name, _)| *name)
             .collect();
         format!(
-            "audit_syslog.facility {:?} isn't a syslog facility: one of {}",
+            "audit_syslog.facility {:?} isn't one the audit log can use: one of {}",
             syslog.facility.as_deref().unwrap_or_default(),
             names.join(", ")
         )
