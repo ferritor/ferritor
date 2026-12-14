@@ -491,7 +491,7 @@ impl OutputState {
                     read.generation = old.generation;
                     read.unconfirmed = old.unconfirmed;
                 }
-                None => read.refused = denied_for(denied, &read.path),
+                None => read.refused = denied_for(denied, read),
             }
         }
         // A name that held another read's (or template's) value: that
@@ -522,7 +522,7 @@ impl OutputState {
     /// backoffs carry over (see [`OutputState::carry_over`]).
     fn carry_denied(&mut self, denied: &[(SecretPath, Refused)]) {
         for read in &mut self.reads {
-            read.refused = denied_for(denied, &read.path);
+            read.refused = denied_for(denied, read);
         }
     }
 }
@@ -536,13 +536,22 @@ struct Before {
     unsettled: bool,
 }
 
-/// `path`'s `PERMISSION_DENIED` refusal before a reload, if any.
-fn denied_for(denied: &[(SecretPath, Refused)], path: &SecretPath) -> Option<Refused> {
+/// `read`'s path's `PERMISSION_DENIED` refusal before a reload, if any: a
+/// read's for any read of the path, a listing's only for a read that
+/// would make that listing (unpinned, `detect = "list"`), since a listing
+/// denied says nothing about reading.
+fn denied_for(denied: &[(SecretPath, Refused)], read: &ReadState) -> Option<Refused> {
     denied
         .iter()
-        .filter(|(p, _)| p == path)
+        .filter(|(p, refused)| p == &read.path && takes(refused, read))
         .map(|(_, refused)| *refused)
         .max_by_key(|refused| refused.next_try)
+}
+
+/// Whether `read` takes a denial of its path: a read's always, a listing's
+/// only if it lists (unpinned, `detect = "list"`).
+fn takes(refused: &Refused, read: &ReadState) -> bool {
+    refused.read || (read.detect == Detect::List && read.version.is_none())
 }
 
 /// How a reload treats an output of the new config.
@@ -819,12 +828,16 @@ impl Agent {
             }
             reloaded.reconnected = true;
         }
-        denied.retain(|(path, _)| {
+        // Kept until a read of the path holds it: one of the same kind (a
+        // read's, a listing's) lasting at least as long.
+        denied.retain(|(path, refused)| {
             !self
                 .outputs
                 .iter()
                 .flat_map(|o| &o.reads)
-                .any(|r| &r.path == path)
+                .filter(|r| &r.path == path)
+                .filter_map(|r| r.refused)
+                .any(|held| held.read == refused.read && held.next_try >= refused.next_try)
         });
         self.denied = denied;
         if config.interval != self.interval {

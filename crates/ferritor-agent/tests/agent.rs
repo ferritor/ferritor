@@ -1830,6 +1830,66 @@ async fn a_denied_path_removed_and_added_back_keeps_its_backoff() {
     env.destroy().await.unwrap();
 }
 
+/// A reload carries a listing's denial only to a read that would make that
+/// listing: a `get` read of the same path added by it asks at once, while
+/// the listed read, removed and added back, keeps its backoff.
+#[tokio::test]
+async fn a_reload_carries_a_listings_denial_to_listings_only() {
+    let env = Env::new().await.unwrap();
+    env.grants.allow(AGENT, Action::Read, "billing/app");
+    env.put("billing/app/db", "d1").await.unwrap();
+    let out = env.out("app");
+    let listed =
+        "path = \"billing/app/db\"\nfile = \"listed\"\ndetect = \"list\"\nrequired = false";
+    let got = "path = \"billing/app/db\"\nfile = \"got\"";
+    let mut agent = env.agent("", &output(&out, "", &[listed])).unwrap();
+    let t0 = Instant::now();
+    assert_eq!(agent.poll(t0).await.calls, 1, "the listing, denied");
+
+    agent
+        .reload(
+            env.config("", &output(&out, "", &[listed, got])).unwrap(),
+            t0,
+        )
+        .unwrap();
+    let round = agent.poll(t0 + Duration::from_secs(1)).await;
+    assert_eq!((round.calls, round.written), (1, 1), "the new read asks");
+    assert_eq!(read(&out, "got").as_deref(), Some("d1"));
+
+    agent
+        .reload(env.config("", &output(&out, "", &[got])).unwrap(), t0)
+        .unwrap();
+    agent
+        .reload(
+            env.config("", &output(&out, "", &[listed, got])).unwrap(),
+            t0,
+        )
+        .unwrap();
+    // The listed read is back with its backoff: only `got`'s read is due.
+    assert_eq!(agent.poll(t0 + INTERVAL / 2).await.calls, 1);
+
+    // A read's denial, removed while the listed read stays: kept until a
+    // read is back to take it, the listing's own backoff notwithstanding.
+    env.grants.revoke(AGENT, Action::Read, "billing/app");
+    let t1 = t0 + INTERVAL * 11 / 10;
+    assert_eq!(
+        agent.poll(t1).await.calls,
+        2,
+        "the listing and the read, denied"
+    );
+    agent
+        .reload(env.config("", &output(&out, "", &[listed])).unwrap(), t1)
+        .unwrap();
+    agent
+        .reload(
+            env.config("", &output(&out, "", &[listed, got])).unwrap(),
+            t1,
+        )
+        .unwrap();
+    assert_eq!(agent.poll(t1 + Duration::from_secs(1)).await.calls, 0);
+    env.destroy().await.unwrap();
+}
+
 /// `[[output.template]]`s after `secrets` in `output`'s text.
 fn with_templates(output: String, templates: &[&str]) -> String {
     let mut text = output;
