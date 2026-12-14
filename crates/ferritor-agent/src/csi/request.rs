@@ -545,7 +545,7 @@ mod tests {
         assert_eq!(volume.templates[0].file, "conf/app.env");
         let paths: Vec<&str> = volume.templates[0]
             .template
-            .paths()
+            .latest_paths()
             .into_iter()
             .map(SecretPath::as_str)
             .collect();

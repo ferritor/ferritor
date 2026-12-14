@@ -2963,6 +2963,7 @@ mod tests {
     struct Daemon {
         dir: TempDir,
         texts: Arc<Mutex<Vec<String>>>,
+        listening: Mutex<Option<std::thread::JoinHandle<()>>>,
     }
 
     impl Daemon {
@@ -2970,6 +2971,7 @@ mod tests {
             Self {
                 dir: TempDir::new(name),
                 texts: Arc::default(),
+                listening: Mutex::default(),
             }
         }
 
@@ -2977,7 +2979,9 @@ mod tests {
             self.dir.0.join("log")
         }
 
-        /// Listens (again) on the socket, until it's removed.
+        /// Listens (again) on the socket, until it's removed: then takes
+        /// what's still queued in it (a send returns once the socket holds
+        /// the message, which a socket dropped unread would lose).
         fn listen(&self) {
             let path = self.path();
             std::fs::remove_file(&path).ok();
@@ -2986,21 +2990,33 @@ mod tests {
                 .set_read_timeout(Some(Duration::from_millis(50)))
                 .unwrap();
             let texts = Arc::clone(&self.texts);
-            std::thread::spawn(move || {
+            let thread = std::thread::spawn(move || {
                 let mut buffer = vec![0u8; 65536];
+                let take = |message: &[u8]| {
+                    let message = String::from_utf8(message.to_vec()).unwrap();
+                    let (_, text) = message.split_once("]: ").unwrap();
+                    texts.lock().unwrap().push(text.to_owned());
+                };
                 while path.exists() {
                     if let Ok(n) = socket.recv(&mut buffer) {
-                        let message = String::from_utf8(buffer[..n].to_vec()).unwrap();
-                        let (_, text) = message.split_once("]: ").unwrap();
-                        texts.lock().unwrap().push(text.to_owned());
+                        take(&buffer[..n]);
                     }
                 }
+                // Removed: nothing new can arrive; the rest, until the
+                // read times out on an empty socket.
+                while let Ok(n) = socket.recv(&mut buffer) {
+                    take(&buffer[..n]);
+                }
             });
+            *self.listening.lock().unwrap() = Some(thread);
         }
 
+        /// Removes the socket, and waits until what it held is taken.
         fn stop(&self) {
             std::fs::remove_file(self.path()).unwrap();
-            std::thread::sleep(Duration::from_millis(100));
+            if let Some(thread) = self.listening.lock().unwrap().take() {
+                thread.join().unwrap();
+            }
         }
 
         fn settings(&self) -> SyslogSettings {
@@ -3037,7 +3053,7 @@ mod tests {
             gate.check(&alice(), action, Target::System).await.unwrap();
         }
         assert!(drain.wait(Duration::from_secs(5)).await);
-        std::thread::sleep(Duration::from_millis(100));
+        daemon.stop();
         let report = daemon.verified();
         assert_eq!(report.verdict(), Verdict::Proven, "{report:?}");
         assert_eq!((report.chains.len(), report.chains[0].entries), (1, 5));
@@ -3071,7 +3087,7 @@ mod tests {
             .await
             .unwrap();
         assert!(drain.wait(Duration::from_secs(5)).await);
-        std::thread::sleep(Duration::from_millis(100));
+        daemon.stop();
         let report = daemon.verified();
         // The first chain, broken off; the second, ended by the drain.
         assert_eq!(report.chains.len(), 2, "{report:?}");

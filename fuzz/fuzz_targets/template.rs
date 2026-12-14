@@ -1,6 +1,6 @@
 //! The agent's and the CSI provider's templates: parsing never panics, text
 //! without a placeholder comes back as it is, a template built from pieces
-//! parses back into them, and every filter's output reads back as its input
+//! (pinned versions included) parses back into them, and every filter's output reads back as its input
 //! (`dotenv` through dotenvy itself), accepted exactly by the documented
 //! rules, at exactly the length reserved for it.
 #![no_main]
@@ -18,6 +18,8 @@ enum Piece {
     Open,
     Secret {
         path: String,
+        /// Pinned to this version when it isn't 0.
+        version: u32,
         filter: u8,
         /// Spaces or tabs at the placeholder's four free places.
         spacing: [u8; 4],
@@ -151,8 +153,11 @@ fuzz_target!(|input: Input| {
     let parsed = Template::parse(&input.text);
     if !input.text.contains("{{") {
         let template = parsed.unwrap();
-        assert!(template.paths().is_empty());
-        assert_eq!(*template.render(|_| None).unwrap(), *input.text.as_bytes());
+        assert!(template.inputs().is_empty());
+        assert_eq!(
+            *template.render(|_, _| None).unwrap(),
+            *input.text.as_bytes()
+        );
     }
 
     // Every filter on any value: accepted exactly by the rules, and read
@@ -198,6 +203,7 @@ fuzz_target!(|input: Input| {
             }
             Piece::Secret {
                 path,
+                version,
                 filter: n,
                 spacing: s,
             } => {
@@ -206,8 +212,12 @@ fuzz_target!(|input: Input| {
                 };
                 let filter = filter(*n);
                 let line = line_breaks(&text) + 1;
+                let version = (*version != 0).then_some(*version);
+                let pin = version.map_or(String::new(), |v| {
+                    format!("{}version={v}", spacing(s[1] / 4, true))
+                });
                 text.push_str(&format!(
-                    "{{{{{}secret{}{}{}|{}{filter}{}}}}}",
+                    "{{{{{}secret{}{}{pin}{}|{}{filter}{}}}}}",
                     spacing(s[0], false),
                     spacing(s[1], true),
                     path.as_str(),
@@ -215,7 +225,12 @@ fuzz_target!(|input: Input| {
                     spacing(s[3], false),
                     spacing(s[0] / 4, false),
                 ));
-                parts.push(Part::Secret(Placeholder { path, filter, line }));
+                parts.push(Part::Secret(Placeholder {
+                    path,
+                    version,
+                    filter,
+                    line,
+                }));
             }
         }
     }
@@ -239,7 +254,7 @@ fuzz_target!(|input: Input| {
             }
         }
     }
-    let rendered = template.render(|_| Some(input.value.as_slice()));
+    let rendered = template.render(|_, _| Some(input.value.as_slice()));
     assert_eq!(rendered.map(|out| out.to_vec()), expected);
 
     // No value: the first placeholder is missing.
@@ -250,7 +265,7 @@ fuzz_target!(|input: Input| {
         }),
         Part::Literal(_) => None,
     });
-    match (template.render(|_| None), first) {
+    match (template.render(|_, _| None), first) {
         (Ok(out), None) => assert_eq!(*out, *text_of(&parts)),
         (Err(error), Some(first)) => assert_eq!(error, first),
         (result, first) => panic!("{result:?}, expected {first:?}"),

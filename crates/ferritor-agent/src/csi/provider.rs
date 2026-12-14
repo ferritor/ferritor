@@ -108,8 +108,9 @@ type Listing = Vec<(SecretPath, u32)>;
 struct VolumeState {
     identity: String,
     delivered: BTreeMap<SecretPath, (String, Read)>,
-    /// Its templates' inputs that aren't files of it, by path.
-    inputs: BTreeMap<SecretPath, Read>,
+    /// Its templates' inputs that aren't files of it, by path and pinned
+    /// version (`None`: the latest).
+    inputs: BTreeMap<Input, Read>,
     /// Its templates' files, by file name.
     rendered: BTreeMap<String, Rendered>,
     seen: Instant,
@@ -127,9 +128,12 @@ struct Rendered {
 #[derive(Default)]
 struct VolumeFiles {
     files: BTreeMap<SecretPath, (String, Read)>,
-    inputs: BTreeMap<SecretPath, Read>,
+    inputs: BTreeMap<Input, Read>,
     rendered: BTreeMap<String, Rendered>,
 }
+
+/// A template's input: a path, at its latest version (`None`) or pinned.
+type Input = (SecretPath, Option<u32>);
 
 /// The id of a template's file among the volume's object versions: never a
 /// secret path's (a path has no `:`).
@@ -195,12 +199,22 @@ struct State {
     tokens: HashMap<TokenHash, TokenEntry>,
     identities: HashMap<String, IdentityEntry>,
     reads: HashMap<(String, SecretPath), Cached<Read>>,
+    /// Pinned versions read, by identity, path and version: used within
+    /// `share_reads` only, never vouched for by a watch (which follows a
+    /// path's live version, not whether an old one is still there).
+    pinned: HashMap<(String, SecretPath, u32), Cached<Read>>,
     listings: HashMap<(String, SecretPath), Cached<Listing>>,
     watches: HashMap<String, IdentityWatch>,
     next_generation: u64,
-    /// By identity and path (a listing's: its prefix).
-    /// By identity, path and kind: a read refused and a listing of the
-    /// same path refused are two refusals, each with its own backoff.
+    /// Changes and resyncs heard by every stream, ever: never goes back,
+    /// whatever streams end or are removed, so a pinned read can tell
+    /// whether any was heard during its call.
+    heard_ever: u64,
+    /// By identity, path (a listing's: its prefix) and kind: a read
+    /// refused and a listing of the same path refused are two refusals,
+    /// each with its own backoff, and so are a pinned version's (it may be
+    /// deleted while the path isn't). A `PERMISSION_DENIED` read is the
+    /// path's, whichever version asked: kept as its `Fetch::Read` too.
     refusals: HashMap<(String, SecretPath, Fetch), Refused>,
     volumes: HashMap<String, VolumeState>,
 }
@@ -256,6 +270,8 @@ type Turn = Arc<tokio::sync::Mutex<()>>;
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum Fetch {
     Read,
+    /// A pinned version's read.
+    Pinned(u32),
     Listing,
 }
 
@@ -382,7 +398,10 @@ impl Provider {
         // After the reads, so what they found refused is left out: a watch
         // needs every permission it names, and asking for one more than
         // the reads have would cost a denial and end the identity's stream.
-        if self.config.watch && !matches!(mounted, Err(Failed::Transient(_))) {
+        // Only for a mount that answered: a failed one may have stopped
+        // before reading some of its paths (a first mount's refused input,
+        // inputs over the volume's limit), whose refusals aren't known.
+        if self.config.watch && mounted.is_ok() {
             self.keep_watching(&identity, &client, volume);
         }
         mounted
@@ -483,7 +502,10 @@ impl Provider {
                     metrics::provider().answered_from_memory("read");
                     Outcome::Read(read.clone())
                 }
-                _ => self.read(identity, &path, listed, client, now).await?,
+                _ => {
+                    self.read(identity, &path, None, listed, client, now)
+                        .await?
+                }
             };
             match outcome {
                 Outcome::Read(read) => {
@@ -544,34 +566,45 @@ impl Provider {
         first: bool,
         client: &mut Client,
         now: Instant,
-    ) -> Result<(BTreeMap<SecretPath, Read>, BTreeMap<String, Rendered>), Failed> {
+    ) -> Result<(BTreeMap<Input, Read>, BTreeMap<String, Rendered>), Failed> {
         let mut inputs = BTreeMap::new();
         let mut rendered = BTreeMap::new();
         if volume.templates.is_empty() {
             return Ok((inputs, rendered));
         }
-        let paths: BTreeSet<&SecretPath> = volume
+        let wanted: BTreeSet<(&SecretPath, Option<u32>)> = volume
             .templates
             .iter()
-            .flat_map(|t| t.template.paths())
+            .flat_map(|t| t.template.inputs())
             .collect();
-        for path in paths {
-            if files.contains_key(path) {
+        // The values held for the volume: its files', then its inputs'.
+        let mut held: usize = files.values().map(|(_, read)| read.value.len()).sum();
+        for (path, version) in wanted {
+            if version.is_none() && files.contains_key(path) {
                 continue;
             }
+            let input = (path.clone(), version);
             let kept_here = kept
                 .inputs
-                .get(path)
-                .or_else(|| kept.files.get(path).map(|(_, read)| read))
+                .get(&input)
+                .or_else(|| match version {
+                    None => kept.files.get(path).map(|(_, read)| read),
+                    Some(_) => None,
+                })
                 .cloned();
-            match self.read(identity, path, None, client, now).await? {
+            match self
+                .read(identity, path, version, None, client, now)
+                .await?
+            {
                 Outcome::Read(read) => {
-                    inputs.insert(path.clone(), read);
+                    held = held.saturating_add(read.value.len());
+                    inputs.insert(input, read);
                 }
                 Outcome::Refused(kind, message) => match (volume.on_revoked, kept_here) {
                     (OnRevoked::Keep, Some(read)) => {
                         tracing::warn!(pod = volume.pod, path = %path, refused = ?kind, "refused; keeping the value delivered");
-                        inputs.insert(path.clone(), read);
+                        held = held.saturating_add(read.value.len());
+                        inputs.insert(input, read);
                     }
                     _ if first => return Err(Failed::Refused(message)),
                     _ => {
@@ -579,12 +612,24 @@ impl Provider {
                     }
                 },
             }
+            // No filter writes a value shorter than it is: once the values
+            // held are over the volume's limit, so is any rendering of them.
+            // Stop reading rather than hold more (a template may name many
+            // versions of each path).
+            if held > self.config.max_volume_bytes {
+                return Err(Failed::Invalid(format!(
+                    "the templates' inputs alone are over max_volume_bytes ({}): split them \
+                     into volumes of their own",
+                    self.config.max_volume_bytes
+                )));
+            }
         }
-        let value = |path: &SecretPath| {
-            files
-                .get(path)
-                .map(|(_, read)| read)
-                .or_else(|| inputs.get(path))
+        let value = |path: &SecretPath, version: Option<u32>| {
+            let file = match version {
+                None => files.get(path).map(|(_, read)| read),
+                Some(_) => None,
+            };
+            file.or_else(|| inputs.get(&(path.clone(), version)))
         };
         // The volume's limit, left after its secrets' files: each rendering
         // is refused before it's made if it wouldn't fit.
@@ -595,18 +640,18 @@ impl Provider {
         for template in &volume.templates {
             let versions: Option<Vec<(&SecretPath, u32)>> = template
                 .template
-                .paths()
+                .inputs()
                 .into_iter()
-                .map(|path| value(path).map(|read| (path, read.version)))
+                .map(|(path, version)| value(path, version).map(|read| (path, read.version)))
                 .collect();
             let Some(versions) = versions else {
                 // An input refused and nothing of it kept.
                 continue;
             };
-            match template
-                .template
-                .render_within(|path| value(path).map(|read| read.value.as_slice()), budget)
-            {
+            match template.template.render_within(
+                |path, version| value(path, version).map(|read| read.value.as_slice()),
+                budget,
+            ) {
                 Err(template::RenderError::TooLarge { .. }) => {
                     return Err(Failed::Invalid(format!(
                         "template {}: the volume's files would be over max_volume_bytes ({}): \
@@ -870,6 +915,11 @@ impl Provider {
         Ok(client)
     }
 
+    /// Every stream's history: the streams opened, the changes heard.
+    fn watch_history(&self) -> (u64, u64) {
+        watch_history(&self.state())
+    }
+
     /// The identity's watch generation and changes heard, if it's ready and
     /// covers `item`: taken before a call, so a change during it is seen.
     fn watch_mark(&self, identity: &str, item: &SecretPath) -> Option<(u64, u64)> {
@@ -915,7 +965,11 @@ impl Provider {
             Source::Prefix(prefix) => (Vec::new(), vec![prefix.clone()]),
         };
         // The templates' inputs a prefix watched doesn't cover.
-        for path in volume.templates.iter().flat_map(|t| t.template.paths()) {
+        for path in volume
+            .templates
+            .iter()
+            .flat_map(|t| t.template.latest_paths())
+        {
             if !refused(path, Fetch::Read)
                 && !needs_prefix.iter().any(|prefix| path.is_under(prefix))
                 && !needs_path.contains(path)
@@ -1101,26 +1155,32 @@ impl Provider {
         Ok(Ok(listing))
     }
 
-    /// `path` for `identity` (at `listed`, if a listing showed a version):
-    /// shared, remembered when refused. A transient failure fails the mount.
+    /// `path` for `identity`, its latest version (at `listed`, if a listing
+    /// showed one) or `pinned`: shared, remembered when refused. A
+    /// transient failure fails the mount.
     async fn read(
         &self,
         identity: &str,
         path: &SecretPath,
+        pinned: Option<u32>,
         listed: Option<u32>,
         client: &mut Client,
         now: Instant,
     ) -> Result<Outcome, Failed> {
+        // One turn for every version of the path: a `PERMISSION_DENIED` is
+        // the path's, so a read waiting behind one answers from it.
         let turn = self.turn(identity, path, Fetch::Read);
         let result = {
             let _one_at_a_time = turn.lock().await;
-            self.read_once(identity, path, listed, client, now).await
+            self.read_once(identity, path, pinned, listed, client, now)
+                .await
         };
         self.turn_done(identity, path, Fetch::Read, &turn);
         result
     }
 
-    /// The lock `identity`'s `fetch` of `path` takes its turn with.
+    /// The lock `identity`'s `fetch` of `path` takes its turn with (a
+    /// read's, whatever version, is `Fetch::Read`).
     fn turn(&self, identity: &str, path: &SecretPath, fetch: Fetch) -> Turn {
         Arc::clone(
             self.fetching
@@ -1145,35 +1205,63 @@ impl Provider {
         &self,
         identity: &str,
         path: &SecretPath,
+        pinned: Option<u32>,
         listed: Option<u32>,
         client: &mut Client,
         now: Instant,
     ) -> Result<Outcome, Failed> {
         let key = (identity.to_owned(), path.clone());
-        let refusal = (identity.to_owned(), path.clone(), Fetch::Read);
-        let previous = {
+        let refusal = (
+            identity.to_owned(),
+            path.clone(),
+            pinned.map_or(Fetch::Read, Fetch::Pinned),
+        );
+        let path_refusal = (identity.to_owned(), path.clone(), Fetch::Read);
+        {
             let state = self.state();
-            if let Some(refused) = state.refusals.get(&refusal)
-                && now < refused.next_try
-            {
+            // Its own refusal, or the path's `PERMISSION_DENIED`, however
+            // it was read when refused.
+            let in_force = state
+                .refusals
+                .get(&refusal)
+                .filter(|refused| now < refused.next_try)
+                .or_else(|| {
+                    state
+                        .refusals
+                        .get(&path_refusal)
+                        .filter(|r| r.kind == Revoked::PermissionDenied && now < r.next_try)
+                });
+            if let Some(refused) = in_force {
                 metrics::provider().answered_from_memory("refusal");
                 return Ok(Outcome::Refused(refused.kind, refused.message.clone()));
             }
-            if let Some(cached) = state.reads.get(&key)
-                && fresh(&state, identity, path, cached, now, self.config.share_reads)
-                && listed.is_none_or(|version| version == cached.value.version)
-            {
+            let cached = match pinned {
+                None => state
+                    .reads
+                    .get(&key)
+                    .filter(|c| fresh(&state, identity, path, c, now, self.config.share_reads))
+                    .filter(|c| listed.is_none_or(|version| version == c.value.version)),
+                Some(version) => state
+                    .pinned
+                    .get(&(identity.to_owned(), path.clone(), version))
+                    .filter(|c| now < c.at + self.config.share_reads),
+            };
+            if let Some(cached) = cached {
                 metrics::provider().answered_from_memory("read");
                 return Ok(Outcome::Read(cached.value.clone()));
             }
-            state.refusals.get(&refusal).cloned()
-        };
+        }
+        // A latest read is vouched for by the watch if it heard nothing
+        // during the call. A pinned one never is, but isn't kept at all if
+        // a stream opened or heard anything during the call (a delete the
+        // reply predates), even one removed since.
         let watched = self.watch_mark(identity, path);
+        let before = self.watch_history();
         let reply = answer(
             client
                 .get_secret(pb::GetSecretRequest {
                     path: path.as_str().to_owned(),
-                    version: 0,
+                    version: pinned.unwrap_or(0),
                 })
                 .await,
         );
@@ -1191,24 +1279,61 @@ impl Provider {
                 if state.refusals.remove(&refusal).is_some() {
                     tracing::info!(identity, path = %path, "readable again");
                 }
-                let watch = still_marked(&state, identity, watched);
-                if !self.config.share_reads.is_zero() || watch.is_some() {
-                    state.reads.insert(
-                        key,
-                        Cached {
-                            at: now,
-                            value: read.clone(),
-                            watch,
-                        },
-                    );
+                // A pinned version read: the path's denial is over too.
+                if pinned.is_some()
+                    && state
+                        .refusals
+                        .get(&path_refusal)
+                        .is_some_and(|r| r.kind == Revoked::PermissionDenied)
+                {
+                    state.refusals.remove(&path_refusal);
+                }
+                match pinned {
+                    None => {
+                        let watch = still_marked(&state, identity, watched);
+                        if !self.config.share_reads.is_zero() || watch.is_some() {
+                            state.reads.insert(
+                                key,
+                                Cached {
+                                    at: now,
+                                    value: read.clone(),
+                                    watch,
+                                },
+                            );
+                        }
+                    }
+                    Some(version)
+                        if !self.config.share_reads.is_zero()
+                            && watch_history(&state) == before =>
+                    {
+                        state.pinned.insert(
+                            (identity.to_owned(), path.clone(), version),
+                            Cached {
+                                at: now,
+                                value: read.clone(),
+                                watch: None,
+                            },
+                        );
+                    }
+                    Some(_) => {}
                 }
                 Ok(Outcome::Read(read))
             }
             Err(e) => match classify(&e) {
                 Refusal::Authoritative(kind) => {
                     let message = format!("{path}: {e}");
-                    self.state().refusals.insert(
-                        refusal,
+                    // A `PERMISSION_DENIED` is the path's, whichever version
+                    // asked: kept as its read's alone, for every version to
+                    // answer from (and end with); others are the version's.
+                    let key = if kind == Revoked::PermissionDenied {
+                        path_refusal
+                    } else {
+                        refusal
+                    };
+                    let mut state = self.state();
+                    let previous = state.refusals.get(&key).cloned();
+                    state.refusals.insert(
+                        key,
                         Refused::next(
                             previous.as_ref(),
                             kind,
@@ -1267,6 +1392,9 @@ impl Provider {
         for key in reads {
             state.reads.remove(&key);
         }
+        state
+            .pinned
+            .retain(|_, c| now.saturating_duration_since(c.at) < share);
         for key in listings {
             state.listings.remove(&key);
         }
@@ -1302,6 +1430,12 @@ fn fresh<T>(
                 w.generation == generation && w.ready && !w.ended && w.covers(item)
             })
         })
+}
+
+/// Every stream's history: the streams opened and the changes heard,
+/// both only ever rising (a stream removed takes nothing of it away).
+fn watch_history(state: &State) -> (u64, u64) {
+    (state.next_generation, state.heard_ever)
 }
 
 /// What a call's result may be cached under: the watch's generation, if
@@ -1492,11 +1626,16 @@ async fn watch_stream(
                                 metrics::provider().watch_event("changed");
                                 if let Ok(path) = SecretPath::parse(&changed.path) {
                                     state.reads.remove(&(identity.clone(), path.clone()));
+                                    // Deleted, its pinned versions may be too.
+                                    state.pinned.retain(|(who, pinned, _), _| {
+                                        !(who == &identity && pinned == &path)
+                                    });
                                     state.listings.retain(|(who, prefix), _| {
                                         !(who == &identity
                                             && (path == *prefix || path.is_under(prefix)))
                                     });
                                 }
+                                state.heard_ever += 1;
                                 if let Some(watch) = state.watches.get_mut(&identity) {
                                     watch.heard += 1;
                                 }
@@ -1504,7 +1643,9 @@ async fn watch_stream(
                             Some(Event::Resync(_)) => {
                                 metrics::provider().watch_event("resync");
                                 state.reads.retain(|(who, _), _| who != &identity);
+                                state.pinned.retain(|(who, _, _), _| who != &identity);
                                 state.listings.retain(|(who, _), _| who != &identity);
+                                state.heard_ever += 1;
                                 if let Some(watch) = state.watches.get_mut(&identity) {
                                     watch.heard += 1;
                                 }

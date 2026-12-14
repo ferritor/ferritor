@@ -2,7 +2,9 @@
 //! `.env`, a connection URL), for the agent and the CSI provider alike.
 //!
 //! The syntax is ours and small on purpose: literal text and
-//! `{{ secret <path> | <filter> }}`, nothing else (no loops, conditions,
+//! `{{ secret <path> | <filter> }}`, the path pinned to a version if need
+//! be (`{{ secret <path> version=<n> | <filter> }}`), nothing else (no
+//! loops, conditions,
 //! includes or functions: a template engine is a large surface in a process
 //! holding values). The path is unquoted (a [`SecretPath`] holds only ASCII
 //! letters, digits, `.`, `_`, `-` and `/`), spaces and tabs inside the braces
@@ -271,8 +273,10 @@ pub enum ParseErrorKind {
     MissingPath,
     #[error("invalid path: {0}")]
     Path(PathError),
-    #[error("`{0}` after the path; expected `| <filter>`")]
+    #[error("`{0}` after the path; expected `version=<n>` or `| <filter>`")]
     AfterPath(String),
+    #[error("`{0}`: a version is a whole number from 1, written `version=<n>`")]
+    Version(String),
     #[error("no filter; every placeholder names one: {names}", names = filter_names())]
     MissingFilter,
     #[error("unknown filter `{0}`; one of: {names}", names = filter_names())]
@@ -285,11 +289,13 @@ fn filter_names() -> String {
     Filter::ALL.map(Filter::as_str).join(", ")
 }
 
-/// A placeholder: whose value, encoded how, and the line it's on (for a
-/// render's error).
+/// A placeholder: whose value (the path's latest version, or the one it's
+/// pinned to), encoded how, and the line it's on (for a render's error).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Placeholder {
     pub path: SecretPath,
+    /// Pinned to this version (never refreshed), if given.
+    pub version: Option<u32>,
     pub filter: Filter,
     pub line: usize,
 }
@@ -364,9 +370,20 @@ impl Template {
         &self.parts
     }
 
-    /// Every path the template reads, once each.
-    pub fn paths(&self) -> BTreeSet<&SecretPath> {
-        self.placeholders().map(|p| &p.path).collect()
+    /// Every read the template needs, once each: a path at its latest
+    /// version (`None`) or pinned to one. One path may be read both ways,
+    /// or at several versions.
+    pub fn inputs(&self) -> BTreeSet<(&SecretPath, Option<u32>)> {
+        self.placeholders().map(|p| (&p.path, p.version)).collect()
+    }
+
+    /// The paths the template reads at their latest version, once each:
+    /// what a listing or a watch covers (a pinned version never changes).
+    pub fn latest_paths(&self) -> BTreeSet<&SecretPath> {
+        self.placeholders()
+            .filter(|p| p.version.is_none())
+            .map(|p| &p.path)
+            .collect()
     }
 
     fn placeholders(&self) -> impl Iterator<Item = &Placeholder> {
@@ -376,14 +393,14 @@ impl Template {
         })
     }
 
-    /// The rendered bytes, each placeholder replaced by its path's value
-    /// from `values`, encoded by its filter. All or nothing: a missing or
+    /// The rendered bytes, each placeholder replaced by its input's value
+    /// from `values` (by path and pinned version), encoded by its filter. All or nothing: a missing or
     /// refused value fails the whole render, found before anything is
     /// reserved; then one buffer of exactly the render's length, so a value
     /// is never moved (each move would leave a copy behind).
     pub fn render<'v>(
         &self,
-        values: impl Fn(&SecretPath) -> Option<&'v [u8]>,
+        values: impl Fn(&SecretPath, Option<u32>) -> Option<&'v [u8]>,
     ) -> Result<Zeroizing<Vec<u8>>, RenderError> {
         self.render_within(values, usize::MAX)
     }
@@ -392,7 +409,7 @@ impl Template {
     /// anything is reserved if it would be longer than `max` bytes.
     pub fn render_within<'v>(
         &self,
-        values: impl Fn(&SecretPath) -> Option<&'v [u8]>,
+        values: impl Fn(&SecretPath, Option<u32>) -> Option<&'v [u8]>,
         max: usize,
     ) -> Result<Zeroizing<Vec<u8>>, RenderError> {
         let mut found = Vec::new();
@@ -401,10 +418,13 @@ impl Template {
             capacity = capacity.saturating_add(match part {
                 Part::Literal(text) => text.len(),
                 Part::Secret(placeholder) => {
-                    let value = values(&placeholder.path).ok_or_else(|| RenderError::Missing {
-                        path: placeholder.path.clone(),
-                        line: placeholder.line,
-                    })?;
+                    let value =
+                        values(&placeholder.path, placeholder.version).ok_or_else(|| {
+                            RenderError::Missing {
+                                path: placeholder.path.clone(),
+                                line: placeholder.line,
+                            }
+                        })?;
                     let len = placeholder.filter.encoded_len(value).map_err(|refusal| {
                         RenderError::Refused {
                             path: placeholder.path.clone(),
@@ -499,6 +519,18 @@ fn placeholder(inner: &str, line: usize) -> Result<Option<Placeholder>, ParseErr
     }
     let path = words.next().ok_or(ParseErrorKind::MissingPath)?;
     let path = SecretPath::parse(path).map_err(ParseErrorKind::Path)?;
+    let version = match words.next() {
+        None => None,
+        Some(word) => match word.strip_prefix("version=") {
+            Some(number) => {
+                Some(pinned(number).ok_or_else(|| ParseErrorKind::Version(word.to_owned()))?)
+            }
+            None if word.starts_with("version") => {
+                return Err(ParseErrorKind::Version(word.to_owned()));
+            }
+            None => return Err(ParseErrorKind::AfterPath(word.to_owned())),
+        },
+    };
     if let Some(extra) = words.next() {
         return Err(ParseErrorKind::AfterPath(extra.to_owned()));
     }
@@ -511,7 +543,21 @@ fn placeholder(inner: &str, line: usize) -> Result<Option<Placeholder>, ParseErr
     if let Some(extra) = words.next() {
         return Err(ParseErrorKind::AfterFilter(extra.to_owned()));
     }
-    Ok(Some(Placeholder { path, filter, line }))
+    Ok(Some(Placeholder {
+        path,
+        version,
+        filter,
+        line,
+    }))
+}
+
+/// A pinned version: digits only (no sign, no spaces), from 1, as the
+/// server numbers them.
+fn pinned(number: &str) -> Option<u32> {
+    if number.is_empty() || !number.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    number.parse().ok().filter(|&version| version >= 1)
 }
 
 #[cfg(test)]
@@ -529,7 +575,10 @@ mod tests {
             values.iter().map(|&(p, v)| (path(p), v)).collect();
         Template::parse(text)
             .unwrap()
-            .render(|p| values.get(p).copied())
+            .render(|p, version| {
+                assert_eq!(version, None, "{p}: pinned");
+                values.get(p).copied()
+            })
             .map(|out| out.to_vec())
     }
 
@@ -571,8 +620,8 @@ mod tests {
     fn text_without_placeholders_is_given_back() {
         for text in ["", "plain", "a } b }} c", "line\n\r\nnext}}", "{ {"] {
             let template = Template::parse(text).unwrap();
-            assert!(template.paths().is_empty());
-            assert_eq!(*template.render(|_| None).unwrap(), text.as_bytes());
+            assert!(template.inputs().is_empty());
+            assert_eq!(*template.render(|_, _| None).unwrap(), text.as_bytes());
         }
     }
 
@@ -660,13 +709,81 @@ mod tests {
     }
 
     #[test]
-    fn paths_are_listed_once() {
-        let template =
-            Template::parse("{{ secret b | raw }}{{ secret a | url }}{{ secret b | json }}")
-                .unwrap();
+    fn inputs_are_listed_once() {
+        let template = Template::parse(
+            "{{ secret b | raw }}{{ secret a | url }}{{ secret b | json }}\
+             {{ secret b version=2 | raw }}{{ secret b  version=2 | url }}",
+        )
+        .unwrap();
         assert_eq!(
-            template.paths().into_iter().collect::<Vec<_>>(),
-            [&path("a"), &path("b")]
+            template.inputs().into_iter().collect::<Vec<_>>(),
+            [
+                (&path("a"), None),
+                (&path("b"), None),
+                (&path("b"), Some(2))
+            ]
+        );
+    }
+
+    /// A pinned placeholder gets its own version's value, beside the
+    /// latest of the same path.
+    #[test]
+    fn a_pinned_placeholder_renders_its_version() {
+        let template =
+            Template::parse("new={{ secret a | raw }} old={{ secret a version=3 | raw }}").unwrap();
+        let out = template
+            .render(|p, version| {
+                assert_eq!(p, &path("a"));
+                Some(match version {
+                    None => b"four".as_slice(),
+                    Some(3) => b"three".as_slice(),
+                    Some(_) => b"other".as_slice(),
+                })
+            })
+            .unwrap();
+        assert_eq!(*out, b"new=four old=three");
+        let missing = template
+            .render(|_, version| version.is_none().then_some(b"four".as_slice()))
+            .unwrap_err();
+        assert_eq!(
+            missing,
+            RenderError::Missing {
+                path: path("a"),
+                line: 1
+            }
+        );
+    }
+
+    #[test]
+    fn a_version_is_a_whole_number_from_one() {
+        for word in [
+            "version=0",
+            "version=",
+            "version=-1",
+            "version=+3",
+            "version=3x",
+            "version=4294967296",
+            "version",
+            "versions=3",
+        ] {
+            assert_eq!(
+                error(&format!("{{{{ secret a {word} | raw }}}}")).kind,
+                ParseErrorKind::Version(word.to_owned()),
+                "{word}"
+            );
+        }
+        assert_eq!(
+            error("{{ secret a version=3 version=4 | raw }}").kind,
+            ParseErrorKind::AfterPath("version=4".to_owned())
+        );
+        assert_eq!(
+            error("{{ secret a latest | raw }}").kind,
+            ParseErrorKind::AfterPath("latest".to_owned())
+        );
+        let template = Template::parse("{{ secret a version=4294967295 | raw }}").unwrap();
+        assert_eq!(
+            template.inputs().into_iter().collect::<Vec<_>>(),
+            [(&path("a"), Some(u32::MAX))]
         );
     }
 
@@ -847,11 +964,11 @@ mod tests {
         let value: &[u8] = b"\n";
         // `ab` and `"\n"`: 6 bytes.
         assert_eq!(
-            *template.render_within(|_| Some(value), 6).unwrap(),
+            *template.render_within(|_, _| Some(value), 6).unwrap(),
             *b"ab\"\\n\""
         );
         assert_eq!(
-            template.render_within(|_| Some(value), 5).unwrap_err(),
+            template.render_within(|_, _| Some(value), 5).unwrap_err(),
             RenderError::TooLarge { max: 5 }
         );
     }

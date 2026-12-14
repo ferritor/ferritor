@@ -450,7 +450,6 @@ fn exec(raw: RawExec, default_detect: Detect) -> Result<(Exec, Output), String> 
             detect: env.detect.unwrap_or(default_detect),
         });
     }
-    check_template_reads(&[], &templates)?;
     let list_prefix = raw
         .list_prefix
         .as_deref()
@@ -459,7 +458,7 @@ fn exec(raw: RawExec, default_detect: Detect) -> Result<(Exec, Output), String> 
     let listed: Vec<&SecretPath> = templates
         .iter()
         .filter(|template| template.detect == Detect::List)
-        .flat_map(|template| template.template.paths())
+        .flat_map(|template| template.template.latest_paths())
         .collect();
     let list_prefixes = list_prefixes(&listed, list_prefix.as_ref())?;
     Ok((
@@ -592,7 +591,6 @@ fn output(raw: RawOutput, default_detect: Detect, read: ReadSource<'_>) -> Resul
         }
         templates.push(template);
     }
-    check_template_reads(&secrets, &templates)?;
     let listed: Vec<&SecretPath> = secrets
         .iter()
         .filter(|secret| secret.detect == Detect::List && secret.version.is_none())
@@ -601,7 +599,7 @@ fn output(raw: RawOutput, default_detect: Detect, read: ReadSource<'_>) -> Resul
             templates
                 .iter()
                 .filter(|template| template.detect == Detect::List)
-                .flat_map(|template| template.template.paths()),
+                .flat_map(|template| template.template.latest_paths()),
         )
         .collect();
     let list_prefixes = list_prefixes(&listed, list_prefix.as_ref())?;
@@ -711,43 +709,6 @@ fn source_text(source: &Path, read: ReadSource<'_>) -> Result<String, String> {
         ));
     }
     String::from_utf8(bytes).map_err(|_| format!("source {}: not UTF-8", source.display()))
-}
-
-/// Every path a template uses is read one way in its output: the latest
-/// version (templates can't pin one), by one `detect`. A secret pinning it,
-/// or another `detect` for it, would be a second read of the path, and the
-/// template couldn't say which one it means.
-fn check_template_reads(secrets: &[Secret], templates: &[TemplateFile]) -> Result<(), String> {
-    for template in templates {
-        for path in template.template.paths() {
-            for secret in secrets.iter().filter(|s| &s.path == path) {
-                if let Some(version) = secret.version {
-                    return Err(format!(
-                        "template {:?} reads {path}'s latest version, and its secret file {:?} \
-                         pins version {version}: one path is read one way in an output",
-                        template.file, secret.file
-                    ));
-                }
-                if secret.detect != template.detect {
-                    return Err(format!(
-                        "template {:?} and secret file {:?} read {path} with different detect: \
-                         one path is read one way in an output",
-                        template.file, secret.file
-                    ));
-                }
-            }
-            if let Some(other) = templates.iter().find(|other| {
-                other.detect != template.detect && other.template.paths().contains(path)
-            }) {
-                return Err(format!(
-                    "templates {:?} and {:?} read {path} with different detect: one path is read \
-                     one way in an output",
-                    template.file, other.file
-                ));
-            }
-        }
-    }
-    Ok(())
 }
 
 /// The template `source` files a config's text names, for `run` to watch
@@ -1559,34 +1520,41 @@ mod tests {
         );
     }
 
-    /// A template's path is read one way in its output: not pinned by a
-    /// secret file, not with another `detect` by a secret or template.
+    /// A template says which read of a path it means (the latest, or a
+    /// pinned version, by its own `detect`), so a path may be read several
+    /// ways in one output.
     #[test]
-    fn a_templates_path_is_read_one_way() {
-        let template = "[[output.template]]\nfile = \"t\"\ncontent = \"{{ secret a/b | raw }}\"";
-        assert!(
-            parse(&with_output(&format!(
-                "[[output.secret]]\npath = \"a/b\"\n{template}"
-            )))
-            .is_ok()
-        );
-        for (other, expected) in [
-            (
-                "[[output.secret]]\npath = \"a/b\"\nversion = 3",
-                "pins version 3",
-            ),
-            (
-                "[[output.secret]]\npath = \"a/b\"\ndetect = \"list\"",
-                "different detect",
-            ),
-            (
-                "[[output.template]]\nfile = \"u\"\ndetect = \"list\"\ncontent = \"{{ secret a/b | url }}\"",
-                "different detect",
-            ),
+    fn a_templates_path_may_be_read_several_ways() {
+        let template = "[[output.template]]\nfile = \"t\"\n\
+                        content = \"{{ secret a/b | raw }}{{ secret a/b version=2 | raw }}\"";
+        for other in [
+            "[[output.secret]]\npath = \"a/b\"",
+            "[[output.secret]]\npath = \"a/b\"\nversion = 3",
+            "[[output.secret]]\npath = \"a/b\"\ndetect = \"list\"\nfile = \"c\"",
+            "[[output.template]]\nfile = \"u\"\ndetect = \"list\"\ncontent = \"{{ secret a/b | url }}\"",
         ] {
-            let error = parse(&with_output(&format!("{other}\n{template}"))).unwrap_err();
-            assert!(error.contains(expected), "{other}: {error}");
+            assert!(
+                parse(&with_output(&format!("{other}\n{template}"))).is_ok(),
+                "{other}"
+            );
         }
+    }
+
+    /// A pinned version is never listed: it joins no prefix, and needs no
+    /// `list_prefix` to cover it.
+    #[test]
+    fn a_templates_pinned_inputs_are_never_listed() {
+        let config = parse(&with_output(
+            "list_prefix = \"a/x\"\n[[output.template]]\nfile = \"t\"\ndetect = \"list\"\n\
+             content = \"{{ secret a/x/one | raw }}{{ secret a/y/two version=4 | raw }}\"",
+        ))
+        .unwrap();
+        let prefixes: Vec<&str> = config.outputs[0]
+            .list_prefixes
+            .iter()
+            .map(SecretPath::as_str)
+            .collect();
+        assert_eq!(prefixes, ["a/x"]);
     }
 
     #[test]

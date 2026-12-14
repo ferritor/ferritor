@@ -108,6 +108,11 @@ struct Refused {
     kind: Revoked,
     backoff: Duration,
     next_try: Instant,
+    /// The server refused reading the secret itself, not a listing of its
+    /// prefix (`detect = "list"`): only such a `PERMISSION_DENIED` is the
+    /// path's, for its other reads to take. A listing denied says nothing
+    /// about reading.
+    read: bool,
 }
 
 /// One read of the server, shared by every file of its output that uses
@@ -188,7 +193,8 @@ struct FileState {
     on_revoked: OnRevoked,
     content: Content,
     /// Its reads, in its output's `reads`: a secret's one, a template's one
-    /// per path it uses (in [`Template::paths`]' order).
+    /// per input (in [`Template::inputs`]' order: a path at its latest
+    /// version, or pinned to one).
     reads: Vec<usize>,
     /// The reads' generations the file holds (it's there, or, for a
     /// template that couldn't be rendered, known not to be), if any.
@@ -230,11 +236,11 @@ impl FileState {
                 Some(Ok(self.shown(read)?.value.clone()))
             }
             Content::Template(template) => Some(template.render_within(
-                |path| {
+                |path, version| {
                     self.reads
                         .iter()
                         .filter_map(|&i| reads.get(i))
-                        .find(|read| &read.path == path)
+                        .find(|read| &read.path == path && read.version == version)
                         .and_then(|read| self.shown(read))
                         .map(|delivered| delivered.value.as_slice())
                 },
@@ -346,14 +352,20 @@ struct OutputState {
 impl OutputState {
     fn new(config: Output, writer: Sink) -> Self {
         let mut reads: Vec<ReadState> = Vec::new();
-        let mut read_of = |path: &SecretPath, version: Option<u32>, detect: Detect| match reads
-            .iter()
-            .position(|r| r.same_as(path, version, detect))
-        {
-            Some(read) => read,
-            None => {
-                reads.push(ReadState::new(path.clone(), version, detect));
-                reads.len() - 1
+        let mut read_of = |path: &SecretPath, version: Option<u32>, detect: Detect| {
+            // A pinned version is asked for by its number, never listed: one
+            // read of it whatever `detect` its files say.
+            let detect = if version.is_some() {
+                Detect::Get
+            } else {
+                detect
+            };
+            match reads.iter().position(|r| r.same_as(path, version, detect)) {
+                Some(read) => read,
+                None => {
+                    reads.push(ReadState::new(path.clone(), version, detect));
+                    reads.len() - 1
+                }
             }
         };
         let mut files = Vec::with_capacity(config.secrets.len() + config.templates.len());
@@ -378,9 +390,9 @@ impl OutputState {
                 content: Content::Template(template.template.clone()),
                 reads: template
                     .template
-                    .paths()
+                    .inputs()
                     .into_iter()
-                    .map(|path| read_of(path, None, template.detect))
+                    .map(|(path, version)| read_of(path, version, template.detect))
                     .collect(),
                 in_file: None,
                 unrendered: None,
@@ -479,7 +491,7 @@ impl OutputState {
                     read.generation = old.generation;
                     read.unconfirmed = old.unconfirmed;
                 }
-                None => read.refused = denied_for(denied, &read.path),
+                None => read.refused = denied_for(denied, read),
             }
         }
         // A name that held another read's (or template's) value: that
@@ -510,7 +522,7 @@ impl OutputState {
     /// backoffs carry over (see [`OutputState::carry_over`]).
     fn carry_denied(&mut self, denied: &[(SecretPath, Refused)]) {
         for read in &mut self.reads {
-            read.refused = denied_for(denied, &read.path);
+            read.refused = denied_for(denied, read);
         }
     }
 }
@@ -524,13 +536,50 @@ struct Before {
     unsettled: bool,
 }
 
-/// `path`'s `PERMISSION_DENIED` refusal before a reload, if any.
-fn denied_for(denied: &[(SecretPath, Refused)], path: &SecretPath) -> Option<Refused> {
+/// `read`'s path's `PERMISSION_DENIED` refusal before a reload, if any: a
+/// read's for any read of the path, a listing's only for a read that
+/// would make that listing (unpinned, `detect = "list"`), since a listing
+/// denied says nothing about reading.
+fn denied_for(denied: &[(SecretPath, Refused)], read: &ReadState) -> Option<Refused> {
     denied
         .iter()
-        .filter(|(p, _)| p == path)
+        .filter(|(p, refused)| p == &read.path && takes(refused, read))
         .map(|(_, refused)| *refused)
         .max_by_key(|refused| refused.next_try)
+}
+
+/// Every path's read denial in force at `now`: a `PERMISSION_DENIED` the
+/// server gave a read (never a listing), held by a read of any output or
+/// kept by a reload for a read since removed, the latest ending of each.
+/// A path in it is asked about by none of its reads until it ends, so a
+/// path costs one denial of the identity's budget however it's read.
+fn read_denials<'a>(
+    reads: impl Iterator<Item = &'a ReadState>,
+    kept: &[(SecretPath, Refused)],
+    now: Instant,
+) -> HashMap<SecretPath, Refused> {
+    let mut denied: HashMap<SecretPath, Refused> = HashMap::new();
+    let held = reads.filter_map(|read| read.refused.map(|refused| (&read.path, refused)));
+    let kept = kept.iter().map(|(path, refused)| (path, *refused));
+    for (path, refused) in held.chain(kept) {
+        if refused.read && refused.kind == Revoked::PermissionDenied && now < refused.next_try {
+            denied
+                .entry(path.clone())
+                .and_modify(|latest| {
+                    if refused.next_try > latest.next_try {
+                        *latest = refused;
+                    }
+                })
+                .or_insert(refused);
+        }
+    }
+    denied
+}
+
+/// Whether `read` takes a denial of its path: a read's always, a listing's
+/// only if it lists (unpinned, `detect = "list"`).
+fn takes(refused: &Refused, read: &ReadState) -> bool {
+    refused.read || (read.detect == Detect::List && read.version.is_none())
 }
 
 /// How a reload treats an output of the new config.
@@ -807,12 +856,20 @@ impl Agent {
             }
             reloaded.reconnected = true;
         }
-        denied.retain(|(path, _)| {
+        // Kept until a read of the path holds it: another `PERMISSION_DENIED`
+        // of the same kind (a read's, a listing's) lasting at least as long.
+        denied.retain(|(path, refused)| {
             !self
                 .outputs
                 .iter()
                 .flat_map(|o| &o.reads)
-                .any(|r| &r.path == path)
+                .filter(|r| &r.path == path)
+                .filter_map(|r| r.refused)
+                .any(|held| {
+                    held.kind == Revoked::PermissionDenied
+                        && held.read == refused.read
+                        && held.next_try >= refused.next_try
+                })
         });
         self.denied = denied;
         if config.interval != self.interval {
@@ -1080,15 +1137,17 @@ impl Agent {
     }
 
     /// What a watch stream should cover: every secret that can change (not
-    /// pinned) and isn't refused for good right now (a watch needs read on
-    /// every path it names, so one refused path would refuse the stream).
-    /// Sorted, so a change of the set is a change of the list.
-    pub fn watch_paths(&self) -> Vec<String> {
-        let mut paths: Vec<String> = self
-            .outputs
-            .iter()
-            .flat_map(|o| &o.reads)
+    /// pinned) and isn't refused for good right now, nor its path's read
+    /// denied at `now` (`read_denials`, a pinned read's or one a reload kept
+    /// included): a watch needs read on every path it names, so one refused
+    /// path would refuse the stream. Sorted, so a change of the set is a
+    /// change of the list.
+    pub fn watch_paths(&self, now: Instant) -> Vec<String> {
+        let reads = || self.outputs.iter().flat_map(|o| &o.reads);
+        let denied = read_denials(reads(), &self.denied, now);
+        let mut paths: Vec<String> = reads()
             .filter(|r| r.version.is_none() && r.refused.is_none())
+            .filter(|r| !denied.contains_key(&r.path))
             .map(|r| r.path.as_str().to_owned())
             .collect();
         paths.sort();
@@ -1138,6 +1197,26 @@ impl Agent {
         if !stale {
             return round;
         }
+        // The path's read denial in force: the change's latest reads take
+        // it rather than ask (a pinned read's, a removed read's).
+        if let Some(refused) = read_denials(
+            self.outputs.iter().flat_map(|o| &o.reads),
+            &self.denied,
+            now,
+        )
+        .remove(path)
+        {
+            for read in self
+                .outputs
+                .iter_mut()
+                .flat_map(|o| &mut o.reads)
+                .filter(|r| &r.path == path && r.version.is_none() && r.due(now))
+            {
+                take_refusal(read, refused);
+            }
+            self.write_changed(&mut round);
+            return round;
+        }
         let mut client = match self.connection.client().await {
             Ok(client) => client,
             Err(e) => {
@@ -1167,7 +1246,7 @@ impl Agent {
                     Ok(reply) => accept(read, reply.clone()),
                     Err(e) => match classify(e) {
                         Refusal::Authoritative(kind) => {
-                            refuse(read, kind, now, interval);
+                            refuse(read, kind, now, interval, true);
                         }
                         Refusal::Transient { .. } => round.transient = true,
                     },
@@ -1192,6 +1271,14 @@ impl Agent {
             retry_after: e.retry_after(),
         })?;
         let interval = self.interval;
+        // A path's read denial in force is its every read's, taken as it is
+        // rather than asked again: in this round, after one a transient
+        // failure cut short, or kept by a reload.
+        let mut denied = read_denials(
+            self.outputs.iter().flat_map(|o| &o.reads),
+            &self.denied,
+            now,
+        );
         for output in &mut self.outputs {
             let listed = list(&mut client, output, now, round).await?;
             for read in &mut output.reads {
@@ -1205,7 +1292,7 @@ impl Agent {
                         // Under a prefix whose listing was refused: that
                         // refusal is this read's.
                         Some(Listed::Refused(kind)) => {
-                            refuse(read, *kind, now, interval);
+                            refuse(read, *kind, now, interval, false);
                             continue;
                         }
                         Some(Listed::Version(listed)) => {
@@ -1224,11 +1311,18 @@ impl Agent {
                         }
                         // Not in its listing: no live version.
                         None => {
-                            refuse(read, Revoked::NotFound, now, interval);
+                            refuse(read, Revoked::NotFound, now, interval, false);
                             continue;
                         }
                     },
                 };
+                // About to ask: not while the path's read denial is in force.
+                // After a listing's own outcome, so a listing denied keeps
+                // its own backoff.
+                if let Some(refused) = denied.get(&read.path) {
+                    take_refusal(read, *refused);
+                    continue;
+                }
                 round.calls += 1;
                 let reply = answer(
                     client
@@ -1243,7 +1337,12 @@ impl Agent {
                     Ok(reply) => accept(read, reply),
                     Err(e) => match classify(&e) {
                         Refusal::Authoritative(kind) => {
-                            refuse(read, kind, now, interval);
+                            refuse(read, kind, now, interval, true);
+                            if let Some(refused) =
+                                read.refused.filter(|r| r.kind == Revoked::PermissionDenied)
+                            {
+                                denied.insert(read.path.clone(), refused);
+                            }
                         }
                         Refusal::Transient { retry_after } => {
                             return Err(Failure {
@@ -1369,25 +1468,35 @@ fn accept(read: &mut ReadState, reply: pb::GetSecretResponse) {
 
 /// An authoritative refusal: the read backs off from the full interval,
 /// doubling up to ten intervals; its files follow their `on_revoked`.
-fn refuse(read: &mut ReadState, kind: Revoked, now: Instant, interval: Duration) {
+/// `asked`: the server refused reading it (not its prefix's listing).
+fn refuse(read: &mut ReadState, kind: Revoked, now: Instant, interval: Duration, asked: bool) {
     let backoff = match &read.refused {
         None => interval,
         Some(refused) => (refused.backoff * 2).min(interval * MAX_REFUSAL_INTERVALS),
     };
-    if read.refused.as_ref().is_none_or(|r| r.kind != kind) {
+    take_refusal(
+        read,
+        Refused {
+            kind,
+            backoff,
+            next_try: now + backoff,
+            read: asked,
+        },
+    );
+}
+
+/// `refused` becomes `read`'s: its files follow their `on_revoked`.
+fn take_refusal(read: &mut ReadState, refused: Refused) {
+    if read.refused.as_ref().is_none_or(|r| r.kind != refused.kind) {
         tracing::warn!(
             path = %read.path,
-            refused = ?kind,
+            refused = ?refused.kind,
             removes = read.removes,
             delivered = read.delivered.is_some(),
             "refused by the server; retrying slowly"
         );
     }
-    read.refused = Some(Refused {
-        kind,
-        backoff,
-        next_try: now + backoff,
-    });
+    read.refused = Some(refused);
     if read.removes && read.delivered.is_some() {
         read.set_delivered(None);
     }
@@ -1488,6 +1597,10 @@ struct TemplateStatus<'a> {
 #[derive(serde::Serialize)]
 struct InputStatus<'a> {
     path: &'a str,
+    /// The version the template pins, if it does (one path may be an
+    /// input twice: its latest version and a pinned one).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pinned: Option<u32>,
     /// The version rendered into the file, if it is.
     version: Option<u32>,
     refused: Option<Revoked>,
@@ -1529,6 +1642,7 @@ fn write_status(
                         .into_iter()
                         .map(|r| InputStatus {
                             path: r.path.as_str(),
+                            pinned: r.version,
                             version: file.shown(r).filter(|_| rendered).map(|d| d.version),
                             refused: r.refused.as_ref().map(|refused| refused.kind),
                         })

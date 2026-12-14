@@ -301,7 +301,7 @@ impl Watching {
 
     /// Opens (or reopens, for a changed set of paths) the stream when due.
     async fn keep_open(&mut self, agent: &mut Agent) {
-        let paths = agent.watch_paths();
+        let paths = agent.watch_paths(Instant::now());
         if self.stream.is_some() && paths == self.paths {
             return;
         }

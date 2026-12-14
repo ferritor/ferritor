@@ -1830,6 +1830,263 @@ async fn a_denied_path_removed_and_added_back_keeps_its_backoff() {
     env.destroy().await.unwrap();
 }
 
+/// A listing denied again doubles its own backoff, whatever read denial
+/// its path has: that one only stops a read from asking.
+#[tokio::test]
+async fn a_listing_denied_keeps_its_own_backoff() {
+    let env = Env::new().await.unwrap();
+    env.put("billing/app/db", "v1").await.unwrap();
+    let out = env.out("app");
+    let listed =
+        "path = \"billing/app/db\"\nfile = \"listed\"\ndetect = \"list\"\nrequired = false";
+    let got = "path = \"billing/app/db\"\nfile = \"got\"\nrequired = false";
+    let mut agent = env.agent("", &output(&out, "", &[listed])).unwrap();
+    let t0 = Instant::now();
+    assert_eq!(agent.poll(t0).await.calls, 1, "the listing, denied");
+    let t5 = t0 + Duration::from_secs(5);
+    agent
+        .reload(
+            env.config("", &output(&out, "", &[listed, got])).unwrap(),
+            t5,
+        )
+        .unwrap();
+    assert_eq!(agent.poll(t5).await.calls, 1, "got's read, denied");
+    // The listing again, denied: its backoff doubles to two intervals.
+    assert_eq!(agent.poll(t0 + INTERVAL).await.calls, 1);
+    // Got's read is due again; the listing isn't.
+    assert_eq!(agent.poll(t5 + INTERVAL).await.calls, 1);
+    env.destroy().await.unwrap();
+}
+
+/// A read's denial a reload kept, for a read it removed, is the path's: a
+/// read that stays, listed and seeing a new version, doesn't ask for it
+/// until the denial ends.
+#[tokio::test]
+async fn a_kept_read_denial_holds_for_the_reads_that_stay() {
+    let env = Env::new().await.unwrap();
+    env.grants.allow(AGENT, Action::Read, "billing/app");
+    env.grants.allow(AGENT, Action::List, "billing/app");
+    env.put("billing/app/db", "v1").await.unwrap();
+    let out = env.out("app");
+    let listed = "path = \"billing/app/db\"\nfile = \"listed\"\ndetect = \"list\"";
+    let got = "path = \"billing/app/db\"\nfile = \"got\"";
+    let mut agent = env.agent("", &output(&out, "", &[listed, got])).unwrap();
+    let t0 = Instant::now();
+    assert_eq!(agent.poll(t0).await.written, 1);
+
+    // Reading revoked: the listing shows nothing new, `got`'s read is
+    // denied. Then `got` goes, its denial kept by the reload.
+    env.grants.revoke(AGENT, Action::Read, "billing/app");
+    let t1 = t0 + INTERVAL;
+    assert_eq!(
+        agent.poll(t1).await.calls,
+        2,
+        "the listing, and got's read, denied"
+    );
+    agent
+        .reload(env.config("", &output(&out, "", &[listed])).unwrap(), t1)
+        .unwrap();
+    env.put("billing/app/db", "v2").await.unwrap();
+    let listed_new = agent.poll(t1 + Duration::from_secs(1)).await;
+    assert_eq!(
+        listed_new.calls, 1,
+        "the listing only: the read waits out the denial"
+    );
+    env.destroy().await.unwrap();
+}
+
+/// A change the watch reports isn't read while the path's read denial is in
+/// force, whichever read holds it: here a pinned one, denied in a round a
+/// transient failure cut short before the latest read was asked.
+#[tokio::test]
+async fn a_change_waits_out_its_paths_read_denial() {
+    let env = Env::new().await.unwrap();
+    env.grants.allow(AGENT, Action::Read, "billing");
+    env.put("billing/secret/db", "v1").await.unwrap();
+    env.put("billing/app/a", "a1").await.unwrap();
+    let out = env.out("app");
+    let latest = "path = \"billing/secret/db\"";
+    let a = "path = \"billing/app/a\"";
+    let pin = "path = \"billing/secret/db\"\nversion = 1\nfile = \"db.1\"\nrequired = false";
+    let mut agent = env.agent("", &output(&out, "", &[a, latest])).unwrap();
+    let t0 = Instant::now();
+    assert_eq!(agent.poll(t0).await.written, 1);
+
+    // The pin first: denied (the decision comes before the seal), then
+    // `a` sealed, the round cut short before the latest `db`.
+    agent
+        .reload(
+            env.config("", &output(&out, "", &[pin, a, latest]))
+                .unwrap(),
+            t0,
+        )
+        .unwrap();
+    env.grants.revoke(AGENT, Action::Read, "billing");
+    env.grants.allow(AGENT, Action::Read, "billing/app");
+    env.seal.seal().await;
+    let t1 = t0 + Duration::from_secs(1);
+    let cut = agent.poll(t1).await;
+    assert!(cut.transient);
+    assert_eq!(cut.calls, 2);
+    for share in &env.shares[..2] {
+        env.seal.unseal(share, false).await.unwrap();
+    }
+
+    let path = SecretPath::parse("billing/secret/db").unwrap();
+    let heard = agent
+        .changed(&path, Some(2), t1 + Duration::from_secs(1))
+        .await;
+    assert_eq!(heard.calls, 0, "the pinned read's denial is the path's");
+    env.destroy().await.unwrap();
+}
+
+/// A watch stream leaves out a path whose read is denied, whichever read
+/// holds the denial: here a pinned one, while the latest read, never asked
+/// since, holds none. The server would refuse the stream whole.
+#[tokio::test]
+async fn a_watch_leaves_out_a_path_whose_read_is_denied() {
+    let env = Env::new().await.unwrap();
+    env.grants.allow(AGENT, Action::Read, "billing");
+    env.put("billing/secret/db", "v1").await.unwrap();
+    env.put("billing/app/a", "a1").await.unwrap();
+    let out = env.out("app");
+    let latest = "path = \"billing/secret/db\"";
+    let a = "path = \"billing/app/a\"";
+    let pin = "path = \"billing/secret/db\"\nversion = 1\nfile = \"db.1\"\nrequired = false";
+    let mut agent = env.agent("", &output(&out, "", &[a, latest])).unwrap();
+    let t0 = Instant::now();
+    assert_eq!(agent.poll(t0).await.written, 1);
+    assert_eq!(
+        agent.watch_paths(t0),
+        ["billing/app/a", "billing/secret/db"]
+    );
+
+    // The pin denied, the round cut short before the latest `db`.
+    agent
+        .reload(
+            env.config("", &output(&out, "", &[pin, a, latest]))
+                .unwrap(),
+            t0,
+        )
+        .unwrap();
+    env.grants.revoke(AGENT, Action::Read, "billing");
+    env.grants.allow(AGENT, Action::Read, "billing/app");
+    env.seal.seal().await;
+    let t1 = t0 + Duration::from_secs(1);
+    assert!(agent.poll(t1).await.transient);
+    assert_eq!(
+        agent.watch_paths(t1 + Duration::from_secs(1)),
+        ["billing/app/a"],
+        "the pinned read's denial is the path's"
+    );
+    assert_eq!(
+        agent.watch_paths(t1 + INTERVAL),
+        ["billing/app/a", "billing/secret/db"],
+        "until it's due again"
+    );
+    env.destroy().await.unwrap();
+}
+
+/// A reload keeps a removed read's denial even while another read of the
+/// path holds a longer refusal of another kind: a version not found says
+/// nothing of reading the path, so the read added back still waits.
+#[tokio::test]
+async fn a_kept_denial_outlasts_a_longer_not_found() {
+    let env = Env::new().await.unwrap();
+    env.grants.allow(AGENT, Action::Read, "billing/app");
+    env.put("billing/app/db", "v1").await.unwrap();
+    let out = env.out("app");
+    let pin = "path = \"billing/app/db\"\nversion = 9\nfile = \"db.9\"\nrequired = false";
+    let latest = "path = \"billing/app/db\"";
+    let both = output(&out, "", &[pin, latest]);
+    let mut agent = env.agent("", &both).unwrap();
+    let t0 = Instant::now();
+    assert_eq!(agent.poll(t0).await.written, 1);
+    // Not found twice: the pin's backoff now runs two intervals.
+    let t1 = t0 + INTERVAL;
+    agent.poll(t1).await;
+
+    // The latest read denied, for one interval, through a change heard.
+    env.grants.revoke(AGENT, Action::Read, "billing/app");
+    env.put("billing/app/db", "v2").await.unwrap();
+    let path = SecretPath::parse("billing/app/db").unwrap();
+    let t2 = t1 + Duration::from_secs(1);
+    assert_eq!(agent.changed(&path, Some(2), t2).await.calls, 1);
+
+    // The latest read removed, then added back: still denied.
+    agent
+        .reload(env.config("", &output(&out, "", &[pin])).unwrap(), t2)
+        .unwrap();
+    let t3 = t2 + Duration::from_secs(1);
+    agent.reload(env.config("", &both).unwrap(), t3).unwrap();
+    assert_eq!(
+        agent.poll(t3 + Duration::from_secs(1)).await.calls,
+        0,
+        "the kept denial holds"
+    );
+    env.destroy().await.unwrap();
+}
+
+/// A reload carries a listing's denial only to a read that would make that
+/// listing: a `get` read of the same path added by it asks at once, while
+/// the listed read, removed and added back, keeps its backoff.
+#[tokio::test]
+async fn a_reload_carries_a_listings_denial_to_listings_only() {
+    let env = Env::new().await.unwrap();
+    env.grants.allow(AGENT, Action::Read, "billing/app");
+    env.put("billing/app/db", "d1").await.unwrap();
+    let out = env.out("app");
+    let listed =
+        "path = \"billing/app/db\"\nfile = \"listed\"\ndetect = \"list\"\nrequired = false";
+    let got = "path = \"billing/app/db\"\nfile = \"got\"";
+    let mut agent = env.agent("", &output(&out, "", &[listed])).unwrap();
+    let t0 = Instant::now();
+    assert_eq!(agent.poll(t0).await.calls, 1, "the listing, denied");
+
+    agent
+        .reload(
+            env.config("", &output(&out, "", &[listed, got])).unwrap(),
+            t0,
+        )
+        .unwrap();
+    let round = agent.poll(t0 + Duration::from_secs(1)).await;
+    assert_eq!((round.calls, round.written), (1, 1), "the new read asks");
+    assert_eq!(read(&out, "got").as_deref(), Some("d1"));
+
+    agent
+        .reload(env.config("", &output(&out, "", &[got])).unwrap(), t0)
+        .unwrap();
+    agent
+        .reload(
+            env.config("", &output(&out, "", &[listed, got])).unwrap(),
+            t0,
+        )
+        .unwrap();
+    // The listed read is back with its backoff: only `got`'s read is due.
+    assert_eq!(agent.poll(t0 + INTERVAL / 2).await.calls, 1);
+
+    // A read's denial, removed while the listed read stays: kept until a
+    // read is back to take it, the listing's own backoff notwithstanding.
+    env.grants.revoke(AGENT, Action::Read, "billing/app");
+    let t1 = t0 + INTERVAL * 11 / 10;
+    assert_eq!(
+        agent.poll(t1).await.calls,
+        2,
+        "the listing and the read, denied"
+    );
+    agent
+        .reload(env.config("", &output(&out, "", &[listed])).unwrap(), t1)
+        .unwrap();
+    agent
+        .reload(
+            env.config("", &output(&out, "", &[listed, got])).unwrap(),
+            t1,
+        )
+        .unwrap();
+    assert_eq!(agent.poll(t1 + Duration::from_secs(1)).await.calls, 0);
+    env.destroy().await.unwrap();
+}
+
 /// `[[output.template]]`s after `secrets` in `output`'s text.
 fn with_templates(output: String, templates: &[&str]) -> String {
     let mut text = output;
@@ -1906,6 +2163,169 @@ async fn a_template_renders_its_inputs_into_one_file() {
     env.put("billing/app/user", "app2").await.unwrap();
     assert_eq!(agent.poll(t0 + 2 * INTERVAL).await.written, 1);
     assert!(read(&out, "app.env").unwrap().starts_with("DB_USER=app2\n"));
+    env.destroy().await.unwrap();
+}
+
+/// A placeholder may pin a version beside the path's latest: two reads,
+/// the pinned one shared with a secret file pinning the same version and
+/// never asked again; a new version renders the latest placeholder only.
+#[tokio::test]
+async fn a_template_renders_a_pinned_version_beside_the_latest() {
+    let env = Env::new().await.unwrap();
+    env.grants.allow(AGENT, Action::Read, "billing/app");
+    env.put("billing/app/db", "old").await.unwrap();
+    env.put("billing/app/db", "new").await.unwrap();
+    let out = env.out("app");
+    let outputs = with_templates(
+        output(
+            &out,
+            "",
+            &["path = \"billing/app/db\"\nversion = 1\nfile = \"db.old\""],
+        ),
+        &[
+            "file = \"app.env\"\ncontent = \"NEW={{ secret billing/app/db | line }}\\n\
+           OLD={{ secret billing/app/db version=1 | line }}\\n\"",
+        ],
+    );
+    let mut agent = env.agent("", &outputs).unwrap();
+    let t0 = Instant::now();
+    let round = agent.poll(t0).await;
+    assert_eq!(round.calls, 2, "the latest, and version 1 once");
+    assert_eq!(round.written, 1);
+    assert_eq!(read(&out, "app.env").as_deref(), Some("NEW=new\nOLD=old\n"));
+    assert_eq!(read(&out, "db.old").as_deref(), Some("old"));
+    assert_eq!(
+        status(&out).unwrap()["templates"][0]["inputs"],
+        serde_json::json!([
+            { "path": "billing/app/db", "version": 2, "refused": null },
+            { "path": "billing/app/db", "pinned": 1, "version": 1, "refused": null },
+        ])
+    );
+
+    env.put("billing/app/db", "newer").await.unwrap();
+    let round = agent.poll(t0 + INTERVAL).await;
+    assert_eq!(
+        (round.calls, round.written),
+        (1, 1),
+        "the pinned one isn't asked"
+    );
+    assert_eq!(
+        read(&out, "app.env").as_deref(),
+        Some("NEW=newer\nOLD=old\n")
+    );
+    env.destroy().await.unwrap();
+}
+
+/// A path read several ways (its latest, pinned versions) costs one denial
+/// a step: the first read refused with `PERMISSION_DENIED` answers the
+/// others in its round, and they back off together.
+#[tokio::test]
+async fn a_denied_path_is_asked_once_however_it_is_read() {
+    let env = Env::new().await.unwrap();
+    env.put("billing/secret/db", "v1").await.unwrap();
+    env.put("billing/secret/db", "v2").await.unwrap();
+    let out = env.out("app");
+    let outputs = with_templates(
+        output(
+            &out,
+            "",
+            &["path = \"billing/secret/db\"\nversion = 2\nfile = \"db.2\""],
+        ),
+        &[
+            "file = \"app.env\"\ncontent = \"{{ secret billing/secret/db | raw }}\
+           {{ secret billing/secret/db version=1 | raw }}\"",
+        ],
+    );
+    let mut agent = env.agent("", &outputs).unwrap();
+    let t0 = Instant::now();
+    assert_eq!(agent.poll(t0).await.calls, 1);
+    assert_eq!(agent.poll(t0 + Duration::from_secs(1)).await.calls, 0);
+    assert_eq!(agent.poll(t0 + INTERVAL).await.calls, 1);
+
+    env.grants.allow(AGENT, Action::Read, "billing/secret");
+    let granted = agent.poll(t0 + 3 * INTERVAL).await;
+    assert_eq!((granted.calls, granted.written), (3, 1));
+    assert_eq!(read(&out, "app.env").as_deref(), Some("v2v1"));
+    env.destroy().await.unwrap();
+}
+
+/// A listing denied is no read's denial: the path's other read, by `get`,
+/// still asks, and its file is written.
+#[tokio::test]
+async fn a_denied_listing_never_refuses_another_read_of_its_path() {
+    let env = Env::new().await.unwrap();
+    env.grants.allow(AGENT, Action::Read, "billing/app");
+    env.put("billing/app/db", "v1").await.unwrap();
+    let out = env.out("app");
+    let mut agent = env
+        .agent(
+            "",
+            &output(
+                &out,
+                "",
+                &[
+                    "path = \"billing/app/db\"\nfile = \"listed\"\ndetect = \"list\"\nrequired = false",
+                    "path = \"billing/app/db\"\nfile = \"got\"",
+                ],
+            ),
+        )
+        .unwrap();
+    let t0 = Instant::now();
+    let round = agent.poll(t0).await;
+    assert_eq!(
+        (round.calls, round.written),
+        (2, 1),
+        "the listing, then the read"
+    );
+    assert_eq!(read(&out, "got").as_deref(), Some("v1"));
+    assert!(read(&out, "listed").is_none());
+    // The listing still backing off, the read due: asked, not refused.
+    env.put("billing/app/db", "v2").await.unwrap();
+    let round = agent.poll(t0 + Duration::from_secs(1)).await;
+    assert_eq!((round.calls, round.written), (1, 1));
+    assert_eq!(read(&out, "got").as_deref(), Some("v2"));
+    assert_eq!(agent.secret_counts().refused, 1, "the listed one only");
+    env.destroy().await.unwrap();
+}
+
+/// A path's denial holds for its other reads past a round a transient
+/// failure cut short: the retry doesn't ask the server for the path again
+/// before the denial's backoff ends.
+#[tokio::test]
+async fn a_paths_denial_outlasts_a_round_cut_short() {
+    let env = Env::new().await.unwrap();
+    env.grants.allow(AGENT, Action::Read, "billing/app");
+    env.put("billing/app/a", "a1").await.unwrap();
+    env.put("billing/secret/db", "v1").await.unwrap();
+    env.put("billing/secret/db", "v2").await.unwrap();
+    let out = env.out("app");
+    // Read in this order: the pinned secret (denied, even sealed: the
+    // decision comes first), `a` (sealed: transient, the round stops),
+    // then the template's latest `db`, left for the retry.
+    let outputs = with_templates(
+        output(
+            &out,
+            "",
+            &[
+                "path = \"billing/secret/db\"\nversion = 2\nfile = \"db.2\"",
+                "path = \"billing/app/a\"",
+            ],
+        ),
+        &["file = \"t\"\ncontent = \"{{ secret billing/secret/db | raw }}\""],
+    );
+    let mut agent = env.agent("", &outputs).unwrap();
+    env.seal.seal().await;
+    let t0 = Instant::now();
+    let cut = agent.poll(t0).await;
+    assert!(cut.transient);
+    assert_eq!(cut.calls, 2);
+
+    for share in &env.shares[..2] {
+        env.seal.unseal(share, false).await.unwrap();
+    }
+    let retry = agent.poll(t0 + Duration::from_secs(2)).await;
+    assert!(!retry.transient, "{retry:?}");
+    assert_eq!(retry.calls, 1, "only `a`: the latest `db` takes the denial");
     env.destroy().await.unwrap();
 }
 

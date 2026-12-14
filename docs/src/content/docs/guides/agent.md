@@ -187,6 +187,20 @@ includes or functions. A literal `{{` is written `{{ "{{" }}`; `}}` alone is
 plain text. A mistake (an unknown filter, a bad path, a `{{` not closed on
 its line) refuses the config, naming the template and the line.
 
+**A placeholder may pin a version**, after the path:
+`{{ secret <path> version=<n> | <filter> }}` (a whole number from 1). Like a
+secret file's `version`, it's read once and never refreshed. The same path
+may appear at its latest version and pinned, in one template or several:
+during a rotation, a file that needs the old password and the new one
+names both.
+
+```toml
+content = '''
+PASSWORD={{ secret billing/app/db-password | line }}
+PASSWORD_PREVIOUS={{ secret billing/app/db-password version=3 | line }}
+'''
+```
+
 **Every placeholder names its encoding**, with no default: a generated
 password with `&`, `#`, `"` or `\` breaks a file that pastes it as it is,
 so the template says once how its file reads a value:
@@ -208,13 +222,14 @@ left out the same way, found before anything is reserved (a placeholder
 repeated through a long template copies its value each time). A new value
 renders it again.
 
-**Read once either way**: a template's paths are read with the output's
-other secrets, once a round however many files and templates use them, and
-are watched, listed (with `detect = "list"`, their parents join the
-listing) and backed off like any secret. A path a template uses is read one
-way in its output: the latest version, by one `detect`; a secret file of it
-pinning a `version`, or reading it with another `detect`, is refused at
-load.
+**Read once either way**: a template's inputs are read with the output's
+other secrets, once a round however many files and templates use them (one
+read per path, pinned version and `detect`; a pinned version is one read
+whatever its files' `detect`), and backed off like any secret; those at
+their latest version are watched and listed (with `detect = "list"`, their
+parents join the listing). A path refused with `permission_denied` is asked
+once a round however many ways it's read: its other reads take that
+refusal.
 
 **Never half rendered**: a template's file is written once every input has
 a value, in the same generation as the other files (a reader resolving
@@ -419,8 +434,9 @@ the files' readers share:
 `refused` is `permission_denied`, `not_found` or `invalid` while the
 server refuses that secret for good; `version` is the version in its file,
 if any. With templates, a `templates` list follows: each one's `file`,
-whether it's `rendered` in the set, and its `inputs` (`path`, the
-`version` rendered, `refused`), never the rendered content.
+whether it's `rendered` in the set, and its `inputs` (`path`, `pinned` for
+a pinned version, the `version` rendered, `refused`), never the rendered
+content.
 
 ## Telling the application
 
