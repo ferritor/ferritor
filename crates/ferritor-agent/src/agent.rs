@@ -548,6 +548,34 @@ fn denied_for(denied: &[(SecretPath, Refused)], read: &ReadState) -> Option<Refu
         .max_by_key(|refused| refused.next_try)
 }
 
+/// Every path's read denial in force at `now`: a `PERMISSION_DENIED` the
+/// server gave a read (never a listing), held by a read of any output or
+/// kept by a reload for a read since removed, the latest ending of each.
+/// A path in it is asked about by none of its reads until it ends, so a
+/// path costs one denial of the identity's budget however it's read.
+fn read_denials<'a>(
+    reads: impl Iterator<Item = &'a ReadState>,
+    kept: &[(SecretPath, Refused)],
+    now: Instant,
+) -> HashMap<SecretPath, Refused> {
+    let mut denied: HashMap<SecretPath, Refused> = HashMap::new();
+    let held = reads.filter_map(|read| read.refused.map(|refused| (&read.path, refused)));
+    let kept = kept.iter().map(|(path, refused)| (path, *refused));
+    for (path, refused) in held.chain(kept) {
+        if refused.read && refused.kind == Revoked::PermissionDenied && now < refused.next_try {
+            denied
+                .entry(path.clone())
+                .and_modify(|latest| {
+                    if refused.next_try > latest.next_try {
+                        *latest = refused;
+                    }
+                })
+                .or_insert(refused);
+        }
+    }
+    denied
+}
+
 /// Whether `read` takes a denial of its path: a read's always, a listing's
 /// only if it lists (unpinned, `detect = "list"`).
 fn takes(refused: &Refused, read: &ReadState) -> bool {
@@ -1163,6 +1191,26 @@ impl Agent {
         if !stale {
             return round;
         }
+        // The path's read denial in force: the change's latest reads take
+        // it rather than ask (a pinned read's, a removed read's).
+        if let Some(refused) = read_denials(
+            self.outputs.iter().flat_map(|o| &o.reads),
+            &self.denied,
+            now,
+        )
+        .remove(path)
+        {
+            for read in self
+                .outputs
+                .iter_mut()
+                .flat_map(|o| &mut o.reads)
+                .filter(|r| &r.path == path && r.version.is_none() && r.due(now))
+            {
+                take_refusal(read, refused);
+            }
+            self.write_changed(&mut round);
+            return round;
+        }
         let mut client = match self.connection.client().await {
             Ok(client) => client,
             Err(e) => {
@@ -1217,35 +1265,18 @@ impl Agent {
             retry_after: e.retry_after(),
         })?;
         let interval = self.interval;
+        // A path's read denial in force is its every read's, taken as it is
+        // rather than asked again: in this round, after one a transient
+        // failure cut short, or kept by a reload.
+        let mut denied = read_denials(
+            self.outputs.iter().flat_map(|o| &o.reads),
+            &self.denied,
+            now,
+        );
         for output in &mut self.outputs {
             let listed = list(&mut client, output, now, round).await?;
-            // A read's `PERMISSION_DENIED` still in force on one read of a
-            // path (its latest version, a pinned one) is its other reads'
-            // too, taken as it is rather than asked again, in this round or
-            // after one a transient failure cut short: a path costs one
-            // denial of the identity's budget however many ways it's read.
-            let mut denied: HashMap<SecretPath, Refused> = HashMap::new();
-            for read in &output.reads {
-                if let Some(refused) = read
-                    .refused
-                    .filter(|r| r.read && r.kind == Revoked::PermissionDenied && now < r.next_try)
-                {
-                    denied
-                        .entry(read.path.clone())
-                        .and_modify(|held| {
-                            if refused.next_try > held.next_try {
-                                *held = refused;
-                            }
-                        })
-                        .or_insert(refused);
-                }
-            }
             for read in &mut output.reads {
                 if !read.due(now) {
-                    continue;
-                }
-                if let Some(refused) = denied.get(&read.path) {
-                    take_refusal(read, *refused);
                     continue;
                 }
                 let version = match (read.version, read.detect) {
@@ -1279,6 +1310,13 @@ impl Agent {
                         }
                     },
                 };
+                // About to ask: not while the path's read denial is in force.
+                // After a listing's own outcome, so a listing denied keeps
+                // its own backoff.
+                if let Some(refused) = denied.get(&read.path) {
+                    take_refusal(read, *refused);
+                    continue;
+                }
                 round.calls += 1;
                 let reply = answer(
                     client
