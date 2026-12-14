@@ -206,6 +206,10 @@ struct State {
     listings: HashMap<(String, SecretPath), Cached<Listing>>,
     watches: HashMap<String, IdentityWatch>,
     next_generation: u64,
+    /// Changes and resyncs heard by every stream, ever: never goes back,
+    /// whatever streams end or are removed, so a pinned read can tell
+    /// whether any was heard during its call.
+    heard_ever: u64,
     /// By identity, path (a listing's: its prefix) and kind: a read
     /// refused and a listing of the same path refused are two refusals,
     /// each with its own backoff, and so are a pinned version's (it may be
@@ -911,10 +915,9 @@ impl Provider {
         Ok(client)
     }
 
-    /// `identity`'s watch as it is (its generation and changes heard), if
-    /// it has one, ready or not.
-    fn watch_state(&self, identity: &str) -> Option<(u64, u64)> {
-        watch_state(&self.state(), identity)
+    /// Every stream's history: the streams opened, the changes heard.
+    fn watch_history(&self) -> (u64, u64) {
+        watch_history(&self.state())
     }
 
     /// The identity's watch generation and changes heard, if it's ready and
@@ -1250,10 +1253,10 @@ impl Provider {
         }
         // A latest read is vouched for by the watch if it heard nothing
         // during the call. A pinned one never is, but isn't kept at all if
-        // the identity's watch, ready or not, opened, changed or heard
-        // anything during the call (a delete the reply predates).
+        // a stream opened or heard anything during the call (a delete the
+        // reply predates), even one removed since.
         let watched = self.watch_mark(identity, path);
-        let before = self.watch_state(identity);
+        let before = self.watch_history();
         let reply = answer(
             client
                 .get_secret(pb::GetSecretRequest {
@@ -1301,7 +1304,7 @@ impl Provider {
                     }
                     Some(version)
                         if !self.config.share_reads.is_zero()
-                            && watch_state(&state, identity) == before =>
+                            && watch_history(&state) == before =>
                     {
                         state.pinned.insert(
                             (identity.to_owned(), path.clone(), version),
@@ -1429,12 +1432,10 @@ fn fresh<T>(
         })
 }
 
-/// `identity`'s watch's generation and changes heard, if it has one.
-fn watch_state(state: &State, identity: &str) -> Option<(u64, u64)> {
-    state
-        .watches
-        .get(identity)
-        .map(|watch| (watch.generation, watch.heard))
+/// Every stream's history: the streams opened and the changes heard,
+/// both only ever rising (a stream removed takes nothing of it away).
+fn watch_history(state: &State) -> (u64, u64) {
+    (state.next_generation, state.heard_ever)
 }
 
 /// What a call's result may be cached under: the watch's generation, if
@@ -1634,6 +1635,7 @@ async fn watch_stream(
                                             && (path == *prefix || path.is_under(prefix)))
                                     });
                                 }
+                                state.heard_ever += 1;
                                 if let Some(watch) = state.watches.get_mut(&identity) {
                                     watch.heard += 1;
                                 }
@@ -1643,6 +1645,7 @@ async fn watch_stream(
                                 state.reads.retain(|(who, _), _| who != &identity);
                                 state.pinned.retain(|(who, _, _), _| who != &identity);
                                 state.listings.retain(|(who, _), _| who != &identity);
+                                state.heard_ever += 1;
                                 if let Some(watch) = state.watches.get_mut(&identity) {
                                     watch.heard += 1;
                                 }
