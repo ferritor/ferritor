@@ -856,8 +856,8 @@ impl Agent {
             }
             reloaded.reconnected = true;
         }
-        // Kept until a read of the path holds it: one of the same kind (a
-        // read's, a listing's) lasting at least as long.
+        // Kept until a read of the path holds it: another `PERMISSION_DENIED`
+        // of the same kind (a read's, a listing's) lasting at least as long.
         denied.retain(|(path, refused)| {
             !self
                 .outputs
@@ -865,7 +865,11 @@ impl Agent {
                 .flat_map(|o| &o.reads)
                 .filter(|r| &r.path == path)
                 .filter_map(|r| r.refused)
-                .any(|held| held.read == refused.read && held.next_try >= refused.next_try)
+                .any(|held| {
+                    held.kind == Revoked::PermissionDenied
+                        && held.read == refused.read
+                        && held.next_try >= refused.next_try
+                })
         });
         self.denied = denied;
         if config.interval != self.interval {
@@ -1133,15 +1137,17 @@ impl Agent {
     }
 
     /// What a watch stream should cover: every secret that can change (not
-    /// pinned) and isn't refused for good right now (a watch needs read on
-    /// every path it names, so one refused path would refuse the stream).
-    /// Sorted, so a change of the set is a change of the list.
-    pub fn watch_paths(&self) -> Vec<String> {
-        let mut paths: Vec<String> = self
-            .outputs
-            .iter()
-            .flat_map(|o| &o.reads)
+    /// pinned) and isn't refused for good right now, nor its path's read
+    /// denied at `now` (`read_denials`, a pinned read's or one a reload kept
+    /// included): a watch needs read on every path it names, so one refused
+    /// path would refuse the stream. Sorted, so a change of the set is a
+    /// change of the list.
+    pub fn watch_paths(&self, now: Instant) -> Vec<String> {
+        let reads = || self.outputs.iter().flat_map(|o| &o.reads);
+        let denied = read_denials(reads(), &self.denied, now);
+        let mut paths: Vec<String> = reads()
             .filter(|r| r.version.is_none() && r.refused.is_none())
+            .filter(|r| !denied.contains_key(&r.path))
             .map(|r| r.path.as_str().to_owned())
             .collect();
         paths.sort();
