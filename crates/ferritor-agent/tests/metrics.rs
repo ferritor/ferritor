@@ -144,6 +144,8 @@ async fn a_scrape_holds_every_documented_metric_and_no_name() {
     agent_metrics.config_reloads_known();
     agent_metrics.config_reload(true);
     metrics::provider().watch_event("ready");
+    metrics::provider().config_reloads_known();
+    metrics::provider().config_reload(true);
 
     let (status, body) = get(addr, "127.0.0.1").await.unwrap();
     assert_eq!(status, 200, "{body}");
@@ -177,6 +179,8 @@ async fn a_scrape_holds_every_documented_metric_and_no_name() {
         "ferritor_csi_identities 1",
         "ferritor_csi_volumes 2",
         "ferritor_csi_watch_streams 0",
+        "ferritor_csi_config_reloads_total{result=\"ok\"} 1",
+        "ferritor_csi_config_reloads_total{result=\"failed\"} 0",
     ] {
         assert!(body.lines().any(|l| l == line), "no {line:?} in:\n{body}");
     }

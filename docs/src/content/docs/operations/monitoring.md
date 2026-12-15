@@ -235,13 +235,16 @@ nobody renews).
 | `ferritor.csi.from_memory` | `ferritor_csi_from_memory_total` | counter | `kind` (read: shared, vouched for by a watch, or the volume's own value at the version its listing shows; listing: shared, or vouched for by a watch; refusal: remembered, backing off): answered without the server |
 | `ferritor.csi.exchanges` | `ferritor_csi_exchanges_total` | counter | `result` (issued, refused, failed): pods' tokens, renewals included |
 | `ferritor.csi.watch.events` | `ferritor_csi_watch_events_total` | counter | `event` (ready, changed, resync, ended, failed) |
+| `ferritor.csi.config.reloads` | `ferritor_csi_config_reloads_total` | counter | `result` (ok; failed: the new config didn't load, the running one kept): its file changed, or SIGHUP |
 | `ferritor.csi.identities` | `ferritor_csi_identities` | gauge | identities with a certificate on this node |
 | `ferritor.csi.volumes` | `ferritor_csi_volumes` | gauge | volumes remembered |
 | `ferritor.csi.watch.streams` | `ferritor_csi_watch_streams` | gauge | identities' watch streams open and ready |
 
 Worth an alert: `ferritor_csi_mounts_total{result="failed"}` rising (pods
-waiting on a server they can't reach, or a sealed one), and
-`{result="refused"}` after a policy change.
+waiting on a server they can't reach, or a sealed one),
+`{result="refused"}` after a policy change, and a failed reload
+(`increase(ferritor_csi_config_reloads_total{result="failed"}[1h]) > 0`:
+an edit that isn't in force, the log says why).
 
 ## Scraping in Kubernetes
 
@@ -262,6 +265,11 @@ exporter = "prometheus"
 listen_addr = "0.0.0.0:9465"   # the provider's: 9466
 tls = false
 ```
+
+The provider takes these in its environment too, over its file's
+(`FERRITOR_CSI_PROVIDER_METRICS_EXPORTER`, `_LISTEN_ADDR`, `_TLS`): set
+there, in the DaemonSet, a change rolls the providers rather than waiting
+for a restart ([CSI](/guides/csi#running-it)).
 
 ```yaml
 # The agent's container (a sidecar), or the provider's DaemonSet:

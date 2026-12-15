@@ -34,12 +34,63 @@ pub(crate) struct RawMetrics {
     tls: Option<bool>,
 }
 
-#[derive(Clone, Copy, Debug, Deserialize)]
+/// `exporter`: how the metrics leave the process.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
-enum Exporter {
+pub enum Exporter {
     Otlp,
     Prometheus,
     None,
+}
+
+impl std::str::FromStr for Exporter {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "otlp" => Ok(Self::Otlp),
+            "prometheus" => Ok(Self::Prometheus),
+            "none" => Ok(Self::None),
+            other => Err(format!("{other:?}: otlp, prometheus or none")),
+        }
+    }
+}
+
+/// `[metrics]`'s settings given another way (the CSI provider's command
+/// line or environment), each over the file's own.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MetricsOverrides {
+    pub exporter: Option<Exporter>,
+    pub listen_addr: Option<SocketAddr>,
+    pub tls: Option<bool>,
+}
+
+impl MetricsOverrides {
+    /// `raw` with every setting given here in its place, and the names of
+    /// the file's own settings that gives way over (for the log).
+    pub(crate) fn over(&self, raw: Option<RawMetrics>) -> (Option<RawMetrics>, Vec<&'static str>) {
+        if *self == Self::default() {
+            return (raw, Vec::new());
+        }
+        let mut raw = raw.unwrap_or_default();
+        let mut ignored = Vec::new();
+        if let Some(exporter) = self.exporter
+            && raw.exporter.replace(exporter).is_some()
+        {
+            ignored.push("metrics.exporter");
+        }
+        if let Some(addr) = self.listen_addr
+            && raw.listen_addr.replace(addr).is_some()
+        {
+            ignored.push("metrics.listen_addr");
+        }
+        if let Some(tls) = self.tls
+            && raw.tls.replace(tls).is_some()
+        {
+            ignored.push("metrics.tls");
+        }
+        (Some(raw), ignored)
+    }
 }
 
 /// `[metrics]`, checked: the exporter (as the server chooses one), and for
@@ -434,6 +485,7 @@ pub struct ProviderMetrics {
     from_memory: Counter<u64>,
     exchanges: Counter<u64>,
     watch_events: Counter<u64>,
+    config_reloads: Counter<u64>,
 }
 
 #[cfg(unix)]
@@ -495,6 +547,13 @@ impl ProviderMetrics {
                     "What the identities' watch streams did: ready, changed, resync, ended, failed",
                 )
                 .build(),
+            config_reloads: meter
+                .u64_counter("ferritor.csi.config.reloads")
+                .with_description(
+                    "Reloads of the config (its file changed, or SIGHUP), by result (ok, failed: \
+                     the running config kept)",
+                )
+                .build(),
         }
     }
 
@@ -524,6 +583,22 @@ impl ProviderMetrics {
 
     pub fn watch_event(&self, event: &'static str) {
         self.watch_events.add(1, &[KeyValue::new("event", event)]);
+    }
+
+    /// Both results' series at 0 (at startup): a series that appears only
+    /// at the first failure wouldn't show it as an increase.
+    pub fn config_reloads_known(&self) {
+        for result in ["ok", "failed"] {
+            self.config_reloads
+                .add(0, &[KeyValue::new("result", result)]);
+        }
+    }
+
+    pub fn config_reload(&self, ok: bool) {
+        self.config_reloads.add(
+            1,
+            &[KeyValue::new("result", if ok { "ok" } else { "failed" })],
+        );
     }
 }
 

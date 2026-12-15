@@ -9,7 +9,7 @@ use std::time::Duration;
 use serde::Deserialize;
 
 use crate::config::ConfigError;
-use crate::metrics::{MetricsConfig, RawMetrics};
+use crate::metrics::{MetricsConfig, MetricsOverrides, RawMetrics};
 
 /// Where the driver looks for providers' sockets: its chart's main
 /// directory (it also looks in `/etc/kubernetes/secrets-store-csi-providers`).
@@ -86,17 +86,50 @@ fn socket_name_ok(socket: &Path) -> bool {
         })
 }
 
+/// The settings the provider sets up once, at startup, given on its
+/// command line or in its environment: each over the file's own, at every
+/// load and reload, so a pod's spec holds what takes a restart and its
+/// ConfigMap what reloads.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Overrides {
+    pub socket: Option<PathBuf>,
+    pub metrics: MetricsOverrides,
+}
+
 impl ProviderConfig {
     pub fn load(path: &Path) -> Result<Self, ConfigError> {
+        Self::load_with(path, &Overrides::default())
+    }
+
+    pub fn load_with(path: &Path, overrides: &Overrides) -> Result<Self, ConfigError> {
         let text = std::fs::read_to_string(path).map_err(|source| ConfigError::Read {
             path: path.to_owned(),
             source,
         })?;
-        Self::parse(&text)
+        Self::parse_with(&text, overrides)
     }
 
     pub fn parse(text: &str) -> Result<Self, ConfigError> {
-        let raw: Raw = toml::from_str(text).map_err(ConfigError::Parse)?;
+        Self::parse_with(text, &Overrides::default())
+    }
+
+    /// `text` with `overrides` in place of the file's own settings; one the
+    /// file sets too is logged as ignored.
+    pub fn parse_with(text: &str, overrides: &Overrides) -> Result<Self, ConfigError> {
+        let mut raw: Raw = toml::from_str(text).map_err(ConfigError::Parse)?;
+        let (metrics, mut ignored) = overrides.metrics.over(raw.metrics.take());
+        raw.metrics = metrics;
+        if let Some(socket) = &overrides.socket
+            && raw.socket.replace(socket.clone()).is_some()
+        {
+            ignored.push("socket");
+        }
+        for key in ignored {
+            tracing::info!(
+                key,
+                "set on the command line or in the environment: the config file's value is ignored"
+            );
+        }
         for (key, addr) in [("server", &raw.server), ("exchange", &raw.exchange)] {
             if !addr.starts_with("https://") {
                 return Err(invalid(format!("{key} {addr:?}: an https:// address")));
@@ -206,5 +239,58 @@ mod tests {
             "http://ferritor.internal:7070",
         );
         assert!(ProviderConfig::parse(&plain).is_err());
+    }
+
+    #[test]
+    fn the_command_line_wins_over_the_file_setting_by_setting() {
+        use crate::metrics::Exporter;
+        let file = format!(
+            "{MINIMAL}\nsocket = \"/run/x/file.sock\"\n[metrics]\nexporter = \"prometheus\"\n\
+             listen_addr = \"127.0.0.1:9000\"\n"
+        );
+        let overrides = Overrides {
+            socket: Some("/run/x/flag.sock".into()),
+            metrics: MetricsOverrides {
+                listen_addr: Some("0.0.0.0:9466".parse().unwrap()),
+                tls: Some(false),
+                ..MetricsOverrides::default()
+            },
+        };
+        let config = ProviderConfig::parse_with(&file, &overrides).unwrap();
+        assert_eq!(config.socket, Path::new("/run/x/flag.sock"));
+        // The exporter isn't on the command line: the file's.
+        assert_eq!(
+            config.metrics.exporter,
+            ferritor_metrics::Chosen::Prometheus
+        );
+        assert_eq!(
+            config.metrics.listen_addr,
+            Some("0.0.0.0:9466".parse().unwrap())
+        );
+
+        // Without the file setting anything, and checked as the file is.
+        let only = Overrides {
+            metrics: MetricsOverrides {
+                exporter: Some(Exporter::None),
+                ..MetricsOverrides::default()
+            },
+            ..Overrides::default()
+        };
+        let config = ProviderConfig::parse_with(MINIMAL, &only).unwrap();
+        assert_eq!(config.metrics.exporter, ferritor_metrics::Chosen::Off);
+        let bad = Overrides {
+            socket: Some("relative.sock".into()),
+            ..Overrides::default()
+        };
+        assert!(ProviderConfig::parse_with(MINIMAL, &bad).is_err());
+        let off_loopback = Overrides {
+            metrics: MetricsOverrides {
+                exporter: Some(Exporter::Prometheus),
+                listen_addr: Some("0.0.0.0:9466".parse().unwrap()),
+                ..MetricsOverrides::default()
+            },
+            ..Overrides::default()
+        };
+        assert!(ProviderConfig::parse_with(MINIMAL, &off_loopback).is_err());
     }
 }

@@ -13,9 +13,13 @@ What it deploys, each part switchable:
   guide's security context, TCP probes) with the audit log's sidecar, and
   its Service (the API, the token exchange, optionally the metrics port).
 - `csiProvider` (`csiProvider.enabled`): the provider's DaemonSet and its
-  ConfigMap (`config.toml` and the server's CA), rolled when that changes.
-  With `csiProvider.existingConfigMap` the ConfigMap is yours and the chart
-  doesn't see it change: restart the providers after an edit (`kubectl -n
+  ConfigMap (`config.toml` and the server's CA), or one of your own
+  (`csiProvider.existingConfigMap`). An edit to either is reloaded in
+  place, never a restart, which would forget the refusals the providers
+  remember. What the provider sets up once, the socket and the metrics,
+  goes in `csiProvider.socket` and `csiProvider.metrics` instead: the pod's
+  environment, so a change rolls the DaemonSet. Set in `config.toml`
+  (`extraConfig`, or your ConfigMap) they take a restart (`kubectl -n
   ferritor-system rollout restart ds/ferritor-csi-provider`).
 
 What it leaves to you, as the guide does: the databases, the certificates
