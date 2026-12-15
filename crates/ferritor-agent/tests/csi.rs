@@ -1725,3 +1725,41 @@ async fn a_reload_to_another_server_reads_a_listed_version_again() {
     assert_eq!(env.decisions(API, "read"), reads + 1, "read again");
     env.destroy().await.unwrap();
 }
+
+/// A value kept through a refusal keeps the server it came from: once the
+/// refusal ends, a listing on the new server showing its version number
+/// doesn't spare reading it.
+#[tokio::test]
+async fn a_value_kept_through_a_refusal_keeps_its_server() {
+    let env = Env::new().await.unwrap();
+    env.grants.allow(API, Action::Read, "billing/api");
+    env.grants.allow(API, Action::List, "billing/api");
+    env.put("billing/api/db-password", "foo").await.unwrap();
+    let token = env.token("billing", "api").unwrap();
+    let request = env
+        .request("api-1", &token, &[("prefix", "billing/api")])
+        .unwrap();
+    let t0 = Instant::now();
+    env.provider.mount_at(&request, t0).await.unwrap();
+
+    let mut config = env.config.clone();
+    let ca = env.dir.join("ca-again.pem");
+    std::fs::copy(&config.ca, &ca).unwrap();
+    config.ca = ca;
+    assert!(env.provider.reload(config).reconnected);
+    // The new server lists it, but refuses its read: kept (onRevoked keep).
+    env.grants.revoke(API, Action::Read, "billing/api");
+    let refused_at = t0 + Duration::from_secs(1);
+    let mounted = env.provider.mount_at(&request, refused_at).await.unwrap();
+    assert_eq!(files(&mounted)[0].1, "foo");
+
+    // The refusal over, the listing shows the same version number: still
+    // another server's value, so it's read.
+    env.grants.allow(API, Action::Read, "billing/api");
+    let reads = env.decisions(API, "read");
+    let after = refused_at + env.config.refusal_backoff + Duration::from_secs(1);
+    let mounted = env.provider.mount_at(&request, after).await.unwrap();
+    assert_eq!(files(&mounted)[0].1, "foo");
+    assert_eq!(env.decisions(API, "read"), reads + 1, "read again");
+    env.destroy().await.unwrap();
+}

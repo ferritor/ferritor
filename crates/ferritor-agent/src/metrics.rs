@@ -67,7 +67,9 @@ pub struct MetricsOverrides {
 
 impl MetricsOverrides {
     /// `raw` with every setting given here in its place, and the names of
-    /// the file's own settings that gives way over (for the log).
+    /// the file's own settings that gives way over (for the log). The CSI
+    /// provider's alone, which is Unix only.
+    #[cfg(unix)]
     pub(crate) fn over(&self, raw: Option<RawMetrics>) -> (Option<RawMetrics>, Vec<&'static str>) {
         if *self == Self::default() {
             return (raw, Vec::new());

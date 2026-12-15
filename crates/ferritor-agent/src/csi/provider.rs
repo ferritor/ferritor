@@ -121,9 +121,10 @@ struct VolumeState {
     /// Its templates' files, by file name.
     rendered: BTreeMap<String, Rendered>,
     seen: Instant,
-    /// The server settings its values came under: a version a listing on
-    /// another server shows says nothing of these values.
-    servers: u64,
+    /// The server settings each file's value came under (`State::servers`):
+    /// a version a listing on another server shows says nothing of it, and
+    /// a value kept through a refusal keeps where it came from.
+    origin: BTreeMap<SecretPath, u64>,
 }
 
 /// A template rendered: its object version (a hash of the template and its
@@ -138,6 +139,8 @@ struct Rendered {
 #[derive(Default)]
 struct VolumeFiles {
     files: BTreeMap<SecretPath, (String, Read)>,
+    /// The server settings each of `files` came under.
+    origin: BTreeMap<SecretPath, u64>,
     inputs: BTreeMap<Input, Read>,
     rendered: BTreeMap<String, Rendered>,
 }
@@ -500,8 +503,23 @@ impl Provider {
         expires: Option<OffsetDateTime>,
         now: Instant,
     ) -> Result<proto::MountResponse, Failed> {
-        let identity = self.identity(volume, expires, now).await?;
-        let mut session = self.client(&identity, volume).await?;
+        // The identity and the client from the same server settings: a
+        // reload in between may have given the token to another identity
+        // (whose client this would be), so the token is looked at again.
+        let mut again = false;
+        let (identity, mut session) = loop {
+            let (identity, resolved) = self.identity(volume, expires, now).await?;
+            let session = self.client(&identity, volume).await?;
+            if session.servers == resolved {
+                break (identity, session);
+            }
+            if again {
+                return Err(Failed::Transient(
+                    "the server settings changed during the mount".to_owned(),
+                ));
+            }
+            again = true;
+        };
         let mounted = self.read_volume(&identity, volume, &mut session, now).await;
         // After the reads, so what they found refused is left out: a watch
         // needs every permission it names, and asking for one more than
@@ -525,18 +543,16 @@ impl Provider {
     ) -> Result<proto::MountResponse, Failed> {
         // Kept only for the identity that was given them: a token that maps
         // elsewhere now starts the volume afresh.
-        let (kept_volume, same_server) = self
+        let kept_volume = self
             .state()
             .volumes
             .get(&volume.target)
             .filter(|v| v.identity == identity)
-            .map(|v| {
-                let files = VolumeFiles {
-                    files: v.delivered.clone(),
-                    inputs: v.inputs.clone(),
-                    rendered: v.rendered.clone(),
-                };
-                (files, v.servers == session.servers)
+            .map(|v| VolumeFiles {
+                files: v.delivered.clone(),
+                origin: v.origin.clone(),
+                inputs: v.inputs.clone(),
+                rendered: v.rendered.clone(),
             })
             .unwrap_or_default();
         let kept = &kept_volume.files;
@@ -611,12 +627,16 @@ impl Provider {
             }
         };
         let mut files = BTreeMap::new();
+        let mut origin = BTreeMap::new();
         for (path, file, listed) in wanted {
             let kept_here = kept.get(&path).map(|(_, read)| read.clone());
+            let kept_from = kept_volume.origin.get(&path).copied();
             let outcome = match (listed, &kept_here) {
                 // Listed at the version this volume already has, from the
                 // same server (another's version number says nothing of it).
-                (Some(version), Some(read)) if same_server && read.version == version => {
+                (Some(version), Some(read))
+                    if kept_from == Some(session.servers) && read.version == version =>
+                {
                     metrics::provider().answered_from_memory("read");
                     Outcome::Read(read.clone())
                 }
@@ -627,6 +647,7 @@ impl Provider {
             };
             match outcome {
                 Outcome::Read(read) => {
+                    origin.insert(path.clone(), session.servers);
                     files.insert(path, (file, read));
                 }
                 Outcome::Refused(kind, message) => match (volume.on_revoked, kept_here) {
@@ -634,6 +655,11 @@ impl Provider {
                         // e2e/cluster.sh's onRevoked check looks for this line's
                         // text: reword both together.
                         tracing::warn!(pod = volume.pod, path = %path, refused = ?kind, "refused; keeping the value delivered");
+                        // Where it came from, not this server: a refusal
+                        // says nothing of the value.
+                        if let Some(from) = kept_from {
+                            origin.insert(path.clone(), from);
+                        }
                         files.insert(path, (file, read));
                     }
                     // A first mount can't be complete without it: the pod
@@ -659,6 +685,7 @@ impl Provider {
         }
         let files = VolumeFiles {
             files,
+            origin,
             inputs,
             rendered,
         };
@@ -863,7 +890,7 @@ impl Provider {
                     inputs: files.inputs,
                     rendered: files.rendered,
                     seen: now,
-                    servers,
+                    origin: files.origin,
                 },
             );
         }
@@ -873,13 +900,14 @@ impl Provider {
     /// The identity `volume`'s token maps to: from memory if this token
     /// exchanged before, else by exchanging it (which also gives that
     /// identity a certificate). A refused token is remembered, with
-    /// backoff.
+    /// backoff. With the server settings' count it was found under: another
+    /// server may map the token elsewhere.
     async fn identity(
         &self,
         volume: &Volume,
         expires: Option<OffsetDateTime>,
         now: Instant,
-    ) -> Result<String, Failed> {
+    ) -> Result<(String, u64), Failed> {
         let key = hash(&volume.token);
         let lock = Arc::clone(
             self.exchanging
@@ -911,12 +939,12 @@ impl Provider {
         key: TokenHash,
         expires: Option<OffsetDateTime>,
         now: Instant,
-    ) -> Result<String, Failed> {
+    ) -> Result<(String, u64), Failed> {
         let previous = {
             let state = self.state();
             match state.tokens.get(&key) {
                 Some(TokenEntry::Mapped { identity, until }) if SystemTime::now() < *until => {
-                    return Ok(identity.clone());
+                    return Ok((identity.clone(), state.servers));
                 }
                 Some(TokenEntry::Refused(refused)) if now < refused.next_try => {
                     metrics::provider().answered_from_memory("refusal");
@@ -950,7 +978,7 @@ impl Provider {
                     },
                 );
                 adopt(&mut state, issued);
-                Ok(identity)
+                Ok((identity, servers))
             }
             Err(e) => {
                 let refused = token_refused(&e);
