@@ -247,7 +247,9 @@ The [agent's rules](/guides/agent#failures), adapted to the driver:
   per path: one asks the server, the others answer from what it found.
 - **A provider restart** forgets the kept values, the remembered refusals
   and the certificates; the volumes stay as written (they're in the pods'
-  tmpfs), and the next refresh reads everything again. The driver never
+  tmpfs), and the next refresh reads everything again. A config reload
+  doesn't ([Running it](#running-it)), so change the config in place
+  rather than restarting the providers. The driver never
   says a volume is gone, so the provider forgets one not refreshed for
   `forget_volumes_after_secs` (an hour), its values with it.
 
@@ -288,14 +290,14 @@ volumes:
 server = "https://ferritor.internal:7070"
 ca = "/etc/ferritor-csi-provider/ca.pem"              # verifies the server and its exchange
 exchange = "https://ferritor.internal:7071"           # [identity] listen_addr
-# socket = "/var/run/secrets-store-csi-providers/ferritor.sock"
+# socket = "/var/run/secrets-store-csi-providers/ferritor.sock"  # better in the DaemonSet (below)
 # audience = "ferritor"                               # the CSIDriver's token request
 # share_reads_secs = 30                            # 0: every pod reads for itself; at most 600
 # refusal_backoff_secs = 120                       # 5 to 86400
 # forget_volumes_after_secs = 3600                 # at least 600
 # max_volume_bytes = 4128768                       # 1024 to 67108864
 # watch = true                                    # a watch stream per identity (Refreshing)
-# [metrics]                                       # (Metrics, below)
+# [metrics]                                       # (Metrics, below); better in the DaemonSet
 # exporter = "prometheus"                         # otlp, prometheus or none
 # listen_addr = "127.0.0.1:9466"
 # tls = false                                     # required off loopback: plaintext
@@ -319,6 +321,11 @@ spec:
         - name: provider
           image: registry.example/ferritor-csi-provider
           args: ["--config", "/etc/ferritor-csi-provider/config.toml"]
+          # What it sets up once, over config.toml's (Changing the config):
+          # env:
+          #   - {name: FERRITOR_CSI_PROVIDER_METRICS_EXPORTER, value: prometheus}
+          #   - {name: FERRITOR_CSI_PROVIDER_METRICS_LISTEN_ADDR, value: "0.0.0.0:9466"}
+          #   - {name: FERRITOR_CSI_PROVIDER_METRICS_TLS, value: "false"}
           securityContext:
             runAsUser: 0                      # the driver's socket directory is root's
             allowPrivilegeEscalation: false
@@ -335,6 +342,31 @@ spec:
         - name: config
           configMap: {name: ferritor-csi-provider}
 ```
+
+**Changing the config** takes no restart: the provider looks at its file
+every 5 seconds (a ConfigMap's edit reaches the mounted file within about a
+minute, with no signal) and reloads at SIGHUP too. A config that doesn't
+load is logged and counted (`ferritor_csi_config_reloads_total`), the
+running one kept until the next change. A reload keeps the remembered
+refusals (never a backoff reset, which would spend the identities' denial
+budgets) and the volumes' kept values. A new `server`, `exchange` or `ca`
+drops what came from the old server: the pods' tokens are exchanged again,
+every read asked again (a volume's kept value too, even at a version its
+listing shows), the watch streams opened again at the next mounts;
+`watch = false` closes the streams. The other settings apply from the next
+mount. Only the socket and the metrics are set up once, at startup, so
+give them in the DaemonSet rather than the ConfigMap: as flags or in the
+environment (`--socket` or `FERRITOR_CSI_PROVIDER_SOCKET`,
+`--metrics-exporter`, `--metrics-listen-addr`, `--metrics-tls`, or
+`FERRITOR_CSI_PROVIDER_METRICS_EXPORTER`, `_LISTEN_ADDR`, `_TLS`). There a
+change is the pod's spec, which rolls the DaemonSet, and each wins over
+the file's own setting (a flag over its variable), the file's logged as
+ignored. Set in the file, they still work, but a change there takes a
+restart (logged; the rest of the config is applied). The CA file is looked at with the config: its
+content changed (a ConfigMap's `ca.pem`), the provider drops its
+connections and what came through them as for a new `ca`, so none outlives
+a CA no longer trusted; one it can't read is warned of and changes
+nothing.
 
 Logs go to stderr (`FERRITOR_CSI_PROVIDER_LOG`, an `EnvFilter`, default
 `info`): pods, identities, paths and refusals, never a token or a value.
@@ -443,8 +475,9 @@ Secret if it's still there.
 
 ## Metrics
 
-`[metrics]` in the provider's config chooses how its metrics leave it, as
-the server's do: OTLP, Prometheus (plaintext, `127.0.0.1:9466` by default)
+`[metrics]` in the provider's config, or better its flags or variables
+([Running it](#running-it)), chooses how its metrics leave it, as the
+server's do: OTLP, Prometheus (plaintext, `127.0.0.1:9466` by default)
 or none. Its instruments (mounts, calls, answers from memory, identities,
 volumes), what to alert on, a `PodMonitor` and a Grafana dashboard:
 [monitoring](/operations/monitoring#the-csi-provider).

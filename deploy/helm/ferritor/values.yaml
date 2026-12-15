@@ -56,8 +56,17 @@ csiProvider:
   exchange: ""
   ca: ""
   # More config.toml lines, as written (refusal_backoff_secs, watch, …).
+  # The provider reloads them in place when the ConfigMap changes.
   extraConfig: ""
   existingConfigMap: ""
+  # What the provider sets up once, at startup: given in its environment,
+  # over the config file's own, so a change rolls the DaemonSet. Empty
+  # (null for tls): the config file's, or the default.
+  socket: ""            # the driver's socket, <dir>/<name>.sock
+  metrics:
+    exporter: ""        # otlp, prometheus or none
+    listenAddr: ""      # prometheus: 127.0.0.1:9466 by default
+    tls: null           # false: plaintext off loopback
   resources: {}
   nodeSelector: {}
   tolerations: []

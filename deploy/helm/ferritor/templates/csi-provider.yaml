@@ -42,10 +42,6 @@ spec:
       labels:
         app.kubernetes.io/instance: {{ .Release.Name | quote }}
         app.kubernetes.io/name: ferritor-csi-provider
-      annotations:
-        # A changed config restarts the providers (they read it at startup).
-        # Of what the chart renders: a ConfigMap of your own isn't seen.
-        checksum/config: {{ printf "%s\n%s" $p.ca $config | sha256sum }}
     spec:
       automountServiceAccountToken: false   # it reads with the pods' identities, never its own
       containers:
@@ -53,6 +49,17 @@ spec:
           image: {{ include "ferritor.image" (dict "image" $p.image "name" "csiProvider") }}
           imagePullPolicy: {{ $p.image.pullPolicy }}
           args: ["--config", "/etc/ferritor-csi-provider/config.toml"]
+          {{- /* What the provider sets up once: in the pod's spec, so a change
+          rolls the providers; the ConfigMap's edits are reloaded in place. */}}
+          {{- $env := list }}
+          {{- with $p.socket }}{{ $env = append $env (dict "name" "FERRITOR_CSI_PROVIDER_SOCKET" "value" .) }}{{ end }}
+          {{- with $p.metrics.exporter }}{{ $env = append $env (dict "name" "FERRITOR_CSI_PROVIDER_METRICS_EXPORTER" "value" .) }}{{ end }}
+          {{- with $p.metrics.listenAddr }}{{ $env = append $env (dict "name" "FERRITOR_CSI_PROVIDER_METRICS_LISTEN_ADDR" "value" .) }}{{ end }}
+          {{- if not (kindIs "invalid" $p.metrics.tls) }}{{ $env = append $env (dict "name" "FERRITOR_CSI_PROVIDER_METRICS_TLS" "value" (toString $p.metrics.tls)) }}{{ end }}
+          {{- with $env }}
+          env:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
           securityContext:
             runAsUser: 0                    # the driver's socket directory is root's
             allowPrivilegeEscalation: false

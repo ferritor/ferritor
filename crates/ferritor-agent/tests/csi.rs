@@ -17,7 +17,7 @@ use ferritor_agent::csi::config::ProviderConfig;
 use ferritor_agent::csi::proto::csi_driver_provider_client::CsiDriverProviderClient;
 use ferritor_agent::csi::proto::csi_driver_provider_server::CsiDriverProviderServer;
 use ferritor_agent::csi::proto::{MountRequest, MountResponse, VersionRequest};
-use ferritor_agent::csi::provider::Provider;
+use ferritor_agent::csi::provider::{Provider, Reloaded};
 use ferritor_core::crypto::ShareParams;
 use ferritor_core::labels::Labels;
 use ferritor_core::path::SecretPath;
@@ -1524,5 +1524,242 @@ async fn a_template_over_the_volume_limit_is_refused_before_rendering() {
         "{}",
         refused.message()
     );
+    env.destroy().await.unwrap();
+}
+
+/// A reload keeps what spares the identity's denial budget, a path's
+/// refusal, whatever changed; a new server (here the CA's path) drops what
+/// came from the old one: the token is exchanged again and the shared
+/// read asked again, within its window.
+#[tokio::test]
+async fn a_reload_keeps_refusals_and_drops_the_old_servers_reads() {
+    let env = Env::new().await.unwrap();
+    env.grants.allow(API, Action::Read, "billing/api");
+    env.put("billing/api/db-password", "foo").await.unwrap();
+    env.put("billing/secret/x", "no").await.unwrap();
+    let token = env.token("billing", "api").unwrap();
+    let denied = env
+        .request(
+            "api-1",
+            &token,
+            &[("objects", r#"[{"path": "billing/secret/x"}]"#)],
+        )
+        .unwrap();
+    let allowed = env
+        .request(
+            "api-1",
+            &token,
+            &[("objects", r#"[{"path": "billing/api/db-password"}]"#)],
+        )
+        .unwrap();
+    let t0 = Instant::now();
+    env.provider.mount_at(&allowed, t0).await.unwrap();
+    env.provider.mount_at(&denied, t0).await.unwrap_err();
+    let reads = env.decisions(API, "read");
+    let exchanges = env.exchanges().await;
+
+    // Only the backoff and the window changed: nothing dropped.
+    let mut config = env.config.clone();
+    config.share_reads = Duration::from_secs(60);
+    config.refusal_backoff = Duration::from_secs(30);
+    assert_eq!(env.provider.reload(config.clone()), Reloaded::default());
+    env.provider
+        .mount_at(&allowed, t0 + Duration::from_secs(1))
+        .await
+        .unwrap();
+    assert_eq!(env.decisions(API, "read"), reads, "the shared read stays");
+
+    // The same CA at another path: another server, as far as it knows.
+    let ca = env.dir.join("ca-again.pem");
+    std::fs::copy(&config.ca, &ca).unwrap();
+    config.ca = ca;
+    assert_eq!(
+        env.provider.reload(config),
+        Reloaded {
+            reconnected: true,
+            unwatched: false
+        }
+    );
+    let refused = env
+        .provider
+        .mount_at(&denied, t0 + Duration::from_secs(2))
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code(), Code::PermissionDenied);
+    assert_eq!(
+        env.decisions(API, "read"),
+        reads,
+        "the refusal answered from memory"
+    );
+    let mounted = env
+        .provider
+        .mount_at(&allowed, t0 + Duration::from_secs(3))
+        .await
+        .unwrap();
+    assert_eq!(files(&mounted)[0].1, "foo");
+    assert_eq!(env.decisions(API, "read"), reads + 1, "read again");
+    assert_eq!(env.exchanges().await, exchanges + 1, "exchanged again");
+    env.destroy().await.unwrap();
+}
+
+/// The CA file's content changed in place: what came through connections
+/// it verified is dropped as for a new `ca`, refusals kept.
+#[tokio::test]
+async fn a_changed_ca_file_drops_the_old_connections_reads() {
+    let env = Env::new().await.unwrap();
+    env.grants.allow(API, Action::Read, "billing/api");
+    env.put("billing/api/db-password", "foo").await.unwrap();
+    env.put("billing/secret/x", "no").await.unwrap();
+    let token = env.token("billing", "api").unwrap();
+    let denied = env
+        .request(
+            "api-1",
+            &token,
+            &[("objects", r#"[{"path": "billing/secret/x"}]"#)],
+        )
+        .unwrap();
+    let allowed = env
+        .request(
+            "api-1",
+            &token,
+            &[("objects", r#"[{"path": "billing/api/db-password"}]"#)],
+        )
+        .unwrap();
+    let t0 = Instant::now();
+    env.provider.mount_at(&allowed, t0).await.unwrap();
+    env.provider.mount_at(&denied, t0).await.unwrap_err();
+    let reads = env.decisions(API, "read");
+    let exchanges = env.exchanges().await;
+
+    env.provider.ca_changed();
+    let refused = env
+        .provider
+        .mount_at(&denied, t0 + Duration::from_secs(1))
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code(), Code::PermissionDenied);
+    assert_eq!(
+        env.decisions(API, "read"),
+        reads,
+        "the refusal answered from memory"
+    );
+    let mounted = env
+        .provider
+        .mount_at(&allowed, t0 + Duration::from_secs(2))
+        .await
+        .unwrap();
+    assert_eq!(files(&mounted)[0].1, "foo");
+    assert_eq!(env.decisions(API, "read"), reads + 1, "read again");
+    assert_eq!(env.exchanges().await, exchanges + 1, "exchanged again");
+    env.destroy().await.unwrap();
+}
+
+/// `watch` turned off by a reload closes the identities' streams.
+#[tokio::test]
+async fn a_reload_without_watch_closes_the_streams() {
+    let env = Env::new().await.unwrap();
+    env.grants.allow(API, Action::Read, "billing/api");
+    env.put("billing/api/db-password", "foo").await.unwrap();
+    let mut config = env.config.clone();
+    config.watch = true;
+    let provider = Provider::new(config.clone());
+    let token = env.token("billing", "api").unwrap();
+    let request = env
+        .request(
+            "api-1",
+            &token,
+            &[("objects", r#"[{"path": "billing/api/db-password"}]"#)],
+        )
+        .unwrap();
+    provider.mount_at(&request, Instant::now()).await.unwrap();
+    for _ in 0..100 {
+        if provider.watch_ready(API) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(provider.watch_ready(API));
+    config.watch = false;
+    assert_eq!(
+        provider.reload(config),
+        Reloaded {
+            reconnected: false,
+            unwatched: true
+        }
+    );
+    assert!(!provider.watch_ready(API));
+    env.destroy().await.unwrap();
+}
+
+/// After a server change a volume's values are read again even where a
+/// listing shows the version it holds: that version number is another
+/// server's, and says nothing of these values.
+#[tokio::test]
+async fn a_reload_to_another_server_reads_a_listed_version_again() {
+    let env = Env::new().await.unwrap();
+    env.grants.allow(API, Action::Read, "billing/api");
+    env.grants.allow(API, Action::List, "billing/api");
+    env.put("billing/api/db-password", "foo").await.unwrap();
+    let token = env.token("billing", "api").unwrap();
+    let request = env
+        .request("api-1", &token, &[("prefix", "billing/api")])
+        .unwrap();
+    let t0 = Instant::now();
+    env.provider.mount_at(&request, t0).await.unwrap();
+    let reads = env.decisions(API, "read");
+
+    // Past the shared window: the listing again, the read not.
+    let later = t0 + Duration::from_secs(60);
+    env.provider.mount_at(&request, later).await.unwrap();
+    assert_eq!(env.decisions(API, "read"), reads, "the volume's own value");
+
+    let mut config = env.config.clone();
+    let ca = env.dir.join("ca-again.pem");
+    std::fs::copy(&config.ca, &ca).unwrap();
+    config.ca = ca;
+    assert!(env.provider.reload(config).reconnected);
+    env.provider
+        .mount_at(&request, later + Duration::from_secs(1))
+        .await
+        .unwrap();
+    assert_eq!(env.decisions(API, "read"), reads + 1, "read again");
+    env.destroy().await.unwrap();
+}
+
+/// A value kept through a refusal keeps the server it came from: once the
+/// refusal ends, a listing on the new server showing its version number
+/// doesn't spare reading it.
+#[tokio::test]
+async fn a_value_kept_through_a_refusal_keeps_its_server() {
+    let env = Env::new().await.unwrap();
+    env.grants.allow(API, Action::Read, "billing/api");
+    env.grants.allow(API, Action::List, "billing/api");
+    env.put("billing/api/db-password", "foo").await.unwrap();
+    let token = env.token("billing", "api").unwrap();
+    let request = env
+        .request("api-1", &token, &[("prefix", "billing/api")])
+        .unwrap();
+    let t0 = Instant::now();
+    env.provider.mount_at(&request, t0).await.unwrap();
+
+    let mut config = env.config.clone();
+    let ca = env.dir.join("ca-again.pem");
+    std::fs::copy(&config.ca, &ca).unwrap();
+    config.ca = ca;
+    assert!(env.provider.reload(config).reconnected);
+    // The new server lists it, but refuses its read: kept (onRevoked keep).
+    env.grants.revoke(API, Action::Read, "billing/api");
+    let refused_at = t0 + Duration::from_secs(1);
+    let mounted = env.provider.mount_at(&request, refused_at).await.unwrap();
+    assert_eq!(files(&mounted)[0].1, "foo");
+
+    // The refusal over, the listing shows the same version number: still
+    // another server's value, so it's read.
+    env.grants.allow(API, Action::Read, "billing/api");
+    let reads = env.decisions(API, "read");
+    let after = refused_at + env.config.refusal_backoff + Duration::from_secs(1);
+    let mounted = env.provider.mount_at(&request, after).await.unwrap();
+    assert_eq!(files(&mounted)[0].1, "foo");
+    assert_eq!(env.decisions(API, "read"), reads + 1, "read again");
     env.destroy().await.unwrap();
 }

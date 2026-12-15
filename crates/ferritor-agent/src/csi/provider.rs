@@ -22,7 +22,7 @@
 //! so the tests can run backoffs without waiting.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::sync::{Arc, Mutex, PoisonError, Weak};
+use std::sync::{Arc, Mutex, PoisonError, RwLock, Weak};
 use std::time::{Duration, Instant, SystemTime};
 
 use ferritor_client::exchange::{self, ExchangeError, Issued};
@@ -50,6 +50,13 @@ const PAGE_SIZE: u32 = 1000;
 const MAX_REFUSAL_STEPS: u32 = 10;
 
 type Client = SecretsServiceClient<Transport>;
+
+/// A mount's connection, and the server settings it was made under
+/// ([`State::servers`]): what it learns is kept only while they hold.
+struct Session {
+    client: Client,
+    servers: u64,
+}
 type TokenHash = [u8; 32];
 
 /// A value as read, shared (the pods of one identity, a volume's memory)
@@ -114,6 +121,10 @@ struct VolumeState {
     /// Its templates' files, by file name.
     rendered: BTreeMap<String, Rendered>,
     seen: Instant,
+    /// The server settings each file's value came under (`State::servers`):
+    /// a version a listing on another server shows says nothing of it, and
+    /// a value kept through a refusal keeps where it came from.
+    origin: BTreeMap<SecretPath, u64>,
 }
 
 /// A template rendered: its object version (a hash of the template and its
@@ -128,6 +139,8 @@ struct Rendered {
 #[derive(Default)]
 struct VolumeFiles {
     files: BTreeMap<SecretPath, (String, Read)>,
+    /// The server settings each of `files` came under.
+    origin: BTreeMap<SecretPath, u64>,
     inputs: BTreeMap<Input, Read>,
     rendered: BTreeMap<String, Rendered>,
 }
@@ -217,6 +230,27 @@ struct State {
     /// path's, whichever version asked: kept as its `Fetch::Read` too.
     refusals: HashMap<(String, SecretPath, Fetch), Refused>,
     volumes: HashMap<String, VolumeState>,
+    /// Reloads that changed the server, its exchange or the CA: what a
+    /// call that began before one learned is never kept (it may be the old
+    /// server's).
+    servers: u64,
+}
+
+impl State {
+    /// Drops whatever came from the server as configured until now (token
+    /// mappings, certificates and their connections, shared reads and
+    /// listings, watch streams), refusals and kept values aside, and makes
+    /// a reply to a call that began before keep nothing (`servers`).
+    fn leave_the_server(&mut self) {
+        self.servers += 1;
+        self.tokens
+            .retain(|_, entry| matches!(entry, TokenEntry::Refused(_)));
+        self.identities.clear();
+        self.reads.clear();
+        self.pinned.clear();
+        self.listings.clear();
+        self.watches.clear();
+    }
 }
 
 /// Why a mount gave no files: transient (the volume stays as it is; the
@@ -245,9 +279,20 @@ impl From<Failed> for Status {
     }
 }
 
+/// What [`Provider::reload`] changed.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Reloaded {
+    /// The server, its exchange or the CA changed: what came from the old
+    /// one is dropped.
+    pub reconnected: bool,
+    /// `watch` turned off: the streams are closed.
+    pub unwatched: bool,
+}
+
 /// See the module docs.
 pub struct Provider {
-    config: ProviderConfig,
+    /// As last loaded: a reload swaps it whole ([`Provider::reload`]).
+    config: RwLock<Arc<ProviderConfig>>,
     state: Arc<Mutex<State>>,
     /// One exchange at a time per token: a pod's volumes mount together,
     /// with the same token, and must not each exchange it.
@@ -334,12 +379,78 @@ impl Provider {
     pub fn new(config: ProviderConfig) -> Self {
         let state = Arc::new(Mutex::new(State::default()));
         Self {
-            config,
+            config: RwLock::new(Arc::new(config)),
             _gauges: observe(Arc::downgrade(&state)),
             state,
             exchanging: Mutex::new(HashMap::new()),
             fetching: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Puts `config` in force (checked whole as it loaded). What the
+    /// provider holds carries over: refusals (a reload never resets a
+    /// backoff, or edits would spend identities' denial budgets) and each
+    /// volume's kept values. A changed server, exchange or CA drops what
+    /// came from the old one (token mappings, certificates and their
+    /// connections, shared reads and listings, watch streams), and so does
+    /// a reply to a call that began before; `watch` turned off closes the
+    /// streams. The socket and `[metrics]` take a restart: kept as they are,
+    /// with a warning.
+    pub fn reload(&self, mut config: ProviderConfig) -> Reloaded {
+        let mut reloaded = Reloaded::default();
+        // The state first, then the config: nothing takes the state while
+        // holding the config's lock (`config()` lets go at once).
+        let mut state = self.state();
+        let mut slot = self.config.write().unwrap_or_else(PoisonError::into_inner);
+        if config.socket != slot.socket {
+            tracing::warn!(
+                socket = %slot.socket.display(),
+                "socket changed: that takes a restart; the rest of the config is applied"
+            );
+            config.socket.clone_from(&slot.socket);
+        }
+        if config.metrics != slot.metrics {
+            tracing::warn!(
+                "[metrics] changed: that takes a restart; the rest of the config is applied"
+            );
+            config.metrics = slot.metrics.clone();
+        }
+        if config.server != slot.server || config.exchange != slot.exchange || config.ca != slot.ca
+        {
+            tracing::info!(
+                server = config.server,
+                exchange = config.exchange,
+                "the server settings changed: exchanging the pods' tokens again"
+            );
+            state.leave_the_server();
+            reloaded.reconnected = true;
+        } else if slot.watch && !config.watch {
+            state.watches.clear();
+            reloaded.unwatched = true;
+        }
+        *slot = Arc::new(config);
+        reloaded
+    }
+
+    /// The CA file's content changed, its path not: as for a changed `ca`,
+    /// what came through connections it verified is dropped, so none
+    /// outlives a CA no longer trusted (a new connection reads the file).
+    /// Refusals and the volumes' kept values carry over.
+    pub fn ca_changed(&self) {
+        tracing::info!("the CA file changed: exchanging the pods' tokens again");
+        self.state().leave_the_server();
+    }
+
+    /// The config in force and the server settings' count, together: read
+    /// under the state's lock, which a reload holds while it changes both.
+    fn settings(&self) -> (Arc<ProviderConfig>, u64) {
+        let state = self.state();
+        (self.config(), state.servers)
+    }
+
+    /// The config in force.
+    fn config(&self) -> Arc<ProviderConfig> {
+        Arc::clone(&self.config.read().unwrap_or_else(PoisonError::into_inner))
     }
 
     fn state(&self) -> std::sync::MutexGuard<'_, State> {
@@ -354,7 +465,7 @@ impl Provider {
     ) -> Result<proto::MountResponse, Status> {
         // Measured on the clock, for the metric only: nothing is decided by it.
         let started = Instant::now();
-        let (volume, expires) = match request::parse(request, &self.config.audience) {
+        let (volume, expires) = match request::parse(request, &self.config().audience) {
             Ok(parsed) => parsed,
             Err(e) => {
                 metrics::provider().mount("invalid", started.elapsed());
@@ -392,17 +503,32 @@ impl Provider {
         expires: Option<OffsetDateTime>,
         now: Instant,
     ) -> Result<proto::MountResponse, Failed> {
-        let identity = self.identity(volume, expires, now).await?;
-        let mut client = self.client(&identity, volume).await?;
-        let mounted = self.read_volume(&identity, volume, &mut client, now).await;
+        // The identity and the client from the same server settings: a
+        // reload in between may have given the token to another identity
+        // (whose client this would be), so the token is looked at again.
+        let mut again = false;
+        let (identity, mut session) = loop {
+            let (identity, resolved) = self.identity(volume, expires, now).await?;
+            let session = self.client(&identity, volume).await?;
+            if session.servers == resolved {
+                break (identity, session);
+            }
+            if again {
+                return Err(Failed::Transient(
+                    "the server settings changed during the mount".to_owned(),
+                ));
+            }
+            again = true;
+        };
+        let mounted = self.read_volume(&identity, volume, &mut session, now).await;
         // After the reads, so what they found refused is left out: a watch
         // needs every permission it names, and asking for one more than
         // the reads have would cost a denial and end the identity's stream.
         // Only for a mount that answered: a failed one may have stopped
         // before reading some of its paths (a first mount's refused input,
         // inputs over the volume's limit), whose refusals aren't known.
-        if self.config.watch && mounted.is_ok() {
-            self.keep_watching(&identity, &client, volume);
+        if mounted.is_ok() {
+            self.keep_watching(&identity, &session, volume);
         }
         mounted
     }
@@ -412,7 +538,7 @@ impl Provider {
         &self,
         identity: &str,
         volume: &Volume,
-        client: &mut Client,
+        session: &mut Session,
         now: Instant,
     ) -> Result<proto::MountResponse, Failed> {
         // Kept only for the identity that was given them: a token that maps
@@ -424,6 +550,7 @@ impl Provider {
             .filter(|v| v.identity == identity)
             .map(|v| VolumeFiles {
                 files: v.delivered.clone(),
+                origin: v.origin.clone(),
                 inputs: v.inputs.clone(),
                 rendered: v.rendered.clone(),
             })
@@ -440,7 +567,7 @@ impl Provider {
                 .map(|o| (o.path.clone(), o.file.clone(), None))
                 .collect(),
             Source::Prefix(prefix) => {
-                match self.listing(identity, prefix, client, now).await? {
+                match self.listing(identity, prefix, session, now).await? {
                     Ok(listing) => {
                         // A name the volume can't hold skips that secret,
                         // never the volume: one put under the prefix
@@ -485,7 +612,13 @@ impl Provider {
                         return match (volume.on_revoked, kept.is_empty()) {
                             (OnRevoked::Keep, false) => {
                                 tracing::warn!(pod = volume.pod, prefix = %prefix, refused = ?kind, "listing refused; keeping the files delivered");
-                                Ok(self.respond(identity, volume, kept_volume, now))
+                                Ok(self.respond(
+                                    identity,
+                                    volume,
+                                    kept_volume,
+                                    session.servers,
+                                    now,
+                                ))
                             }
                             _ => Err(Failed::Refused(message)),
                         };
@@ -494,21 +627,27 @@ impl Provider {
             }
         };
         let mut files = BTreeMap::new();
+        let mut origin = BTreeMap::new();
         for (path, file, listed) in wanted {
             let kept_here = kept.get(&path).map(|(_, read)| read.clone());
+            let kept_from = kept_volume.origin.get(&path).copied();
             let outcome = match (listed, &kept_here) {
-                // Listed at the version this volume already has.
-                (Some(version), Some(read)) if read.version == version => {
+                // Listed at the version this volume already has, from the
+                // same server (another's version number says nothing of it).
+                (Some(version), Some(read))
+                    if kept_from == Some(session.servers) && read.version == version =>
+                {
                     metrics::provider().answered_from_memory("read");
                     Outcome::Read(read.clone())
                 }
                 _ => {
-                    self.read(identity, &path, None, listed, client, now)
+                    self.read(identity, &path, None, listed, session, now)
                         .await?
                 }
             };
             match outcome {
                 Outcome::Read(read) => {
+                    origin.insert(path.clone(), session.servers);
                     files.insert(path, (file, read));
                 }
                 Outcome::Refused(kind, message) => match (volume.on_revoked, kept_here) {
@@ -516,6 +655,11 @@ impl Provider {
                         // e2e/cluster.sh's onRevoked check looks for this line's
                         // text: reword both together.
                         tracing::warn!(pod = volume.pod, path = %path, refused = ?kind, "refused; keeping the value delivered");
+                        // Where it came from, not this server: a refusal
+                        // says nothing of the value.
+                        if let Some(from) = kept_from {
+                            origin.insert(path.clone(), from);
+                        }
                         files.insert(path, (file, read));
                     }
                     // A first mount can't be complete without it: the pod
@@ -530,7 +674,7 @@ impl Provider {
             }
         }
         let (inputs, rendered) = self
-            .render_templates(identity, volume, &files, &kept_volume, first, client, now)
+            .render_templates(identity, volume, &files, &kept_volume, first, session, now)
             .await?;
         if files.is_empty() && rendered.is_empty() {
             return Err(Failed::Refused(
@@ -541,11 +685,12 @@ impl Provider {
         }
         let files = VolumeFiles {
             files,
+            origin,
             inputs,
             rendered,
         };
-        check_files(&files, self.config.max_volume_bytes)?;
-        Ok(self.respond(identity, volume, files, now))
+        check_files(&files, self.config().max_volume_bytes)?;
+        Ok(self.respond(identity, volume, files, session.servers, now))
     }
 
     /// The volume's templates, rendered from its files' values and the
@@ -564,11 +709,12 @@ impl Provider {
         files: &BTreeMap<SecretPath, (String, Read)>,
         kept: &VolumeFiles,
         first: bool,
-        client: &mut Client,
+        session: &mut Session,
         now: Instant,
     ) -> Result<(BTreeMap<Input, Read>, BTreeMap<String, Rendered>), Failed> {
         let mut inputs = BTreeMap::new();
         let mut rendered = BTreeMap::new();
+        let max_bytes = self.config().max_volume_bytes;
         if volume.templates.is_empty() {
             return Ok((inputs, rendered));
         }
@@ -593,7 +739,7 @@ impl Provider {
                 })
                 .cloned();
             match self
-                .read(identity, path, version, None, client, now)
+                .read(identity, path, version, None, session, now)
                 .await?
             {
                 Outcome::Read(read) => {
@@ -616,11 +762,11 @@ impl Provider {
             // held are over the volume's limit, so is any rendering of them.
             // Stop reading rather than hold more (a template may name many
             // versions of each path).
-            if held > self.config.max_volume_bytes {
+            if held > max_bytes {
                 return Err(Failed::Invalid(format!(
                     "the templates' inputs alone are over max_volume_bytes ({}): split them \
                      into volumes of their own",
-                    self.config.max_volume_bytes
+                    max_bytes
                 )));
             }
         }
@@ -633,10 +779,8 @@ impl Provider {
         };
         // The volume's limit, left after its secrets' files: each rendering
         // is refused before it's made if it wouldn't fit.
-        let mut budget = self
-            .config
-            .max_volume_bytes
-            .saturating_sub(files.values().map(|(_, read)| read.value.len()).sum());
+        let mut budget =
+            max_bytes.saturating_sub(files.values().map(|(_, read)| read.value.len()).sum());
         for template in &volume.templates {
             let versions: Option<Vec<(&SecretPath, u32)>> = template
                 .template
@@ -656,7 +800,7 @@ impl Provider {
                     return Err(Failed::Invalid(format!(
                         "template {}: the volume's files would be over max_volume_bytes ({}): \
                          split it into volumes of their own",
-                        template.file, self.config.max_volume_bytes
+                        template.file, max_bytes
                     )));
                 }
                 Ok(contents) => {
@@ -696,6 +840,7 @@ impl Provider {
         identity: &str,
         volume: &Volume,
         files: VolumeFiles,
+        servers: u64,
         now: Instant,
     ) -> proto::MountResponse {
         let mode = i32::try_from(volume.mode).unwrap_or(0o644);
@@ -733,29 +878,36 @@ impl Provider {
                 }))
                 .collect(),
         };
-        self.state().volumes.insert(
-            volume.target.clone(),
-            VolumeState {
-                identity: identity.to_owned(),
-                delivered: files.files,
-                inputs: files.inputs,
-                rendered: files.rendered,
-                seen: now,
-            },
-        );
+        let mut state = self.state();
+        // The old server's answer, given but never kept: a mount since may
+        // have kept the new one's, and the old values stay for refusals.
+        if state.servers == servers {
+            state.volumes.insert(
+                volume.target.clone(),
+                VolumeState {
+                    identity: identity.to_owned(),
+                    delivered: files.files,
+                    inputs: files.inputs,
+                    rendered: files.rendered,
+                    seen: now,
+                    origin: files.origin,
+                },
+            );
+        }
         response
     }
 
     /// The identity `volume`'s token maps to: from memory if this token
     /// exchanged before, else by exchanging it (which also gives that
     /// identity a certificate). A refused token is remembered, with
-    /// backoff.
+    /// backoff. With the server settings' count it was found under: another
+    /// server may map the token elsewhere.
     async fn identity(
         &self,
         volume: &Volume,
         expires: Option<OffsetDateTime>,
         now: Instant,
-    ) -> Result<String, Failed> {
+    ) -> Result<(String, u64), Failed> {
         let key = hash(&volume.token);
         let lock = Arc::clone(
             self.exchanging
@@ -787,12 +939,12 @@ impl Provider {
         key: TokenHash,
         expires: Option<OffsetDateTime>,
         now: Instant,
-    ) -> Result<String, Failed> {
+    ) -> Result<(String, u64), Failed> {
         let previous = {
             let state = self.state();
             match state.tokens.get(&key) {
                 Some(TokenEntry::Mapped { identity, until }) if SystemTime::now() < *until => {
-                    return Ok(identity.clone());
+                    return Ok((identity.clone(), state.servers));
                 }
                 Some(TokenEntry::Refused(refused)) if now < refused.next_try => {
                     metrics::provider().answered_from_memory("refusal");
@@ -802,8 +954,8 @@ impl Provider {
                 _ => None,
             }
         };
-        match exchange::exchange_token(&self.config.exchange, &self.config.ca, &volume.token).await
-        {
+        let (config, servers) = self.settings();
+        match exchange::exchange_token(&config.exchange, &config.ca, &volume.token).await {
             Ok(issued) => {
                 metrics::provider().exchange("issued");
                 let identity = issued.identity.clone();
@@ -813,6 +965,11 @@ impl Provider {
                     .min(issued.not_after.max(SystemTime::now()));
                 tracing::info!(pod = volume.pod, identity, "the pod's token exchanged");
                 let mut state = self.state();
+                if state.servers != servers {
+                    return Err(Failed::Transient(
+                        "the server settings changed during the exchange".to_owned(),
+                    ));
+                }
                 state.tokens.insert(
                     key,
                     TokenEntry::Mapped {
@@ -821,7 +978,7 @@ impl Provider {
                     },
                 );
                 adopt(&mut state, issued);
-                Ok(identity)
+                Ok((identity, servers))
             }
             Err(e) => {
                 let refused = token_refused(&e);
@@ -833,7 +990,7 @@ impl Provider {
                         Revoked::PermissionDenied,
                         message.clone(),
                         now,
-                        self.config.refusal_backoff,
+                        config.refusal_backoff,
                     );
                     self.state().tokens.insert(key, TokenEntry::Refused(entry));
                     Err(Failed::Refused(message))
@@ -849,8 +1006,10 @@ impl Provider {
 
     /// A client for `identity`, renewing its certificate with this pod's
     /// token when due (a failure keeps the current one while it's valid).
-    async fn client(&self, identity: &str, volume: &Volume) -> Result<Client, Failed> {
-        let (issued, client, due) = {
+    async fn client(&self, identity: &str, volume: &Volume) -> Result<Session, Failed> {
+        // The entry, the config and their count from one look, under the
+        // state's lock: a reload changes them together.
+        let (config, servers, issued, client, due) = {
             let state = self.state();
             let entry = state
                 .identities
@@ -859,60 +1018,82 @@ impl Provider {
             let now = SystemTime::now();
             let due =
                 now >= entry.issued.renew_at() && entry.retry_renewal.is_none_or(|at| now >= at);
-            (Arc::clone(&entry.issued), entry.client.clone(), due)
+            (
+                self.config(),
+                state.servers,
+                Arc::clone(&entry.issued),
+                entry.client.clone(),
+                due,
+            )
         };
+        let changed = || Failed::Transient("the server settings changed meanwhile".to_owned());
         if due {
             let renewed =
-                exchange::exchange_token(&self.config.exchange, &self.config.ca, &volume.token)
-                    .await;
+                exchange::exchange_token(&config.exchange, &config.ca, &volume.token).await;
             metrics::provider().exchange(match &renewed {
                 Ok(_) => "issued",
                 Err(e) if token_refused(e) => "refused",
                 Err(_) => "failed",
             });
-            match renewed {
-                Ok(renewed) if renewed.identity == identity => {
-                    adopt(&mut self.state(), renewed);
-                    return Box::pin(self.client(identity, volume)).await;
+            // Checked and applied under one lock: the old server's
+            // certificate never comes back after a reload dropped it.
+            let adopted = {
+                let mut state = self.state();
+                if state.servers != servers {
+                    return Err(changed());
                 }
-                Ok(other) => {
-                    // The server maps this token elsewhere now (its config
-                    // changed): forget the mapping, retry next time.
-                    let mut state = self.state();
-                    state.tokens.remove(&hash(&volume.token));
-                    let moved = other.identity.clone();
-                    adopt(&mut state, other);
-                    return Err(Failed::Transient(format!(
-                        "the pod's token maps to {moved} now, not {identity}"
-                    )));
-                }
-                Err(e) => {
-                    let still_valid = SystemTime::now() < issued.not_after;
-                    tracing::warn!(identity, error = %error_chain(&e), still_valid, "renewing the certificate failed");
-                    if let Some(entry) = self.state().identities.get_mut(identity) {
-                        entry.retry_renewal = Some(SystemTime::now() + Duration::from_secs(30));
+                match renewed {
+                    Ok(renewed) if renewed.identity == identity => {
+                        adopt(&mut state, renewed);
+                        true
                     }
-                    if !still_valid {
-                        return Err(exchange_failed(&e));
+                    Ok(other) => {
+                        // The server maps this token elsewhere now (its
+                        // config changed): forget the mapping, retry next
+                        // time.
+                        state.tokens.remove(&hash(&volume.token));
+                        let moved = other.identity.clone();
+                        adopt(&mut state, other);
+                        return Err(Failed::Transient(format!(
+                            "the pod's token maps to {moved} now, not {identity}"
+                        )));
+                    }
+                    Err(e) => {
+                        let still_valid = SystemTime::now() < issued.not_after;
+                        tracing::warn!(identity, error = %error_chain(&e), still_valid, "renewing the certificate failed");
+                        if let Some(entry) = state.identities.get_mut(identity) {
+                            entry.retry_renewal = Some(SystemTime::now() + Duration::from_secs(30));
+                        }
+                        if !still_valid {
+                            return Err(exchange_failed(&e));
+                        }
+                        false
                     }
                 }
+            };
+            if adopted {
+                return Box::pin(self.client(identity, volume)).await;
             }
         }
         if let Some(client) = client {
-            return Ok(client);
+            return Ok(Session { client, servers });
         }
-        let server = Server::issued(&self.config.server, &self.config.ca, &issued)
+        let server = Server::issued(&config.server, &config.ca, &issued)
             .map_err(|e| Failed::Transient(error_chain(&e)))?;
         let transport = ferritor_client::connect(&server)
             .await
             .map_err(|e| Failed::Transient(error_chain(&e)))?;
         let client = SecretsServiceClient::new(transport);
-        if let Some(entry) = self.state().identities.get_mut(identity)
+        let mut state = self.state();
+        if state.servers != servers {
+            return Err(changed());
+        }
+        if let Some(entry) = state.identities.get_mut(identity)
             && Arc::ptr_eq(&entry.issued, &issued)
         {
             entry.client = Some(client.clone());
         }
-        Ok(client)
+        Ok(Session { client, servers })
     }
 
     /// Every stream's history: the streams opened, the changes heard.
@@ -941,8 +1122,13 @@ impl Provider {
     /// Keeps a watch stream open for `identity` covering `source` (with
     /// what it already covers): opened, or opened again wider, on
     /// `client`, when it doesn't. Its changes drop what they make stale.
-    fn keep_watching(&self, identity: &str, client: &Client, volume: &Volume) {
+    fn keep_watching(&self, identity: &str, session: &Session, volume: &Volume) {
         let mut state = self.state();
+        // Under the state's lock, as a reload changes both: never a stream
+        // after one turned watching off, nor on the old server.
+        if !self.config().watch || state.servers != session.servers {
+            return;
+        }
         // Not what's refused: a watch needs every permission it names
         // (`read` on a path, `list` on a prefix).
         let refused = |item: &SecretPath, fetch: Fetch| {
@@ -983,7 +1169,7 @@ impl Provider {
         if let Some(watch) = state.watches.get(identity)
             && watch
                 .ended_at
-                .is_some_and(|at| at.elapsed() < self.config.refusal_backoff)
+                .is_some_and(|at| at.elapsed() < self.config().refusal_backoff)
         {
             return;
         }
@@ -1006,7 +1192,7 @@ impl Provider {
             Arc::clone(&self.state),
             identity.to_owned(),
             generation,
-            client.clone(),
+            session.client.clone(),
             paths.clone(),
             prefixes.clone(),
         ));
@@ -1041,13 +1227,13 @@ impl Provider {
         &self,
         identity: &str,
         prefix: &SecretPath,
-        client: &mut Client,
+        session: &mut Session,
         now: Instant,
     ) -> Result<Result<Listing, (Revoked, String)>, Failed> {
         let turn = self.turn(identity, prefix, Fetch::Listing);
         let result = {
             let _one_at_a_time = turn.lock().await;
-            self.listing_once(identity, prefix, client, now).await
+            self.listing_once(identity, prefix, session, now).await
         };
         self.turn_done(identity, prefix, Fetch::Listing, &turn);
         result
@@ -1058,7 +1244,7 @@ impl Provider {
         &self,
         identity: &str,
         prefix: &SecretPath,
-        client: &mut Client,
+        session: &mut Session,
         now: Instant,
     ) -> Result<Result<Listing, (Revoked, String)>, Failed> {
         let key = (identity.to_owned(), prefix.clone());
@@ -1078,7 +1264,7 @@ impl Provider {
                     prefix,
                     cached,
                     now,
-                    self.config.share_reads,
+                    self.config().share_reads,
                 )
             {
                 metrics::provider().answered_from_memory("listing");
@@ -1091,7 +1277,8 @@ impl Provider {
         let mut token = String::new();
         loop {
             let page = answer(
-                client
+                session
+                    .client
                     .list_secrets(pb::ListSecretsRequest {
                         prefix: prefix.as_str().to_owned(),
                         page_size: PAGE_SIZE,
@@ -1117,7 +1304,7 @@ impl Provider {
                                     kind,
                                     message.clone(),
                                     now,
-                                    self.config.refusal_backoff,
+                                    self.config().refusal_backoff,
                                 ),
                             );
                             Ok(Err((kind, message)))
@@ -1142,7 +1329,9 @@ impl Provider {
         let mut state = self.state();
         state.refusals.remove(&refusal);
         let watch = still_marked(&state, identity, watched);
-        if !self.config.share_reads.is_zero() || watch.is_some() {
+        if state.servers == session.servers
+            && (!self.config().share_reads.is_zero() || watch.is_some())
+        {
             state.listings.insert(
                 key,
                 Cached {
@@ -1164,7 +1353,7 @@ impl Provider {
         path: &SecretPath,
         pinned: Option<u32>,
         listed: Option<u32>,
-        client: &mut Client,
+        session: &mut Session,
         now: Instant,
     ) -> Result<Outcome, Failed> {
         // One turn for every version of the path: a `PERMISSION_DENIED` is
@@ -1172,7 +1361,7 @@ impl Provider {
         let turn = self.turn(identity, path, Fetch::Read);
         let result = {
             let _one_at_a_time = turn.lock().await;
-            self.read_once(identity, path, pinned, listed, client, now)
+            self.read_once(identity, path, pinned, listed, session, now)
                 .await
         };
         self.turn_done(identity, path, Fetch::Read, &turn);
@@ -1207,7 +1396,7 @@ impl Provider {
         path: &SecretPath,
         pinned: Option<u32>,
         listed: Option<u32>,
-        client: &mut Client,
+        session: &mut Session,
         now: Instant,
     ) -> Result<Outcome, Failed> {
         let key = (identity.to_owned(), path.clone());
@@ -1239,12 +1428,12 @@ impl Provider {
                 None => state
                     .reads
                     .get(&key)
-                    .filter(|c| fresh(&state, identity, path, c, now, self.config.share_reads))
+                    .filter(|c| fresh(&state, identity, path, c, now, self.config().share_reads))
                     .filter(|c| listed.is_none_or(|version| version == c.value.version)),
                 Some(version) => state
                     .pinned
                     .get(&(identity.to_owned(), path.clone(), version))
-                    .filter(|c| now < c.at + self.config.share_reads),
+                    .filter(|c| now < c.at + self.config().share_reads),
             };
             if let Some(cached) = cached {
                 metrics::provider().answered_from_memory("read");
@@ -1258,7 +1447,8 @@ impl Provider {
         let watched = self.watch_mark(identity, path);
         let before = self.watch_history();
         let reply = answer(
-            client
+            session
+                .client
                 .get_secret(pb::GetSecretRequest {
                     path: path.as_str().to_owned(),
                     version: pinned.unwrap_or(0),
@@ -1289,9 +1479,11 @@ impl Provider {
                     state.refusals.remove(&path_refusal);
                 }
                 match pinned {
+                    // The old server's answer: given, never kept.
+                    _ if state.servers != session.servers => {}
                     None => {
                         let watch = still_marked(&state, identity, watched);
-                        if !self.config.share_reads.is_zero() || watch.is_some() {
+                        if !self.config().share_reads.is_zero() || watch.is_some() {
                             state.reads.insert(
                                 key,
                                 Cached {
@@ -1303,7 +1495,7 @@ impl Provider {
                         }
                     }
                     Some(version)
-                        if !self.config.share_reads.is_zero()
+                        if !self.config().share_reads.is_zero()
                             && watch_history(&state) == before =>
                     {
                         state.pinned.insert(
@@ -1339,7 +1531,7 @@ impl Provider {
                             kind,
                             message.clone(),
                             now,
-                            self.config.refusal_backoff,
+                            self.config().refusal_backoff,
                         ),
                     );
                     Ok(Outcome::Refused(kind, message))
@@ -1357,8 +1549,8 @@ impl Provider {
     /// their window, expired token mappings and certificates, refusals long
     /// past their backoff.
     fn forget_idle(&self, now: Instant) {
-        let forget = self.config.forget_volumes_after;
-        let share = self.config.share_reads;
+        let forget = self.config().forget_volumes_after;
+        let share = self.config().share_reads;
         let wall = SystemTime::now();
         let mut state = self.state();
         state
