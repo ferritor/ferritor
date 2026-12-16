@@ -258,8 +258,6 @@ async fn keep_reloading(
             }
             _ = ticks.tick() => false,
         };
-        // Looked at before the settings load, so an edit while they're
-        // read is a change next time.
         let current = watched.again();
         if signalled {
             // First, so everything this reload records lands in the new file.
@@ -281,11 +279,15 @@ async fn keep_reloading(
         } else {
             tracing::info!("the settings file, or a file it names, changed: reloading");
         }
-        // A load that fails waits for the next change, not the next tick.
-        watched = current;
-        let settings = match Settings::load() {
+        // Every file this reload reads, as a digest of the very bytes it
+        // used: one changed while it's read (even changed and changed back)
+        // is a change at the next check.
+        let mut read = WatchedFiles::default();
+        let settings = match Settings::load(&mut read) {
             Ok(settings) => settings,
             Err(e) => {
+                // Waits for the next change, not the next tick.
+                watched = read.or(current);
                 let error = error_chain(&ReloadError::Load(e));
                 tracing::error!(%error, "NOTHING RELOADED: still running as before");
                 gate.reload_policy(PolicyReload::Failed(error.clone()));
@@ -296,7 +298,6 @@ async fn keep_reloading(
                 continue;
             }
         };
-        watched = watched.for_settings(&settings);
         match settings.limits() {
             Ok(limits) => {
                 tracing::info!("reloaded the rate limits");
@@ -375,54 +376,64 @@ async fn keep_reloading(
                 gate.reload_policy(PolicyReload::Failed(error));
             }
         }
-        let Some(tls) = &tls else { continue };
-        let reloaded = match settings.certificate() {
-            Ok(Some(CertificatePem { cert, key })) => tls
-                .reload_certificate(&cert, &key)
-                .map_err(|e| error_chain(&e)),
-            Ok(None) => {
-                Err("the settings no longer have [tls]: changing modes needs a restart".to_owned())
-            }
-            Err(e) => Err(error_chain(&e)),
-        };
-        match &reloaded {
-            Ok(fingerprint) => {
-                tracing::info!(fingerprint, "reloaded the server certificate");
-            }
-            Err(error) => {
-                tracing::error!(%error, "CERTIFICATE NOT RELOADED: still presenting the previous one");
-            }
+        if let Some(tls) = &tls {
+            reload_tls(&settings, tls, &gate, &mut read);
+            reload_identity(&settings, &gate, exchange.as_deref(), &mut read).await;
         }
-        gate.certificate_reloaded(reloaded);
-        let reloaded = match &settings.tls {
-            Some(tls_settings) => tls_settings
-                .crl_pem()
-                .map_err(|e| error_chain(&e))
-                .and_then(|pem| tls.reload_crl(pem.as_deref()).map_err(|e| error_chain(&e))),
-            None => {
-                Err("the settings no longer have [tls]: changing modes needs a restart".to_owned())
-            }
-        };
-        match &reloaded {
-            Ok(Some(crls)) => tracing::info!(
-                crls = crls.len(),
-                revoked = crls.iter().map(|crl| crl.revoked).sum::<usize>(),
-                "reloaded the CRLs"
-            ),
-            Ok(None) => tracing::info!("reloaded: no CRL file, no client certificate revoked"),
-            Err(error) => {
-                tracing::error!(%error, "CRL NOT RELOADED: still checking against the previous one");
-            }
-        }
-        gate.revocation_reloaded(reloaded);
-        reload_identity(&settings, &gate, exchange.as_deref()).await;
+        watched = read.for_settings(&settings);
     }
+}
+
+/// The server certificate and key, and the CRLs, read through `files`.
+fn reload_tls(settings: &Settings, tls: &ServerTls, gate: &Gate, files: &mut WatchedFiles) {
+    let reloaded = match settings.certificate(files) {
+        Ok(Some(CertificatePem { cert, key })) => tls
+            .reload_certificate(&cert, &key)
+            .map_err(|e| error_chain(&e)),
+        Ok(None) => {
+            Err("the settings no longer have [tls]: changing modes needs a restart".to_owned())
+        }
+        Err(e) => Err(error_chain(&e)),
+    };
+    match &reloaded {
+        Ok(fingerprint) => {
+            tracing::info!(fingerprint, "reloaded the server certificate");
+        }
+        Err(error) => {
+            tracing::error!(%error, "CERTIFICATE NOT RELOADED: still presenting the previous one");
+        }
+    }
+    gate.certificate_reloaded(reloaded);
+    let reloaded = match &settings.tls {
+        Some(tls_settings) => tls_settings
+            .crl_pem(files)
+            .map_err(|e| error_chain(&e))
+            .and_then(|pem| tls.reload_crl(pem.as_deref()).map_err(|e| error_chain(&e))),
+        None => Err("the settings no longer have [tls]: changing modes needs a restart".to_owned()),
+    };
+    match &reloaded {
+        Ok(Some(crls)) => tracing::info!(
+            crls = crls.len(),
+            revoked = crls.iter().map(|crl| crl.revoked).sum::<usize>(),
+            "reloaded the CRLs"
+        ),
+        Ok(None) => tracing::info!("reloaded: no CRL file, no client certificate revoked"),
+        Err(error) => {
+            tracing::error!(%error, "CRL NOT RELOADED: still checking against the previous one");
+        }
+    }
+    gate.revocation_reloaded(reloaded);
 }
 
 /// The `[identity]` part of a SIGHUP: issuers, mappings, cutoffs and their
 /// keys (see `Exchange::reload`). Its listener needs a restart, as does
 /// adding the section to a server started without it.
-async fn reload_identity(settings: &Settings, gate: &Gate, exchange: Option<&Exchange>) {
+async fn reload_identity(
+    settings: &Settings,
+    gate: &Gate,
+    exchange: Option<&Exchange>,
+    files: &mut WatchedFiles,
+) {
     let identity = match settings.identity() {
         Ok(identity) => identity,
         Err(error) => {
@@ -438,7 +449,7 @@ async fn reload_identity(settings: &Settings, gate: &Gate, exchange: Option<&Exc
         }
         return;
     };
-    match exchange.reload(identity.clone()).await {
+    match exchange.reload_watched(identity.clone(), files).await {
         Ok(()) => {
             if identity.is_none() {
                 tracing::warn!(
@@ -736,13 +747,11 @@ async fn main() -> anyhow::Result<()> {
     let first_signal = watch_signals(Arc::clone(&serving), Arc::clone(&audit_for_signals))?;
     // Installed now: SIGHUP's default action would end the process.
     let hangup = signal(SignalKind::hangup()).context("installing the SIGHUP handler")?;
-    // Before the settings load and before the files they name are read, so
-    // an edit meanwhile is a change.
-    let watching = WatchedFiles::settings_file();
-    let settings = Settings::load().context("loading settings")?;
-    let watched = watching.for_settings(&settings);
+    // Every file a reload reads again, as a digest of the bytes read now.
+    let mut read = WatchedFiles::default();
+    let settings = Settings::load(&mut read).context("loading settings")?;
     let security = settings
-        .security()
+        .security(&mut read)
         .context("setting up TLS and the policy")?;
     // Before anything records (nothing above does): instruments bind to the
     // provider in place when they're created.
@@ -876,10 +885,11 @@ async fn main() -> anyhow::Result<()> {
     let exchange = match identity {
         Some(identity) => {
             let addr = identity.listen_addr;
-            let exchange = Exchange::new(Arc::clone(&seal), Arc::clone(&gate), identity)
-                .await
-                .map_err(anyhow::Error::msg)
-                .context("loading [identity]")?;
+            let exchange =
+                Exchange::new_watched(Arc::clone(&seal), Arc::clone(&gate), identity, &mut read)
+                    .await
+                    .map_err(anyhow::Error::msg)
+                    .context("loading [identity]")?;
             Some((addr, Arc::new(exchange)))
         }
         None => None,
@@ -1006,7 +1016,7 @@ async fn main() -> anyhow::Result<()> {
     };
     tokio::spawn(keep_reloading(
         hangup,
-        watched,
+        read.for_settings(&settings),
         security.tls.clone(),
         Arc::clone(&seal),
         Arc::clone(&gate),

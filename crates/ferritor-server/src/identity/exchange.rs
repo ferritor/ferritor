@@ -35,6 +35,7 @@ use super::token::{self, IssuerKeys as Checked, TokenError};
 use super::trust::Trust;
 use super::{Identity, JwksSource};
 use crate::audit::{Exchanged, Gate};
+use crate::config::WatchedFiles;
 use crate::identity::ca::CaError;
 use crate::metrics::metrics;
 use crate::seal::Seal;
@@ -130,13 +131,16 @@ impl IssuerKeys {
             .clone()
     }
 
-    /// Loads the keys from their source; on failure the current ones stay.
-    async fn load(&self) -> Result<usize, String> {
+    /// Loads the keys from their source (a file read through `files`, if
+    /// given); on failure the current ones stay.
+    async fn load(&self, files: Option<&mut WatchedFiles>) -> Result<usize, String> {
         *self.fetched.lock().unwrap_or_else(PoisonError::into_inner) = Some(Instant::now());
         let bytes = match &self.source {
-            JwksSource::File(path) => {
-                std::fs::read(path).map_err(|e| format!("reading {}: {e}", path.display()))?
+            JwksSource::File(path) => match files {
+                Some(files) => files.read(path),
+                None => std::fs::read(path),
             }
+            .map_err(|e| format!("reading {}: {e}", path.display()))?,
             JwksSource::Url { url, ca } => fetch(url, ca.as_deref()).await?,
         };
         let jwks = Jwks::parse(&bytes).map_err(|e| e.to_string())?;
@@ -159,7 +163,7 @@ impl IssuerKeys {
         if recent {
             return false;
         }
-        match self.load().await {
+        match self.load(None).await {
             Ok(_) => true,
             Err(error) => {
                 tracing::warn!(error, "fetching a token issuer's keys failed");
@@ -191,16 +195,16 @@ pub struct Issued {
     pub not_after: OffsetDateTime,
 }
 
-/// Loads every issuer's keys: a file that doesn't load is an error (the
-/// config points at it); a URL that doesn't answer is logged, and its
-/// tokens refused until a fetch succeeds.
-/// Every issuer's keys, loaded. A URL that can't be fetched now keeps the
+/// Every issuer's keys, loaded, the files read through `files`. A file that
+/// doesn't load is an error (the config points at it). A URL that can't be
+/// fetched now keeps the
 /// keys `previous` fetched from it before (a reload while the issuer is
 /// down mustn't refuse its tokens until the next fetch succeeds); with none,
 /// its tokens are refused until a fetch succeeds.
 async fn load_keys(
     identity: &Identity,
     previous: Option<&State>,
+    files: &mut WatchedFiles,
 ) -> Result<Vec<Arc<IssuerKeys>>, String> {
     let mut all = Vec::with_capacity(identity.issuers.len());
     for issuer in &identity.issuers {
@@ -220,7 +224,7 @@ async fn load_keys(
                 })
                 .map(|(_, keys)| Arc::clone(keys))
         });
-        match (keys.load().await, &issuer.jwks) {
+        match (keys.load(Some(&mut *files)).await, &issuer.jwks) {
             (Ok(count), _) => {
                 tracing::info!(
                     issuer = issuer.name,
@@ -255,7 +259,17 @@ async fn load_keys(
 
 impl Exchange {
     pub async fn new(seal: Arc<Seal>, gate: Arc<Gate>, identity: Identity) -> Result<Self, String> {
-        let keys = load_keys(&identity, None).await?;
+        Self::new_watched(seal, gate, identity, &mut WatchedFiles::default()).await
+    }
+
+    /// [`Exchange::new`], its JWKS files read through `files`.
+    pub async fn new_watched(
+        seal: Arc<Seal>,
+        gate: Arc<Gate>,
+        identity: Identity,
+        files: &mut WatchedFiles,
+    ) -> Result<Self, String> {
+        let keys = load_keys(&identity, None, files).await?;
         let trust = Arc::new(Trust::new(Arc::clone(&seal), &identity));
         Ok(Self {
             seal,
@@ -275,6 +289,16 @@ impl Exchange {
     /// change. On an error the current ones stay. `None`: the section is
     /// gone, so nothing is exchanged and nothing issued is admitted.
     pub async fn reload(&self, identity: Option<Identity>) -> Result<(), String> {
+        self.reload_watched(identity, &mut WatchedFiles::default())
+            .await
+    }
+
+    /// [`Exchange::reload`], its JWKS files read through `files`.
+    pub async fn reload_watched(
+        &self,
+        identity: Option<Identity>,
+        files: &mut WatchedFiles,
+    ) -> Result<(), String> {
         let Some(mut identity) = identity else {
             self.trust.reload(None);
             let current = self.state();
@@ -288,7 +312,7 @@ impl Exchange {
             return Ok(());
         };
         let current = self.state();
-        let keys = load_keys(&identity, Some(&current)).await?;
+        let keys = load_keys(&identity, Some(&current), files).await?;
         identity.listen_addr = current.identity.listen_addr;
         self.trust.reload(Some(&identity));
         *self.state.write().unwrap_or_else(PoisonError::into_inner) =
@@ -305,7 +329,7 @@ impl Exchange {
         let state = self.state();
         for (issuer, keys) in state.identity.issuers.iter().zip(&state.keys) {
             if matches!(keys.source, JwksSource::Url { .. })
-                && let Err(error) = keys.load().await
+                && let Err(error) = keys.load(None).await
             {
                 tracing::warn!(
                     issuer = issuer.name,
@@ -596,6 +620,38 @@ mod tests {
         }
     }
 
+    /// A JWKS file is watched as the load read it, and a reload that
+    /// can't load it keeps the keys in force but still says what it read.
+    #[tokio::test]
+    async fn a_jwks_file_is_watched_as_it_was_read() {
+        let issuing = TokenIssuer::new(&std::env::temp_dir()).unwrap();
+        let source = JwksSource::File(issuing.jwks.clone());
+        let mut read = WatchedFiles::default();
+        load_keys(&identity(source.clone()), None, &mut read)
+            .await
+            .unwrap();
+        assert_eq!(read.again(), read);
+        let keys = std::fs::read(&issuing.jwks).unwrap();
+        std::fs::write(&issuing.jwks, b"not json").unwrap();
+        assert_ne!(read.again(), read);
+
+        let mut broken = WatchedFiles::default();
+        assert!(
+            load_keys(&identity(source), None, &mut broken)
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            broken.again(),
+            broken,
+            "what it read: no reload every check"
+        );
+        std::fs::write(&issuing.jwks, keys).unwrap();
+        assert_ne!(broken.again(), broken);
+        assert_eq!(read.again(), read);
+        std::fs::remove_file(&issuing.jwks).unwrap();
+    }
+
     /// A reload while a URL issuer is down keeps the keys fetched from it
     /// before, so its tokens aren't refused until the next fetch succeeds;
     /// a first load has nothing to keep.
@@ -615,9 +671,13 @@ mod tests {
             keys: vec![Arc::clone(&held)],
         };
 
-        let reloaded = load_keys(&identity(down.clone()), Some(&before))
-            .await
-            .unwrap();
+        let reloaded = load_keys(
+            &identity(down.clone()),
+            Some(&before),
+            &mut WatchedFiles::default(),
+        )
+        .await
+        .unwrap();
         assert!(Arc::ptr_eq(&reloaded[0], &held));
         assert!(reloaded[0].current().is_some(), "the keys fetched before");
 
@@ -626,11 +686,17 @@ mod tests {
             url: "https://127.0.0.1:1/other".to_owned(),
             ca: None,
         };
-        let moved = load_keys(&identity(elsewhere), Some(&before))
+        let moved = load_keys(
+            &identity(elsewhere),
+            Some(&before),
+            &mut WatchedFiles::default(),
+        )
+        .await
+        .unwrap();
+        assert!(moved[0].current().is_none());
+        let first = load_keys(&identity(down.clone()), None, &mut WatchedFiles::default())
             .await
             .unwrap();
-        assert!(moved[0].current().is_none());
-        let first = load_keys(&identity(down.clone()), None).await.unwrap();
         assert!(first[0].current().is_none());
 
         // Two issuers at one URL, the first with nothing fetched yet: each
@@ -641,7 +707,9 @@ mod tests {
             identity: both.clone(),
             keys: vec![empty, Arc::clone(&held)],
         };
-        let reloaded = load_keys(&both, Some(&before)).await.unwrap();
+        let reloaded = load_keys(&both, Some(&before), &mut WatchedFiles::default())
+            .await
+            .unwrap();
         assert!(reloaded[0].current().is_none());
         assert!(Arc::ptr_eq(&reloaded[1], &held));
     }

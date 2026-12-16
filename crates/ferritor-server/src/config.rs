@@ -476,9 +476,13 @@ pub struct TlsSettings {
 }
 
 impl TlsSettings {
-    /// The CRL file's contents, if one is set; read again for a reload.
-    pub fn crl_pem(&self) -> Result<Option<Vec<u8>>, SecurityError> {
-        self.crl.as_deref().map(read).transpose()
+    /// The CRL file's contents, if one is set (read through `files`); read
+    /// again for a reload.
+    pub fn crl_pem(&self, files: &mut WatchedFiles) -> Result<Option<Vec<u8>>, SecurityError> {
+        self.crl
+            .as_deref()
+            .map(|path| read_watched(files, path))
+            .transpose()
     }
 }
 
@@ -531,13 +535,16 @@ pub enum SecurityError {
 }
 
 impl Settings {
-    pub fn load() -> Result<Self, config::ConfigError> {
-        let file = config::File::with_name("ferritor").required(false);
-        ensure_known_keys(&file)?;
-        // The settings file, then the environment over it.
+    /// The settings file (read through `files`), then the environment
+    /// over it.
+    pub fn load(files: &mut WatchedFiles) -> Result<Self, config::ConfigError> {
+        let file = settings_file(Path::new(""), files)?;
+        if let Some(file) = &file {
+            ensure_known_keys(file)?;
+        }
         Self::from_builder(
             config::Config::builder()
-                .add_source(file)
+                .add_source(file.into_iter().collect::<Vec<_>>())
                 .add_source(environment()),
         )
     }
@@ -666,8 +673,9 @@ impl Settings {
     }
 
     /// The authorizer and TLS setup for the mode these settings describe
-    /// (already validated by [`Settings::load`]); reads the PEM files.
-    pub fn security(&self) -> Result<Security, SecurityError> {
+    /// (already validated by [`Settings::load`]); reads the PEM files, the
+    /// ones a reload reads again through `files`.
+    pub fn security(&self, files: &mut WatchedFiles) -> Result<Security, SecurityError> {
         let audit_key = self
             .audit_signing_key
             .as_deref()
@@ -685,15 +693,16 @@ impl Settings {
             });
         };
         let policy = Policy::new(&self.policy)?;
-        let key = Zeroizing::new(read(&tls_settings.key)?);
+        let cert = read_watched(files, &tls_settings.cert)?;
+        let key = Zeroizing::new(read_watched(files, &tls_settings.key)?);
         Ok(Security {
             authz: Arc::new(policy),
             policy: Some(PolicyInfo::of(&self.policy)?),
             tls: Some(tls::server_tls(
-                &read(&tls_settings.cert)?,
+                &cert,
                 &key,
                 &read(&tls_settings.client_ca)?,
-                tls_settings.crl_pem()?.as_deref(),
+                tls_settings.crl_pem(files)?.as_deref(),
             )?),
             max_connection_age: Duration::from_secs(tls_settings.max_connection_age_secs),
             connection_age_grace: Duration::from_secs(tls_settings.connection_age_grace_secs),
@@ -901,13 +910,19 @@ impl Settings {
 
     /// The server certificate chain and key (PEM), read again for a reload;
     /// `None` in dev mode.
-    pub fn certificate(&self) -> Result<Option<CertificatePem>, SecurityError> {
+    pub fn certificate(
+        &self,
+        files: &mut WatchedFiles,
+    ) -> Result<Option<CertificatePem>, SecurityError> {
         let Some(tls) = &self.tls else {
             return Ok(None);
         };
+        // Both read whatever happens, so both are watched as read.
+        let cert = read_watched(files, &tls.cert);
+        let key = read_watched(files, &tls.key).map(Zeroizing::new);
         Ok(Some(CertificatePem {
-            cert: read(&tls.cert)?,
-            key: Zeroizing::new(read(&tls.key)?),
+            cert: cert?,
+            key: key?,
         }))
     }
 }
@@ -1265,56 +1280,89 @@ pub const KNOWN_KEYS: &[&str] = &[
     "metrics",
 ];
 
-/// Refuses a settings file with a top-level key [`Settings`] doesn't have:
-/// otherwise a typo like `listen_adress` would silently fall back to the
-/// default. (Serde's
-/// `deny_unknown_fields` can't do this on `Settings`: it would also see
-/// every `FERRITOR_*` variable, the CLI's included.)
-/// The names the settings file may have: what `config::File::with_name`
-/// looks for, `ferritor` with each format's extension.
-const SETTINGS_FILES: &[&str] = &[
-    "ferritor.toml",
-    "ferritor.json",
-    "ferritor.yaml",
-    "ferritor.yml",
-    "ferritor.ini",
-    "ferritor.ron",
-    "ferritor.json5",
+/// The names the settings file may have, in the order
+/// `config::File::with_name("ferritor")` looks for them, with their formats.
+const SETTINGS_FILES: &[(&str, config::FileFormat)] = &[
+    ("ferritor.toml", config::FileFormat::Toml),
+    ("ferritor.json", config::FileFormat::Json),
+    ("ferritor.yaml", config::FileFormat::Yaml),
+    ("ferritor.yml", config::FileFormat::Yaml),
+    ("ferritor.ini", config::FileFormat::Ini),
+    ("ferritor.ron", config::FileFormat::Ron),
+    ("ferritor.json5", config::FileFormat::Json5),
 ];
 
-/// The files a reload reads, each as a digest of its content as last
-/// looked at (`None`: absent or unreadable): the settings file and the
-/// files it names that a reload re-reads (the server certificate and key,
-/// the CRLs, `[identity]`'s JWKS files). Digests, never the bytes: the key
-/// isn't kept a moment longer than it's read for.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct WatchedFiles(Vec<(PathBuf, Option<[u8; 32]>)>);
+/// A file as a load read it, or as it was looked at.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Seen {
+    /// Absent or unreadable.
+    Missing,
+    /// A digest of its content.
+    Content([u8; 32]),
+    /// Read twice by one load, different each time: never the same as the
+    /// file looked at again, so the next check reloads.
+    Torn,
+}
+
+/// The files a load reads (the settings file and the files it names that a
+/// reload reads again: the server certificate and key, the CRLs,
+/// `[identity]`'s JWKS files), each as a digest of the very bytes the load
+/// used, so a file changed while it's read (even changed and changed back)
+/// differs from it when looked at again, and the next check reloads.
+/// Digests, never the bytes: the key isn't kept a moment longer than it's
+/// read for.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WatchedFiles(Vec<(PathBuf, Seen)>);
 
 impl WatchedFiles {
-    /// The settings file, as it is now: taken before the settings load, so
-    /// an edit while they're read is a change.
-    pub fn settings_file() -> Self {
-        Self(
-            SETTINGS_FILES
-                .iter()
-                .map(|name| digest(Path::new(name)))
-                .collect(),
-        )
+    /// Reads a file for a load, keeping a digest of exactly what it
+    /// returns.
+    pub fn read(&mut self, path: &Path) -> std::io::Result<Vec<u8>> {
+        let read = std::fs::read(path);
+        let seen = match &read {
+            Ok(bytes) => Seen::Content(digest(bytes)),
+            Err(_) => Seen::Missing,
+        };
+        match self.0.iter_mut().find(|(held, _)| held == path) {
+            Some((_, held)) if *held != seen => *held = Seen::Torn,
+            Some(_) => {}
+            None => self.0.push((path.to_owned(), seen)),
+        }
+        read
     }
 
     /// These files looked at again.
     #[must_use]
     pub fn again(&self) -> Self {
-        Self(self.0.iter().map(|(path, _)| digest(path)).collect())
+        Self(
+            self.0
+                .iter()
+                .map(|(path, _)| (path.clone(), look_at(path)))
+                .collect(),
+        )
     }
 
-    /// The files `settings` makes a reload read: these as they were seen
-    /// (taken before `settings` loaded), and any it names they don't hold,
-    /// read now, before the reload reads them; a file it no longer names
-    /// is dropped.
+    /// These files, and `others`' that these don't hold: for a load that
+    /// stopped before reading everything.
+    #[must_use]
+    pub fn or(mut self, others: Self) -> Self {
+        for (path, seen) in others.0 {
+            if !self.0.iter().any(|(held, _)| *held == path) {
+                self.0.push((path, seen));
+            }
+        }
+        self
+    }
+
+    /// What to watch after a load of `settings` that read these files: the
+    /// files `settings` makes a reload read, these as they were read, any
+    /// it didn't read looked at now; a file it doesn't name is dropped.
     #[must_use]
     pub fn for_settings(mut self, settings: &Settings) -> Self {
-        let mut named: Vec<PathBuf> = SETTINGS_FILES.iter().map(PathBuf::from).collect();
+        let mut named: Vec<PathBuf> = SETTINGS_FILES
+            .iter()
+            .map(|(name, _)| PathBuf::from(name))
+            .collect();
         if let Some(tls) = &settings.tls {
             named.extend([tls.cert.clone(), tls.key.clone()]);
             named.extend(tls.crl.clone());
@@ -1325,21 +1373,68 @@ impl WatchedFiles {
         self.0.retain(|(path, _)| named.contains(path));
         for path in named {
             if !self.0.iter().any(|(held, _)| *held == path) {
-                self.0.push(digest(&path));
+                let seen = look_at(&path);
+                self.0.push((path, seen));
             }
         }
         self
     }
 }
 
-fn digest(path: &Path) -> (PathBuf, Option<[u8; 32]>) {
-    use sha2::Digest as _;
-    let digest = std::fs::read(path)
-        .ok()
-        .map(|bytes| sha2::Sha256::digest(Zeroizing::new(bytes).as_slice()).into());
-    (path.to_owned(), digest)
+fn look_at(path: &Path) -> Seen {
+    std::fs::read(path).map_or(Seen::Missing, |bytes| {
+        Seen::Content(digest(&Zeroizing::new(bytes)))
+    })
 }
 
+fn digest(bytes: &[u8]) -> [u8; 32] {
+    use sha2::Digest as _;
+    sha2::Sha256::digest(bytes).into()
+}
+
+/// The settings file in `dir` (`""`: the working directory) that
+/// `config::File::with_name("ferritor")` would find, read through `files`
+/// with every other name it may have; `None` if there's none.
+fn settings_file(
+    dir: &Path,
+    files: &mut WatchedFiles,
+) -> Result<Option<config::File<config::FileSourceString, config::FileFormat>>, config::ConfigError>
+{
+    // An exact match comes first there, and has no format's extension.
+    if dir.join("ferritor").is_file() {
+        return Err(config::ConfigError::Message(
+            "the settings file \"ferritor\" has no format's extension (ferritor.toml, say)"
+                .to_owned(),
+        ));
+    }
+    let mut found = None;
+    for (name, format) in SETTINGS_FILES {
+        let path = dir.join(name);
+        match files.read(&path) {
+            Ok(bytes) if found.is_none() => {
+                let bytes = Zeroizing::new(bytes);
+                // A leading byte order mark skipped, as `config` does.
+                let text = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes);
+                let text = std::str::from_utf8(text)
+                    .map_err(|_| config::ConfigError::Message(format!("{name} isn't UTF-8")))?;
+                found = Some(config::File::from_str(text, *format));
+            }
+            // Read only to be watched: the first one found is the settings.
+            Ok(_) => {}
+            Err(e) if found.is_none() && path.is_file() => {
+                return Err(config::ConfigError::Message(format!("reading {name}: {e}")));
+            }
+            Err(_) => {}
+        }
+    }
+    Ok(found)
+}
+
+/// Refuses a settings file with a top-level key [`Settings`] doesn't have:
+/// otherwise a typo like `listen_adress` would silently fall back to the
+/// default. (Serde's
+/// `deny_unknown_fields` can't do this on `Settings`: it would also see
+/// every `FERRITOR_*` variable, the CLI's included.)
 fn ensure_known_keys(file: &impl config::Source) -> Result<(), config::ConfigError> {
     let keys = file.collect()?;
     let mut unknown: Vec<&String> = keys
@@ -1369,6 +1464,13 @@ fn environment() -> config::Environment {
     config::Environment::with_prefix("FERRITOR")
         .prefix_separator("_")
         .separator("__")
+}
+
+fn read_watched(files: &mut WatchedFiles, path: &Path) -> Result<Vec<u8>, SecurityError> {
+    files.read(path).map_err(|source| SecurityError::Read {
+        path: path.to_owned(),
+        source,
+    })
 }
 
 fn read(path: &Path) -> Result<Vec<u8>, SecurityError> {
@@ -2030,13 +2132,28 @@ mod tests {
         .map_err(|e| e.to_string())
     }
 
-    /// The files a reload reads: a change to any is seen, a file the
-    /// settings no longer name is dropped, one they newly name is taken as
-    /// it is when they load.
-    #[test]
-    fn the_watched_files_follow_the_settings() {
-        let dir = std::env::temp_dir().join(format!("ferritor-watch-{}", std::process::id()));
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("ferritor-{name}-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn seen(watched: &WatchedFiles, path: &Path) -> Option<Seen> {
+        watched
+            .0
+            .iter()
+            .find(|(held, _)| held == path)
+            .map(|(_, seen)| *seen)
+    }
+
+    /// A load's files are watched as it read them: one changed after the
+    /// read is a change even before anything else looks at it, and one
+    /// changed back to what was read isn't; a file the settings no longer
+    /// name is dropped, one they name but the load didn't read is looked
+    /// at then.
+    #[test]
+    fn the_watched_files_are_what_the_load_read() {
+        let dir = scratch("watch");
         let file = |name: &str, text: &str| {
             let path = dir.join(name);
             std::fs::write(&path, text).unwrap();
@@ -2054,30 +2171,128 @@ mod tests {
             let crl = crl.map(|c| format!("crl = {c:?}")).unwrap_or_default();
             parse(&format!("{tls}\n{crl}\n{POLICY}")).unwrap()
         };
-        let held = |watched: &WatchedFiles, path: &str| {
-            watched
-                .0
-                .iter()
-                .find(|(held, _)| held == Path::new(path))
-                .map(|(_, digest)| digest.is_some())
-        };
-        let watched = WatchedFiles::settings_file().for_settings(&secured(&cert, &key, None));
-        assert_eq!(watched.again(), watched, "nothing changed");
-        assert_eq!(held(&watched, &cert), Some(true));
-        assert_eq!(held(&watched, &key), Some(true));
-        assert_eq!(held(&watched, &crl), None);
 
-        // The key renewed in place: a change.
+        let settings = secured(&cert, &key, None);
+        let mut read = WatchedFiles::default();
+        let pem = settings.certificate(&mut read).unwrap().unwrap();
+        assert_eq!(
+            (pem.cert.as_slice(), pem.key.as_slice()),
+            (&b"c1"[..], &b"k1"[..])
+        );
+        // Renewed right after the read, before the reload is done.
         std::fs::write(&key, "k2").unwrap();
-        let current = watched.again();
-        assert_ne!(current, watched);
+        let watched = read.for_settings(&settings);
+        assert_ne!(
+            watched.again(),
+            watched,
+            "the key as read, not as it is now"
+        );
+        // Back to what was read: nothing to reload.
+        std::fs::write(&key, "k1").unwrap();
+        assert_eq!(watched.again(), watched);
+        assert_eq!(seen(&watched, Path::new(&crl)), None);
 
-        // A CRL added: watched from then on; the key no longer named, dropped.
-        let watched = current.for_settings(&secured(&cert, &cert, Some(&crl)));
-        assert_eq!(held(&watched, &crl), Some(true));
-        assert_eq!(held(&watched, &key), None);
+        // A CRL named but not read: looked at then; the key no longer
+        // named, dropped.
+        let watched = WatchedFiles::default().for_settings(&secured(&cert, &cert, Some(&crl)));
+        assert!(matches!(
+            seen(&watched, Path::new(&crl)),
+            Some(Seen::Content(_))
+        ));
+        assert_eq!(seen(&watched, Path::new(&key)), None);
         std::fs::write(&crl, "r2").unwrap();
         assert_ne!(watched.again(), watched);
+
+        // Read twice by one load, different each time: a change whatever
+        // the file holds next.
+        let mut read = WatchedFiles::default();
+        read.read(Path::new(&cert)).unwrap();
+        std::fs::write(&cert, "c2").unwrap();
+        read.read(Path::new(&cert)).unwrap();
+        assert_ne!(read.again(), read);
+        std::fs::write(&cert, "c1").unwrap();
+        assert_ne!(read.again(), read);
+
+        // One that couldn't be read is watched for coming back.
+        let mut read = WatchedFiles::default();
+        let gone = dir.join("gone.pem");
+        assert!(read.read(&gone).is_err());
+        assert_eq!(read.again(), read);
+        std::fs::write(&gone, "c3").unwrap();
+        assert_ne!(read.again(), read);
+
+        // A load that stopped early: what it read, the rest as given.
+        let others = WatchedFiles::default().for_settings(&secured(&cert, &key, None));
+        let mut partial = WatchedFiles::default();
+        partial.read(Path::new(&cert)).unwrap();
+        std::fs::write(&cert, "c4").unwrap();
+        let merged = partial.or(others.again());
+        assert_eq!(
+            seen(&merged, Path::new(&cert)),
+            Some(Seen::Content(digest(b"c1")))
+        );
+        assert!(seen(&merged, Path::new(&key)).is_some());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The settings file is found as `config::File::with_name` finds it,
+    /// read once, and every name it may have is watched.
+    #[test]
+    fn the_settings_file_is_read_once_and_every_name_watched() {
+        let dir = scratch("settings-file");
+        let collect = |dir: &Path| {
+            let mut read = WatchedFiles::default();
+            let file = settings_file(dir, &mut read)
+                .map(|file| file.map(|file| config::Source::collect(&file).unwrap()));
+            (file, read)
+        };
+
+        let (file, read) = collect(&dir);
+        assert!(file.unwrap().is_none());
+        assert_eq!(read.0.len(), SETTINGS_FILES.len());
+        assert!(read.0.iter().all(|(_, seen)| *seen == Seen::Missing));
+
+        // TOML first, whatever else is there; the YAML watched too.
+        std::fs::write(dir.join("ferritor.yaml"), "listen_addr: 127.0.0.1:1\n").unwrap();
+        let (file, read) = collect(&dir);
+        assert!(file.unwrap().unwrap().contains_key("listen_addr"));
+        std::fs::write(dir.join("ferritor.toml"), "max_versions = 3\n").unwrap();
+        let (file, read_both) = collect(&dir);
+        let file = file.unwrap().unwrap();
+        assert!(file.contains_key("max_versions") && !file.contains_key("listen_addr"));
+        assert_ne!(read_both, read);
+        assert_eq!(
+            seen(&read_both, &dir.join("ferritor.toml")),
+            Some(Seen::Content(digest(b"max_versions = 3\n")))
+        );
+        assert!(matches!(
+            seen(&read_both, &dir.join("ferritor.yaml")),
+            Some(Seen::Content(_))
+        ));
+
+        // A byte order mark, as an editor may write one (JSON's parser
+        // would refuse it); the JSON found before the YAML.
+        std::fs::remove_file(dir.join("ferritor.toml")).unwrap();
+        std::fs::write(
+            dir.join("ferritor.json"),
+            b"\xef\xbb\xbf{\"max_versions\": 4}",
+        )
+        .unwrap();
+        assert!(
+            collect(&dir)
+                .0
+                .unwrap()
+                .unwrap()
+                .contains_key("max_versions")
+        );
+        std::fs::remove_file(dir.join("ferritor.json")).unwrap();
+
+        std::fs::write(dir.join("ferritor.toml"), [0xff, 0xfe]).unwrap();
+        let error = collect(&dir).0.unwrap_err().to_string();
+        assert!(error.contains("isn't UTF-8"), "{error}");
+        std::fs::write(dir.join("ferritor"), "").unwrap();
+        let error = collect(&dir).0.unwrap_err().to_string();
+        assert!(error.contains("no format's extension"), "{error}");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
