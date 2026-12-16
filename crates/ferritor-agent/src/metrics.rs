@@ -56,8 +56,9 @@ impl std::str::FromStr for Exporter {
     }
 }
 
-/// `[metrics]`'s settings given another way (the CSI provider's command
-/// line or environment), each over the file's own.
+/// `[metrics]`'s settings given another way (the agent's or the CSI
+/// provider's command line or environment), each over the file's own, at
+/// every load and reload: what takes a restart can live in a pod's spec.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct MetricsOverrides {
     pub exporter: Option<Exporter>,
@@ -67,9 +68,7 @@ pub struct MetricsOverrides {
 
 impl MetricsOverrides {
     /// `raw` with every setting given here in its place, and the names of
-    /// the file's own settings that gives way over (for the log). The CSI
-    /// provider's alone, which is Unix only.
-    #[cfg(unix)]
+    /// the file's own settings that gives way over (for the log).
     pub(crate) fn over(&self, raw: Option<RawMetrics>) -> (Option<RawMetrics>, Vec<&'static str>) {
         if *self == Self::default() {
             return (raw, Vec::new());

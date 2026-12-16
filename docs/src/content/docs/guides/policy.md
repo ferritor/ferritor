@@ -16,7 +16,7 @@ both.
 |---|---|---|
 | For | the operators, and anything that mustn't depend on the database | the applications |
 | May grant | any action | secret actions only (read, write, delete, list, label) |
-| Managed by | editing the file, then SIGHUP | `ferritor policy`, the gRPC `PolicyService` or the JSON API, with the `policy` action |
+| Managed by | editing the file (reloaded when it changes, or at SIGHUP) | `ferritor policy`, the gRPC `PolicyService` or the JSON API, with the `policy` action |
 | In force | always (secret grants only matter unsealed) | while unsealed, once verified |
 | Required in secured mode | at least one rule | none |
 
@@ -332,8 +332,8 @@ Things worth knowing:
 
 ## Reloading and the audit log
 
-SIGHUP reloads the config rules without a restart, and reloads the stored
-policies too. Each check uses the rules in force; a call already authorized
+An edit to the file reloads the config rules without a restart, within
+seconds; so does SIGHUP, which reloads the stored policies too. Each check uses the rules in force; a call already authorized
 finishes under the old. An invalid new config is refused and the running
 one stays. The audit log names what's in force at startup and on every
 change (`policy_loaded`, `policy_reload` with `source`: `config`,

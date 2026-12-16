@@ -194,10 +194,32 @@ pub struct Issued {
 /// Loads every issuer's keys: a file that doesn't load is an error (the
 /// config points at it); a URL that doesn't answer is logged, and its
 /// tokens refused until a fetch succeeds.
-async fn load_keys(identity: &Identity) -> Result<Vec<Arc<IssuerKeys>>, String> {
+/// Every issuer's keys, loaded. A URL that can't be fetched now keeps the
+/// keys `previous` fetched from it before (a reload while the issuer is
+/// down mustn't refuse its tokens until the next fetch succeeds); with none,
+/// its tokens are refused until a fetch succeeds.
+async fn load_keys(
+    identity: &Identity,
+    previous: Option<&State>,
+) -> Result<Vec<Arc<IssuerKeys>>, String> {
     let mut all = Vec::with_capacity(identity.issuers.len());
     for issuer in &identity.issuers {
         let keys = Arc::new(IssuerKeys::new(issuer.jwks.clone()));
+        let kept = previous.and_then(|state| {
+            state
+                .identity
+                .issuers
+                .iter()
+                .zip(&state.keys)
+                // Its own, never another issuer's at the same URL (which
+                // may have none), and only if it has keys to keep.
+                .find(|(before, keys)| {
+                    before.name == issuer.name
+                        && before.jwks == issuer.jwks
+                        && keys.current().is_some()
+                })
+                .map(|(_, keys)| Arc::clone(keys))
+        });
         match (keys.load().await, &issuer.jwks) {
             (Ok(count), _) => {
                 tracing::info!(
@@ -209,11 +231,22 @@ async fn load_keys(identity: &Identity) -> Result<Vec<Arc<IssuerKeys>>, String> 
             (Err(error), JwksSource::File(_)) => {
                 return Err(format!("identity.issuer {:?}: {error}", issuer.name));
             }
-            (Err(error), JwksSource::Url { .. }) => tracing::warn!(
-                issuer = issuer.name,
-                error,
-                "fetching the token issuer's keys failed: its tokens are refused until a fetch succeeds"
-            ),
+            (Err(error), JwksSource::Url { .. }) => {
+                if let Some(kept) = kept {
+                    tracing::warn!(
+                        issuer = issuer.name,
+                        error,
+                        "fetching the token issuer's keys failed: keeping the ones fetched before"
+                    );
+                    all.push(kept);
+                    continue;
+                }
+                tracing::warn!(
+                    issuer = issuer.name,
+                    error,
+                    "fetching the token issuer's keys failed: its tokens are refused until a fetch succeeds"
+                );
+            }
         }
         all.push(keys);
     }
@@ -222,7 +255,7 @@ async fn load_keys(identity: &Identity) -> Result<Vec<Arc<IssuerKeys>>, String> 
 
 impl Exchange {
     pub async fn new(seal: Arc<Seal>, gate: Arc<Gate>, identity: Identity) -> Result<Self, String> {
-        let keys = load_keys(&identity).await?;
+        let keys = load_keys(&identity, None).await?;
         let trust = Arc::new(Trust::new(Arc::clone(&seal), &identity));
         Ok(Self {
             seal,
@@ -254,8 +287,8 @@ impl Exchange {
             });
             return Ok(());
         };
-        let keys = load_keys(&identity).await?;
         let current = self.state();
+        let keys = load_keys(&identity, Some(&current)).await?;
         identity.listen_addr = current.identity.listen_addr;
         self.trust.reload(Some(&identity));
         *self.state.write().unwrap_or_else(PoisonError::into_inner) =
@@ -525,4 +558,91 @@ async fn fetch_unbounded(url: &str, ca: Option<&Path>) -> Result<Vec<u8>, String
         .await
         .map_err(|e| format!("{url}: {e}"))?;
     Ok(body.to_bytes().to_vec())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::num::NonZeroU32;
+
+    use ferritor_testkit::jwt::TokenIssuer;
+
+    use super::*;
+    use crate::identity::{DEFAULT_LIFETIME, DEFAULT_MAX_TOKEN_AGE, Issuer};
+
+    fn identity(jwks: JwksSource) -> Identity {
+        issuers(&[("k8s", jwks)])
+    }
+
+    fn issuers(issuers: &[(&str, JwksSource)]) -> Identity {
+        Identity {
+            listen_addr: "127.0.0.1:7071".parse().unwrap(),
+            lifetime: DEFAULT_LIFETIME,
+            issuers: issuers
+                .iter()
+                .map(|(name, jwks)| Issuer {
+                    name: (*name).to_owned(),
+                    iss: "https://k8s.example".to_owned(),
+                    audience: "ferritor".to_owned(),
+                    max_token_age: DEFAULT_MAX_TOKEN_AGE,
+                    exchange_burst: NonZeroU32::new(10).unwrap(),
+                    login: false,
+                    lifetime: None,
+                    jwks: jwks.clone(),
+                    mappings: Vec::new(),
+                    not_before: None,
+                })
+                .collect(),
+            revoked: Vec::new(),
+        }
+    }
+
+    /// A reload while a URL issuer is down keeps the keys fetched from it
+    /// before, so its tokens aren't refused until the next fetch succeeds;
+    /// a first load has nothing to keep.
+    #[tokio::test]
+    async fn a_reload_keeps_a_url_issuers_keys_its_fetch_cant_get() {
+        let issuing = TokenIssuer::new(&std::env::temp_dir()).unwrap();
+        let fetched = Jwks::parse(&std::fs::read(&issuing.jwks).unwrap()).unwrap();
+        // Nothing listens there: every fetch fails.
+        let down = JwksSource::Url {
+            url: "https://127.0.0.1:1/jwks".to_owned(),
+            ca: None,
+        };
+        let held = Arc::new(IssuerKeys::new(down.clone()));
+        *held.current.write().unwrap() = Some(Arc::new(fetched));
+        let before = State {
+            identity: identity(down.clone()),
+            keys: vec![Arc::clone(&held)],
+        };
+
+        let reloaded = load_keys(&identity(down.clone()), Some(&before))
+            .await
+            .unwrap();
+        assert!(Arc::ptr_eq(&reloaded[0], &held));
+        assert!(reloaded[0].current().is_some(), "the keys fetched before");
+
+        // Another source: nothing of the old one's keys.
+        let elsewhere = JwksSource::Url {
+            url: "https://127.0.0.1:1/other".to_owned(),
+            ca: None,
+        };
+        let moved = load_keys(&identity(elsewhere), Some(&before))
+            .await
+            .unwrap();
+        assert!(moved[0].current().is_none());
+        let first = load_keys(&identity(down.clone()), None).await.unwrap();
+        assert!(first[0].current().is_none());
+
+        // Two issuers at one URL, the first with nothing fetched yet: each
+        // keeps its own, the second never gets the first's empty cache.
+        let both = issuers(&[("a", down.clone()), ("b", down.clone())]);
+        let empty = Arc::new(IssuerKeys::new(down.clone()));
+        let before = State {
+            identity: both.clone(),
+            keys: vec![empty, Arc::clone(&held)],
+        };
+        let reloaded = load_keys(&both, Some(&before)).await.unwrap();
+        assert!(reloaded[0].current().is_none());
+        assert!(Arc::ptr_eq(&reloaded[1], &held));
+    }
 }

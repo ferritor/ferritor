@@ -1,15 +1,20 @@
 ---
 title: 'Configuration'
-description: 'Dev and secured mode, every setting in ferritor.toml with its default, environment variables, and what reloads on SIGHUP.'
+description: 'Dev and secured mode, every setting in ferritor.toml with its default, environment variables, and what reloads without a restart.'
 seo:
   title: 'ferritor configuration reference: every setting'
 ---
 
 The server reads an optional `ferritor.toml` in its working directory,
 overridden by `FERRITOR_*` environment variables (nested keys with `__`, e.g.
-`FERRITOR_TLS__CERT`). Policies can only come from `ferritor.toml`. It
-takes no arguments: `--version` and `--help` print and exit, and any other
-is refused (exit code 2) before anything is read, rather than ignored.
+`FERRITOR_TLS__CERT`), setting by setting, at startup and at every reload:
+a variable wins over the file, the file over the default. Policies can only
+come from `ferritor.toml`. It takes no arguments: `--version` and `--help`
+print and exit, and any other is refused (exit code 2) before anything is
+read, rather than ignored (a command line is any local user's to read, and
+the database URLs carry passwords). In a pod, put what takes a restart (the
+listeners, the databases, `[metrics]`) in its environment and what reloads
+in the ConfigMap: a change to the pod's spec restarts the server anyway.
 
 **`ferritor.example.toml`** documents every setting with its default: copy it
 to `ferritor.toml` (gitignored) and edit. As shipped it's a dev-mode config;
@@ -340,18 +345,25 @@ The CLI over TLS: `--addr https://…` with `--ca`, `--cert` and `--key` (or
 
 ## Reloading without a restart
 
-`SIGHUP` reloads, while serving:
+The server looks at `ferritor.toml` every 5 seconds, and at the files it
+names that a reload reads (the server certificate and key, the CRLs,
+`[identity]`'s JWKS files): when one changes (an edit, a ConfigMap's or a
+Secret's update, a renewal by cert-manager), it reloads, with no signal.
+`SIGHUP` reloads too, and is the only way to reopen the audit log's file
+or refresh the keyring and the stored policies at once. Either reloads, while serving:
 
-- the audit log's file, first: the chain ends in the old file and a new one
-  starts at the path, so logrotate can rename it, then signal
-  ([audit log](/operations/audit#the-file));
+- at `SIGHUP` only, the audit log's file, first: the chain ends in the old
+  file and a new one starts at the path, so logrotate can rename it, then
+  signal ([audit log](/operations/audit#the-file));
 - the `[[policy]]` (each check uses the current one; a call already
-  authorized finishes under the old), and the stored policies;
+  authorized finishes under the old);
 - in secured mode, the server certificate and key (new handshakes present
   them, so renewing a short-lived certificate needs no restart) and the CRLs
   (applied to open connections too);
-- the keyring, in its own task, so a policy reload (how access is revoked in
-  a hurry) never waits behind it;
+- at `SIGHUP` only, the keyring and the stored policies, in their own task,
+  so a policy reload (how access is revoked in a hurry) never waits behind
+  them (both have their own refresh too: `keyring_refresh_secs`,
+  `policy_refresh_secs`);
 - the rotation reminders' ages (`rotation_max_age_days`, `kek_max_age_days`,
   `root_key_max_age_days`, `rotation_warn_days`), for every due date from
   then on;

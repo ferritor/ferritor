@@ -102,7 +102,8 @@ all_paths = true
   segments ([identity patterns](/guides/policy#identity-patterns)), so
   adding a person to the group is all it takes. Stored policies may use
   patterns too, for secret actions.
-- Settings reload on SIGHUP, as for every issuer
+- Settings reload when `ferritor.toml` changes, or at SIGHUP, as for every
+  issuer
   ([configuration](/reference/configuration#identity)).
 
 ## Signing in
@@ -145,7 +146,8 @@ token must still be valid at the exchange, and every check of
 
 - someone removed at the provider, or from a group, keeps their
   certificate until it expires; to end it at once, add a cutoff for them
-  (`[[identity.revoke]]`, `identity = "sso/admins/alice"`) and SIGHUP.
+  (`[[identity.revoke]]`, `identity = "sso/admins/alice"`), reloaded
+  within seconds (or at SIGHUP).
   It refuses their certificates issued before it, and their ID tokens
   issued before it too (by `iat`): a token from before the cutoff, still
   carrying the groups they had, buys no new certificate. A sign-in after

@@ -27,14 +27,14 @@ const NAME: &str = "ferritor-agent";
 
 /// The dispatcher calls `service_main` with the arguments the service was
 /// started with, not the command line, so the config travels here.
-static CONFIG: OnceLock<PathBuf> = OnceLock::new();
+static CONFIG: OnceLock<(PathBuf, crate::MetricsOverrides)> = OnceLock::new();
 static EXIT: OnceLock<ExitCode> = OnceLock::new();
 
 /// Runs the agent as a service if the service control manager started this
 /// process, returning once the service has stopped; `None` if it didn't
 /// (a console, a scheduled task), for `run` to go on as usual.
-pub fn run_if_service(config: &Path) -> Option<ExitCode> {
-    if CONFIG.set(config.to_path_buf()).is_err() {
+pub fn run_if_service(config: &Path, metrics: &crate::MetricsOverrides) -> Option<ExitCode> {
+    if CONFIG.set((config.to_path_buf(), metrics.clone())).is_err() {
         return Some(ExitCode::FAILURE);
     }
     match service_dispatcher::start(NAME, ffi_service_main) {
@@ -54,10 +54,10 @@ pub fn run_if_service(config: &Path) -> Option<ExitCode> {
 define_windows_service!(ffi_service_main, service_main);
 
 fn service_main(_arguments: Vec<std::ffi::OsString>) {
-    let Some(config) = CONFIG.get() else {
+    let Some((config, metrics)) = CONFIG.get() else {
         return;
     };
-    if let Err(e) = run_service(config) {
+    if let Err(e) = run_service(config, metrics) {
         tracing::error!(error = %crate::error_chain(&e), "the service control manager refused a status");
     }
 }
@@ -78,7 +78,7 @@ fn status(
     }
 }
 
-fn run_service(config: &Path) -> windows_service::Result<()> {
+fn run_service(config: &Path, metrics: &crate::MetricsOverrides) -> windows_service::Result<()> {
     let stop = Arc::new(tokio::sync::Notify::new());
     let stopping = Arc::clone(&stop);
     // `sc.exe control <name> paramchange`: the SIGHUP of a service.
@@ -125,6 +125,7 @@ fn run_service(config: &Path) -> windows_service::Result<()> {
     let code = crate::block_on(crate::serve_until(
         config,
         crate::Mode::Run,
+        metrics.clone(),
         stopped,
         Some(reload),
         |message| tracing::error!("{message}"),

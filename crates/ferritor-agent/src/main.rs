@@ -1,12 +1,13 @@
 use std::io::IsTerminal as _;
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
-use clap::{Parser, Subcommand};
+use clap::{Args, Parser, Subcommand};
 use ferritor_agent::agent::{Agent, error_chain};
 use ferritor_agent::config::Config;
-use ferritor_agent::metrics;
+use ferritor_agent::metrics::{self, Exporter, MetricsOverrides};
 use ferritor_agent::run::Reloading;
 use tracing_subscriber::EnvFilter;
 
@@ -28,6 +29,8 @@ enum Command {
     Run {
         #[arg(long, env = "FERRITOR_AGENT_CONFIG")]
         config: PathBuf,
+        #[command(flatten)]
+        metrics: MetricsArgs,
         /// Where the logs go, appended, instead of stderr: a service has
         /// no console.
         #[cfg(windows)]
@@ -39,6 +42,8 @@ enum Command {
     Once {
         #[arg(long, env = "FERRITOR_AGENT_CONFIG")]
         config: PathBuf,
+        #[command(flatten)]
+        metrics: MetricsArgs,
         /// How long to keep retrying an unreachable or unready server.
         #[arg(long, default_value_t = 60)]
         wait_secs: u64,
@@ -50,6 +55,8 @@ enum Command {
     Exec {
         #[arg(long, env = "FERRITOR_AGENT_CONFIG")]
         config: PathBuf,
+        #[command(flatten)]
+        metrics: MetricsArgs,
         /// How long to keep retrying an unreachable or unready server
         /// before the command first starts.
         #[arg(long, default_value_t = 60)]
@@ -58,6 +65,31 @@ enum Command {
         #[arg(last = true, required = true, num_args = 1..)]
         command: Vec<std::ffi::OsString>,
     },
+}
+
+/// `[metrics]` set up once, at startup: each over the config file's own,
+/// which a reload can't change (a pod's spec, not its ConfigMap).
+#[derive(Args, Clone)]
+struct MetricsArgs {
+    /// otlp, prometheus or none, over the file's `[metrics] exporter`.
+    #[arg(long, env = "FERRITOR_AGENT_METRICS_EXPORTER")]
+    metrics_exporter: Option<Exporter>,
+    /// Over the file's `[metrics] listen_addr`.
+    #[arg(long, env = "FERRITOR_AGENT_METRICS_LISTEN_ADDR")]
+    metrics_listen_addr: Option<SocketAddr>,
+    /// Over the file's `[metrics] tls` (false: plaintext off loopback).
+    #[arg(long, env = "FERRITOR_AGENT_METRICS_TLS")]
+    metrics_tls: Option<bool>,
+}
+
+impl From<MetricsArgs> for MetricsOverrides {
+    fn from(args: MetricsArgs) -> Self {
+        Self {
+            exporter: args.metrics_exporter,
+            listen_addr: args.metrics_listen_addr,
+            tls: args.metrics_tls,
+        }
+    }
 }
 
 /// What the agent does with its config.
@@ -81,12 +113,16 @@ fn main() -> ExitCode {
     let cli = Cli::parse();
     match cli.command {
         #[cfg(not(windows))]
-        Command::Run { config } => {
+        Command::Run { config, metrics } => {
             log_to_stderr();
-            block_on(serve(&config, Mode::Run))
+            block_on(serve(&config, Mode::Run, metrics.into()))
         }
         #[cfg(windows)]
-        Command::Run { config, log_file } => {
+        Command::Run {
+            config,
+            metrics,
+            log_file,
+        } => {
             match &log_file {
                 Some(path) => {
                     if let Err(e) = log_to(path) {
@@ -96,18 +132,28 @@ fn main() -> ExitCode {
                 }
                 None => log_to_stderr(),
             }
-            if let Some(code) = service::run_if_service(&config) {
+            let metrics = MetricsOverrides::from(metrics);
+            if let Some(code) = service::run_if_service(&config, &metrics) {
                 return code;
             }
-            block_on(serve(&config, Mode::Run))
+            block_on(serve(&config, Mode::Run, metrics))
         }
-        Command::Once { config, wait_secs } => {
+        Command::Once {
+            config,
+            metrics,
+            wait_secs,
+        } => {
             log_to_stderr();
-            block_on(serve(&config, Mode::Once(Duration::from_secs(wait_secs))))
+            block_on(serve(
+                &config,
+                Mode::Once(Duration::from_secs(wait_secs)),
+                metrics.into(),
+            ))
         }
         #[cfg(unix)]
         Command::Exec {
             config,
+            metrics,
             wait_secs,
             command,
         } => {
@@ -115,6 +161,7 @@ fn main() -> ExitCode {
             block_on(serve(
                 &config,
                 Mode::Exec(Duration::from_secs(wait_secs), command),
+                metrics.into(),
             ))
         }
     }
@@ -178,8 +225,8 @@ fn block_on(future: impl Future<Output = ExitCode>) -> ExitCode {
 
 /// Loads the config and runs the agent as `mode` says, until stopped by a
 /// signal, Ctrl+C or a console's close (or, once, done).
-async fn serve(path: &Path, mode: Mode) -> ExitCode {
-    serve_until(path, mode, stopped(), None, |message| {
+async fn serve(path: &Path, mode: Mode, metrics: MetricsOverrides) -> ExitCode {
+    serve_until(path, mode, metrics, stopped(), None, |message| {
         eprintln!("error: {message}")
     })
     .await
@@ -192,6 +239,7 @@ async fn serve(path: &Path, mode: Mode) -> ExitCode {
 async fn serve_until(
     path: &Path,
     mode: Mode,
+    metrics: MetricsOverrides,
     stop: impl Future<Output = ()>,
     reload: Option<std::sync::Arc<tokio::sync::Notify>>,
     fail: fn(&str),
@@ -199,13 +247,13 @@ async fn serve_until(
     let once = matches!(mode, Mode::Once(_));
     // Before the config is read, so an edit while it's read is a change.
     let reloading = (!once).then(|| {
-        let reloading = reloading(path);
+        let reloading = reloading(path).with_metrics(metrics.clone());
         match reload {
             Some(reload) => reloading.on_request(reload, "the service's paramchange"),
             None => reloading,
         }
     });
-    let config = match Config::load(path) {
+    let config = match Config::load_overridden(path, &metrics) {
         Ok(config) => config,
         Err(e) => {
             fail(&format!("{}: {}", path.display(), error_chain(&e)));

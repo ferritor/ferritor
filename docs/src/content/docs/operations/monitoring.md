@@ -41,7 +41,7 @@ The Prometheus listener, per binary:
 
 | | Default `listen_addr` | Off loopback |
 |---|---|---|
-| Server | `127.0.0.1:9464` | TLS with the server's certificate (secured mode; renewed with it on SIGHUP), with `client_ca` a scraper must present a certificate from that CA; plaintext only with `tls = false` |
+| Server | `127.0.0.1:9464` | TLS with the server's certificate (secured mode; renewed with it), with `client_ca` a scraper must present a certificate from that CA; plaintext only with `tls = false` |
 | Agent | `127.0.0.1:9465` | plaintext only, with `tls = false` said (it has no certificate to serve with) |
 | CSI provider | `127.0.0.1:9466` | the same as the agent's |
 
@@ -266,10 +266,13 @@ listen_addr = "0.0.0.0:9465"   # the provider's: 9466
 tls = false
 ```
 
-The provider takes these in its environment too, over its file's
-(`FERRITOR_CSI_PROVIDER_METRICS_EXPORTER`, `_LISTEN_ADDR`, `_TLS`): set
-there, in the DaemonSet, a change rolls the providers rather than waiting
-for a restart ([CSI](/guides/csi#running-it)).
+The agent and the provider take these in their environment too, over
+their file's (`FERRITOR_AGENT_METRICS_EXPORTER` and
+`FERRITOR_CSI_PROVIDER_METRICS_EXPORTER`, `_LISTEN_ADDR`, `_TLS`; or
+flags): set there, in the pod's spec, a change restarts them rather than
+waiting for one ([agent](/guides/agent#metrics), [CSI](/guides/csi#running-it)).
+The server's own come from its environment the same way
+(`FERRITOR_METRICS__EXPORTER`, [configuration](/reference/configuration)).
 
 ```yaml
 # The agent's container (a sidecar), or the provider's DaemonSet:

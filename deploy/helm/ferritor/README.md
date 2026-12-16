@@ -41,8 +41,9 @@ helm install ferritor deploy/helm/ferritor --namespace ferritor-system \
   the release `ferritor` in `ferritor-system`), as must the provider's
   `server` and `exchange` addresses, which default to it.
 - **Settings are the server's own**: `ferritor.toml` in the Secret, not
-  values here; a change to it takes a restart (`kubectl -n
-  ferritor-system rollout restart deploy/ferritor`), and every new pod
-  starts sealed.
+  values here. An edit to it, or a renewed certificate or CRL there, is
+  reloaded in place (the configuration reference says what reloads); the
+  rest takes a restart (`kubectl -n ferritor-system rollout restart
+  deploy/ferritor`), and every new pod starts sealed.
 
 `values.yaml` lists every value, with what it's for.

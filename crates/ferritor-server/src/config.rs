@@ -1270,6 +1270,76 @@ pub const KNOWN_KEYS: &[&str] = &[
 /// default. (Serde's
 /// `deny_unknown_fields` can't do this on `Settings`: it would also see
 /// every `FERRITOR_*` variable, the CLI's included.)
+/// The names the settings file may have: what `config::File::with_name`
+/// looks for, `ferritor` with each format's extension.
+const SETTINGS_FILES: &[&str] = &[
+    "ferritor.toml",
+    "ferritor.json",
+    "ferritor.yaml",
+    "ferritor.yml",
+    "ferritor.ini",
+    "ferritor.ron",
+    "ferritor.json5",
+];
+
+/// The files a reload reads, each as a digest of its content as last
+/// looked at (`None`: absent or unreadable): the settings file and the
+/// files it names that a reload re-reads (the server certificate and key,
+/// the CRLs, `[identity]`'s JWKS files). Digests, never the bytes: the key
+/// isn't kept a moment longer than it's read for.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WatchedFiles(Vec<(PathBuf, Option<[u8; 32]>)>);
+
+impl WatchedFiles {
+    /// The settings file, as it is now: taken before the settings load, so
+    /// an edit while they're read is a change.
+    pub fn settings_file() -> Self {
+        Self(
+            SETTINGS_FILES
+                .iter()
+                .map(|name| digest(Path::new(name)))
+                .collect(),
+        )
+    }
+
+    /// These files looked at again.
+    #[must_use]
+    pub fn again(&self) -> Self {
+        Self(self.0.iter().map(|(path, _)| digest(path)).collect())
+    }
+
+    /// The files `settings` makes a reload read: these as they were seen
+    /// (taken before `settings` loaded), and any it names they don't hold,
+    /// read now, before the reload reads them; a file it no longer names
+    /// is dropped.
+    #[must_use]
+    pub fn for_settings(mut self, settings: &Settings) -> Self {
+        let mut named: Vec<PathBuf> = SETTINGS_FILES.iter().map(PathBuf::from).collect();
+        if let Some(tls) = &settings.tls {
+            named.extend([tls.cert.clone(), tls.key.clone()]);
+            named.extend(tls.crl.clone());
+        }
+        if let Some(identity) = &settings.identity {
+            named.extend(identity.issuer.iter().filter_map(|i| i.jwks_file.clone()));
+        }
+        self.0.retain(|(path, _)| named.contains(path));
+        for path in named {
+            if !self.0.iter().any(|(held, _)| *held == path) {
+                self.0.push(digest(&path));
+            }
+        }
+        self
+    }
+}
+
+fn digest(path: &Path) -> (PathBuf, Option<[u8; 32]>) {
+    use sha2::Digest as _;
+    let digest = std::fs::read(path)
+        .ok()
+        .map(|bytes| sha2::Sha256::digest(Zeroizing::new(bytes).as_slice()).into());
+    (path.to_owned(), digest)
+}
+
 fn ensure_known_keys(file: &impl config::Source) -> Result<(), config::ConfigError> {
     let keys = file.collect()?;
     let mut unknown: Vec<&String> = keys
@@ -1960,6 +2030,57 @@ mod tests {
         .map_err(|e| e.to_string())
     }
 
+    /// The files a reload reads: a change to any is seen, a file the
+    /// settings no longer name is dropped, one they newly name is taken as
+    /// it is when they load.
+    #[test]
+    fn the_watched_files_follow_the_settings() {
+        let dir = std::env::temp_dir().join(format!("ferritor-watch-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = |name: &str, text: &str| {
+            let path = dir.join(name);
+            std::fs::write(&path, text).unwrap();
+            path.to_str().unwrap().to_owned()
+        };
+        let (cert, key, crl) = (
+            file("s.pem", "c1"),
+            file("s-key.pem", "k1"),
+            file("c.crl", "r1"),
+        );
+        let secured = |cert: &str, key: &str, crl: Option<&str>| {
+            let tls = TLS
+                .replace("\"server.pem\"", &format!("{cert:?}"))
+                .replace("\"server-key.pem\"", &format!("{key:?}"));
+            let crl = crl.map(|c| format!("crl = {c:?}")).unwrap_or_default();
+            parse(&format!("{tls}\n{crl}\n{POLICY}")).unwrap()
+        };
+        let held = |watched: &WatchedFiles, path: &str| {
+            watched
+                .0
+                .iter()
+                .find(|(held, _)| held == Path::new(path))
+                .map(|(_, digest)| digest.is_some())
+        };
+        let watched = WatchedFiles::settings_file().for_settings(&secured(&cert, &key, None));
+        assert_eq!(watched.again(), watched, "nothing changed");
+        assert_eq!(held(&watched, &cert), Some(true));
+        assert_eq!(held(&watched, &key), Some(true));
+        assert_eq!(held(&watched, &crl), None);
+
+        // The key renewed in place: a change.
+        std::fs::write(&key, "k2").unwrap();
+        let current = watched.again();
+        assert_ne!(current, watched);
+
+        // A CRL added: watched from then on; the key no longer named, dropped.
+        let watched = current.for_settings(&secured(&cert, &cert, Some(&crl)));
+        assert_eq!(held(&watched, &crl), Some(true));
+        assert_eq!(held(&watched, &key), None);
+        std::fs::write(&crl, "r2").unwrap();
+        assert_ne!(watched.again(), watched);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn plain_and_nested_variables_are_both_read() {
         let base = [
@@ -1970,6 +2091,15 @@ mod tests {
         let settings = from_env(&base).unwrap();
         assert_eq!(settings.database_timeout_ms, 7000);
         assert!(settings.tls.is_none());
+
+        // A section's key, as a pod's spec sets what takes a restart.
+        let mut with_metrics = base.to_vec();
+        with_metrics.push(("FERRITOR_METRICS__EXPORTER", "none"));
+        let settings = from_env(&with_metrics).unwrap();
+        assert!(matches!(
+            settings.metrics.exporter,
+            Some(MetricsExporter::None)
+        ));
 
         // [tls] from variables; a policy can only come from the file.
         let mut with_tls = base.to_vec();

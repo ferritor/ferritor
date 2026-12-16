@@ -12,7 +12,7 @@ use ferritor_keystore::Keystore;
 use ferritor_server::audit::{AuditLog, Drain, Gate, PolicyReload};
 use ferritor_server::authz::StoredPolicies;
 use ferritor_server::config::{
-    self, CertificatePem, PrometheusListener, ReloadError, ReloadedPolicy, Settings,
+    self, CertificatePem, PrometheusListener, ReloadError, ReloadedPolicy, Settings, WatchedFiles,
 };
 use ferritor_server::crl::StaleWatch;
 use ferritor_server::destroy::Destroy;
@@ -216,15 +216,24 @@ struct Reloaded {
     profiles: Arc<Profiles>,
 }
 
-/// On every SIGHUP, reopens the audit log's file (logrotate), re-reads the
-/// settings and reloads what can change while serving: the `[[policy]]` (swapped into the gate) and, in secured
-/// mode, the server certificate and key (new handshakes present them), so
-/// renewing a short-lived certificate needs no restart, and the CRLs (for
-/// every request from now on, open connections too). Everything else
-/// takes effect on restart. Whatever fails to reload keeps running as it
-/// was, and says so loudly; every attempt is audited, with fingerprints.
-async fn reload_on_hangup(
+/// How often the settings file and the files it names are looked at.
+const SETTINGS_CHECK: Duration = Duration::from_secs(5);
+
+/// On every SIGHUP, and whenever the settings file or a file it names
+/// changes (looked at every `SETTINGS_CHECK`: a ConfigMap's or a Secret's
+/// update lands in the file without a signal), re-reads the settings and
+/// reloads what can change while serving: the `[[policy]]` (swapped into
+/// the gate) and, in secured mode, the server certificate and key (new
+/// handshakes present them), so renewing a short-lived certificate needs
+/// no restart, and the CRLs (for every request from now on, open
+/// connections too). SIGHUP alone also reopens the audit log's file
+/// (logrotate's signal) and refreshes the keyring and the stored policies.
+/// Everything else takes effect on restart. Whatever fails to reload keeps
+/// running as it was, and says so loudly; every attempt is audited, with
+/// fingerprints.
+async fn keep_reloading(
     mut hangup: Signal,
+    mut watched: WatchedFiles,
     tls: Option<ServerTls>,
     seal: Arc<Seal>,
     gate: Arc<Gate>,
@@ -236,21 +245,44 @@ async fn reload_on_hangup(
         schedule,
         profiles,
     } = reloaded;
-    while hangup.recv().await.is_some() {
-        // First, so everything this reload records lands in the new file.
-        gate.reopen_audit_log();
-        // The keyring too: independent of the settings file. In its own
-        // task, so the policy reload (how access is revoked in a hurry)
-        // doesn't wait behind the admin lock or a slow keys database.
-        tokio::spawn({
-            let (seal, gate) = (Arc::clone(&seal), Arc::clone(&gate));
-            async move {
-                keyring::refresh(&seal, &gate, "sighup", None, true)
-                    .await
-                    .ok();
-                refresh_policies(&seal, &gate, "sighup", true).await;
+    let mut ticks =
+        tokio::time::interval_at(tokio::time::Instant::now() + SETTINGS_CHECK, SETTINGS_CHECK);
+    ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        let signalled = tokio::select! {
+            received = hangup.recv() => {
+                if received.is_none() {
+                    return;
+                }
+                true
             }
-        });
+            _ = ticks.tick() => false,
+        };
+        // Looked at before the settings load, so an edit while they're
+        // read is a change next time.
+        let current = watched.again();
+        if signalled {
+            // First, so everything this reload records lands in the new file.
+            gate.reopen_audit_log();
+            // The keyring too: independent of the settings file. In its own
+            // task, so the policy reload (how access is revoked in a hurry)
+            // doesn't wait behind the admin lock or a slow keys database.
+            tokio::spawn({
+                let (seal, gate) = (Arc::clone(&seal), Arc::clone(&gate));
+                async move {
+                    keyring::refresh(&seal, &gate, "sighup", None, true)
+                        .await
+                        .ok();
+                    refresh_policies(&seal, &gate, "sighup", true).await;
+                }
+            });
+        } else if current == watched {
+            continue;
+        } else {
+            tracing::info!("the settings file, or a file it names, changed: reloading");
+        }
+        // A load that fails waits for the next change, not the next tick.
+        watched = current;
         let settings = match Settings::load() {
             Ok(settings) => settings,
             Err(e) => {
@@ -264,6 +296,7 @@ async fn reload_on_hangup(
                 continue;
             }
         };
+        watched = watched.for_settings(&settings);
         match settings.limits() {
             Ok(limits) => {
                 tracing::info!("reloaded the rate limits");
@@ -328,13 +361,12 @@ async fn reload_on_hangup(
                 tracing::info!(
                     rules = info.rules,
                     fingerprint = info.fingerprint,
-                    "reloaded the [[policy]] (settings other than it, the server certificate \
-                     and the CRLs take effect on restart)"
+                    "reloaded the [[policy]]"
                 );
                 gate.reload_policy(PolicyReload::Reloaded(authz, info));
             }
             Ok(None) => {
-                tracing::info!("SIGHUP in dev mode: no policy to reload");
+                tracing::info!("dev mode: no policy to reload");
                 gate.reload_policy(PolicyReload::Skipped("dev mode: no policy"));
             }
             Err(e) => {
@@ -456,7 +488,7 @@ async fn warn_when_crls_go_stale(tls: ServerTls) {
                 issuer = stale.issuer,
                 next_update = stale.next_update,
                 "a CRL in force went past its nextUpdate: still used, but it may be missing \
-                 revocations (renew it and send SIGHUP)"
+                 revocations (renew it: the server picks the new file up)"
             );
         }
     }
@@ -704,7 +736,11 @@ async fn main() -> anyhow::Result<()> {
     let first_signal = watch_signals(Arc::clone(&serving), Arc::clone(&audit_for_signals))?;
     // Installed now: SIGHUP's default action would end the process.
     let hangup = signal(SignalKind::hangup()).context("installing the SIGHUP handler")?;
+    // Before the settings load and before the files they name are read, so
+    // an edit meanwhile is a change.
+    let watching = WatchedFiles::settings_file();
     let settings = Settings::load().context("loading settings")?;
+    let watched = watching.for_settings(&settings);
     let security = settings
         .security()
         .context("setting up TLS and the policy")?;
@@ -858,7 +894,7 @@ async fn main() -> anyhow::Result<()> {
         root_key_days = policy.root_key_max_age_days,
         warn_days = policy.warn_days,
         classes = ?policy.classes(),
-        "rotation reminders (reloaded on SIGHUP; a reminder, never a refusal)"
+        "rotation reminders (reloaded with the settings; a reminder, never a refusal)"
     );
     let rotation = Arc::new(Rotation::new(policy));
     // The scheduled tasks' intervals, swapped on SIGHUP.
@@ -866,19 +902,19 @@ async fn main() -> anyhow::Result<()> {
     tracing::info!(
         purge_minutes = intervals.purge_minutes,
         rewrap_minutes = intervals.rewrap_minutes,
-        "scheduled tasks (reloaded on SIGHUP; one schedule shared by every server)"
+        "scheduled tasks (reloaded with the settings; one schedule shared by every server)"
     );
     let schedule = Arc::new(Schedule::new(intervals));
     // The generate profiles, swapped on SIGHUP.
     let loaded = settings.generate_profiles().map_err(anyhow::Error::msg)?;
     tracing::info!(
         profiles = ?loaded.keys().collect::<Vec<_>>(),
-        "generate profiles (reloaded on SIGHUP)"
+        "generate profiles (reloaded with the settings)"
     );
     let profiles = Arc::new(Profiles::new(loaded));
     tracing::info!(
         server_max_in_flight = limits.server_max_in_flight.get(),
-        "rate limits in force (reloaded on SIGHUP; the server-wide cap at restart)"
+        "rate limits in force (reloaded with the settings; the server-wide cap at restart)"
     );
     gate.use_limits(limits, database_timeout);
     tokio::spawn(end_quiet_limits(Arc::clone(&gate)));
@@ -890,7 +926,7 @@ async fn main() -> anyhow::Result<()> {
             Some(crls) => tracing::info!(
                 crls = crls.len(),
                 revoked = crls.iter().map(|crl| crl.revoked).sum::<usize>(),
-                "client certificates checked against CRLs (reloaded on SIGHUP)"
+                "client certificates checked against CRLs (reloaded when their files change)"
             ),
             None => tracing::info!(
                 "no [tls] crl: client certificates can't be revoked, only expire (keep them short-lived)"
@@ -968,8 +1004,9 @@ async fn main() -> anyhow::Result<()> {
         }
         _ => None,
     };
-    tokio::spawn(reload_on_hangup(
+    tokio::spawn(keep_reloading(
         hangup,
+        watched,
         security.tls.clone(),
         Arc::clone(&seal),
         Arc::clone(&gate),
