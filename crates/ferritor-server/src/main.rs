@@ -250,18 +250,53 @@ async fn keep_reloading(
     let mut ticks =
         tokio::time::interval_at(tokio::time::Instant::now() + SETTINGS_CHECK, SETTINGS_CHECK);
     ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // The files looked at aside, with what they were looked at against: a
+    // read that hangs (a stuck network file system) never holds up a
+    // SIGHUP, and its audit log's reopen.
+    let mut looking: Option<(WatchedFiles, tokio::task::JoinHandle<WatchedFiles>)> = None;
     loop {
-        let signalled = tokio::select! {
+        // The files as they are now, or `None` for a SIGHUP.
+        let looked = tokio::select! {
             received = hangup.recv() => {
                 if received.is_none() {
                     return;
                 }
-                true
+                None
             }
-            _ = ticks.tick() => false,
+            _ = ticks.tick(), if looking.is_none() => {
+                let before = watched.clone();
+                looking = Some((watched.clone(), tokio::task::spawn_blocking(move || before.again())));
+                continue;
+            }
+            looked = async {
+                match &mut looking {
+                    Some((_, task)) => task.await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                let Some((against, _)) = looking.take() else {
+                    continue;
+                };
+                match looked {
+                    // Looked at against what a reload has replaced since:
+                    // the next tick looks again.
+                    Ok(current) if against == watched => Some(current),
+                    Ok(_) => continue,
+                    Err(error) => {
+                        tracing::error!(%error, "looking at the settings files failed");
+                        continue;
+                    }
+                }
+            }
         };
         // On SIGHUP, the audit log reopened before any file is looked at.
-        let current = if signalled {
+        let current = if let Some(current) = looked {
+            if current == watched {
+                continue;
+            }
+            tracing::info!("the settings file, or a file it names, changed: reloading");
+            Some(current)
+        } else {
             // First, so everything this reload records lands in the new file.
             gate.reopen_audit_log();
             // The keyring too: independent of the settings file. In its own
@@ -277,13 +312,6 @@ async fn keep_reloading(
                 }
             });
             None
-        } else {
-            let current = watched.again();
-            if current == watched {
-                continue;
-            }
-            tracing::info!("the settings file, or a file it names, changed: reloading");
-            Some(current)
         };
         // Every file this reload reads, as a digest of the very bytes it
         // used: one changed while it's read (even changed and changed back)
@@ -366,7 +394,9 @@ async fn keep_reloading(
         // The [[policy]] and [identity] together or neither: a rule written
         // for the new issuers (or their mappings) never in force with the
         // old ones, nor the reverse. [identity] is checked and its files
-        // read first; what's left to apply can't fail.
+        // read first; what's left to apply can't fail. One exception: a
+        // [[policy]] that only takes grants away goes in without an
+        // [identity] that can't (a revocation never waits for it).
         let policy = settings
             .authz_for_reload(tls.is_some())
             .map_err(|e| error_chain(&e));
@@ -375,6 +405,14 @@ async fn keep_reloading(
             None => Ok(IdentityReload::Nothing),
         };
         let fetch = match (policy, identity) {
+            (Ok(policy), Ok(IdentityReload::Added)) => {
+                apply_policy_alone(
+                    policy,
+                    "[identity] was added: it takes effect on restart",
+                    &gate,
+                );
+                apply_identity(IdentityReload::Added, &gate)
+            }
             (Ok(policy), Ok(identity)) => {
                 // What [identity] admits goes in with the [[policy]], in one
                 // write: no request is admitted by one reload and decided
@@ -408,12 +446,10 @@ async fn keep_reloading(
                 }
                 false
             }
-            (Ok(_), Err(error)) => {
+            (Ok(policy), Err(error)) => {
                 tracing::error!(%error, "[identity] NOT RELOADED: still running the previous one");
                 gate.identity_reloaded(Err(error.clone()));
-                let error = format!("not reloaded without [identity], which didn't load: {error}");
-                tracing::error!(%error, "POLICY NOT RELOADED: still running the previous one");
-                gate.reload_policy(PolicyReload::Failed(error));
+                apply_policy_alone(policy, &format!("[identity] didn't load: {error}"), &gate);
                 false
             }
         };
@@ -487,6 +523,40 @@ fn apply_policy(policy: Option<ReloadedPolicy>, admitted: Option<Arc<Admitted>>,
             tracing::info!("dev mode: no policy to reload");
             gate.reload_policy_with(PolicyReload::Skipped("dev mode: no policy"), admitted);
         }
+    }
+}
+
+/// A reloaded `[[policy]]` whose `[identity]` can't go in with it (`why`):
+/// put in force only if it takes grants away from the one in force
+/// (`Policy::only_narrows`), which allows nothing new whatever `[identity]`
+/// admits, so a revocation never waits for a broken `[identity]`; else not
+/// reloaded.
+fn apply_policy_alone(policy: Option<ReloadedPolicy>, why: &str, gate: &Gate) {
+    let Some(reloaded) = &policy else {
+        // Dev mode: no rules to compare.
+        apply_policy(policy, None, gate);
+        return;
+    };
+    let narrows = reloaded.authz.as_policy().is_some_and(|new| {
+        gate.in_force()
+            .current()
+            .authz
+            .as_policy()
+            .is_some_and(|before| new.only_narrows(before))
+    });
+    if narrows {
+        tracing::warn!(
+            why,
+            "the [[policy]] goes in without [identity]: it only takes grants away"
+        );
+        apply_policy(policy, None, gate);
+    } else {
+        let error = format!(
+            "not reloaded without [identity] ({why}): it allows what the [[policy]] in force \
+             doesn't"
+        );
+        tracing::error!(%error, "POLICY NOT RELOADED: still running the previous one");
+        gate.reload_policy(PolicyReload::Failed(error));
     }
 }
 

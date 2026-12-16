@@ -380,9 +380,13 @@ or refresh the keyring and the stored policies at once. Either reloads, while se
   mappings and cutoffs, applied to open connections too. Removing the
   section refuses every certificate it issued; adding it needs a restart.
   It goes in with the `[[policy]]` or neither does: if a JWKS file doesn't
-  load, the previous `[[policy]]` stays too, so a rule written for the new
-  issuers is never in force with the old ones; and a request is admitted and
-  authorized by one reload or the other, never half of each. A `jwks_url` is fetched
+  load (or the section was added), the previous `[[policy]]` stays too, so a
+  rule written for the new issuers is never in force with the old ones,
+  unless the new `[[policy]]` only takes grants away (every action it allows,
+  on every path, to every identity, a rule in force allowed already): that
+  goes in alone, so revoking access never waits for `[identity]`. A request
+  is admitted and authorized by one reload or the other, never half of
+  each. A `jwks_url` is fetched
   after both are in, on its own, so a slow issuer holds up neither the
   policy change nor the next reload.
 

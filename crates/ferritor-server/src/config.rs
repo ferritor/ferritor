@@ -1319,8 +1319,8 @@ enum Seen {
 pub struct WatchedFiles(Vec<(PathBuf, Seen)>);
 
 impl WatchedFiles {
-    /// Reads a file for a load (a regular file only, see
-    /// [`read_regular`]), keeping a digest of exactly what it returns.
+    /// Reads a file for a load (a regular file only, opened without
+    /// blocking), keeping a digest of exactly what it returns.
     pub fn read(&mut self, path: &Path) -> std::io::Result<Vec<u8>> {
         let read = read_regular(path);
         let seen = match &read {
@@ -1403,11 +1403,14 @@ fn look_at(path: &Path) -> Seen {
 /// is checked on what was opened, so a swap after a check can't either.
 pub(crate) fn read_regular(path: &Path) -> std::io::Result<Vec<u8>> {
     use std::io::Read as _;
-    use std::os::unix::fs::OpenOptionsExt as _;
-    let mut file = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(rustix::fs::OFlags::NONBLOCK.bits().cast_signed())
-        .open(path)?;
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(rustix::fs::OFlags::NONBLOCK.bits().cast_signed());
+    }
+    let mut file = options.open(path)?;
     if !file.metadata()?.is_file() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,

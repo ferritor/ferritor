@@ -947,7 +947,8 @@ fn lasts(workload: &Workload) -> TestResult<i64> {
 
 /// A workload's certificate never outlives its token; a person's (a
 /// `login` issuer's) lives its lifetime, two hours by default, or its own
-/// `lifetime_secs`: an ID token lives minutes.
+/// `lifetime_secs`: an ID token lives minutes. `[identity]`'s own takes a
+/// restart.
 #[tokio::test]
 async fn a_login_issuers_certificate_outlives_the_token() {
     let env = Env::start().await.unwrap();
@@ -980,6 +981,19 @@ async fn a_login_issuers_certificate_outlives_the_token() {
         .unwrap();
     let refused = env.exchange(&expired).await.unwrap().unwrap_err();
     assert_eq!(refused.code(), Code::Unauthenticated, "{refused:?}");
+
+    // `[identity]`'s own lifetime is read at startup only: a workload's
+    // certificate keeps the hour it started with.
+    let mut config = identity(&env.issuing, env.exchange_addr).unwrap();
+    config.lifetime = Duration::from_secs(86_400);
+    env.exchange.reload(Some(config)).await.unwrap();
+    let token = env
+        .issuing
+        .token(&json!({"repository_owner": "acme", "exp": now + 7200}))
+        .unwrap();
+    let workload = env.exchange(&token).await.unwrap().unwrap();
+    let left = lasts(&workload).unwrap();
+    assert!((3500..=3600).contains(&left), "{left}");
     env.destroy().await.unwrap();
 }
 

@@ -92,7 +92,8 @@ startup, every 10 minutes, at every reload, and once more (at most once a
 minute) when a token names a key the set doesn't have, which is how an
 issuer's key rotation is picked up. A fetch takes at most 5 seconds and
 256 KiB; one that fails keeps the keys already loaded (a reload's too, while
-the issuer's `iss`, its URL and its `jwks_ca` file's content are the same),
+the issuer's settings and its `jwks_ca` file's content are the same: an
+issuer whose mappings, audience or anything else changed is fetched afresh),
 and until the first one succeeds that issuer's tokens are refused
 (`UNAVAILABLE`). A fetch never replaces the keys of one that started after it,
 and one that fails after `jwks_ca`'s content changed drops the keys the old

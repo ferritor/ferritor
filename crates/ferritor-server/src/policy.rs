@@ -272,6 +272,46 @@ impl Policy {
             .map(|grant| grant.name.as_str())
             .collect()
     }
+
+    /// Whether this only takes grants away from `before`: everything it
+    /// allows, `before` allowed (each action of each rule, on each of its
+    /// paths, to every identity it names, by one rule of `before`). What a
+    /// reload may put in force without the `[identity]` it came with:
+    /// nothing is allowed that wasn't, whatever `[identity]` admits.
+    /// Conservative: a rule split across two of `before`'s counts as new.
+    pub fn only_narrows(&self, before: &Self) -> bool {
+        self.grants.iter().all(|grant| {
+            grant.actions.iter().all(|&action| {
+                let granted_by = |scope: &dyn Fn(&Scope) -> bool| {
+                    before.grants.iter().any(|old| {
+                        old.actions.contains(&action)
+                            && pattern_within(&grant.identity, &old.identity)
+                            && scope(&old.scope)
+                    })
+                };
+                if action.is_admin() {
+                    // Paths don't apply to admin actions.
+                    return granted_by(&|_| true);
+                }
+                match &grant.scope {
+                    Scope::All => granted_by(&|old| matches!(old, Scope::All)),
+                    Scope::Paths(prefixes) => prefixes
+                        .iter()
+                        .all(|prefix| granted_by(&|old| old.covers(Target::Below(prefix)))),
+                }
+            })
+        })
+    }
+}
+
+/// Whether every identity `inner` names, `outer` names too.
+fn pattern_within(inner: &IdentityPattern, outer: &IdentityPattern) -> bool {
+    match (inner, outer) {
+        (IdentityPattern::Exact(identity), _) => outer.matches(identity),
+        // Every identity below `p`: all below `q` if `p` is `q` or under it.
+        (IdentityPattern::Below(p), IdentityPattern::Below(q)) => p == q || p.is_under(q),
+        (IdentityPattern::Below(_), IdentityPattern::Exact(_)) => false,
+    }
 }
 
 impl Grant {
@@ -602,5 +642,128 @@ mod tests {
              [[policy]]\nname = \"7\"\nidentity = \"ops/b\"\nactions = [\"read\"]",
         )
         .unwrap();
+    }
+
+    /// A policy that only takes grants away from another: removed rules,
+    /// actions, paths or identities, or narrowed ones. Anything it allows
+    /// that the other didn't (an action, a path, an identity, a pattern
+    /// wider than before) isn't.
+    #[test]
+    fn only_a_policy_taking_grants_away_narrows() {
+        let before = policy(
+            r#"
+            [[policy]]
+            identity = "ops/alice"
+            actions = ["status", "seal"]
+
+            [[policy]]
+            identity = "apps/*"
+            actions = ["read", "write"]
+            paths = ["prod/app", "dev"]
+
+            [[policy]]
+            identity = "ci/deploy"
+            actions = ["read"]
+            all_paths = true
+
+            [[policy]]
+            identity = "teams/a/*"
+            actions = ["read"]
+            paths = ["teams"]
+            "#,
+        )
+        .unwrap();
+        let narrows = |toml: &str| policy(toml).unwrap().only_narrows(&before);
+        assert!(before.only_narrows(&before));
+        assert!(narrows("policy = []"));
+        // Fewer actions, paths, identities; under a path or a pattern
+        // granted before; a path granted by `all_paths`.
+        assert!(narrows(
+            r#"
+            [[policy]]
+            identity = "ops/alice"
+            actions = ["seal"]
+
+            [[policy]]
+            identity = "apps/billing/*"
+            actions = ["read"]
+            paths = ["prod/app/db"]
+
+            [[policy]]
+            identity = "apps/web"
+            actions = ["write"]
+            paths = ["dev"]
+
+            [[policy]]
+            identity = "ci/deploy"
+            actions = ["read"]
+            paths = ["prod"]
+            "#
+        ));
+        for wider in [
+            // Another action, admin or not.
+            r#"
+            [[policy]]
+            identity = "ops/alice"
+            actions = ["status", "seal", "rekey"]
+            "#,
+            r#"
+            [[policy]]
+            identity = "apps/*"
+            actions = ["read", "delete"]
+            paths = ["dev"]
+            "#,
+            // Another path, a parent of one, or every path.
+            r#"
+            [[policy]]
+            identity = "apps/*"
+            actions = ["read"]
+            paths = ["staging"]
+            "#,
+            r#"
+            [[policy]]
+            identity = "apps/*"
+            actions = ["read"]
+            paths = ["prod"]
+            "#,
+            r#"
+            [[policy]]
+            identity = "apps/*"
+            actions = ["read"]
+            all_paths = true
+            "#,
+            // Another identity, the pattern's own prefix, or a pattern
+            // below an identity named exactly.
+            r#"
+            [[policy]]
+            identity = "ops/bob"
+            actions = ["status"]
+            "#,
+            r#"
+            [[policy]]
+            identity = "apps"
+            actions = ["read"]
+            paths = ["dev"]
+            "#,
+            r#"
+            [[policy]]
+            identity = "ops/alice/*"
+            actions = ["status"]
+            "#,
+            r#"
+            [[policy]]
+            identity = "ops/*"
+            actions = ["status"]
+            "#,
+            // A pattern above one granted before.
+            r#"
+            [[policy]]
+            identity = "teams/*"
+            actions = ["read"]
+            paths = ["teams"]
+            "#,
+        ] {
+            assert!(!narrows(wider), "{wider}");
+        }
     }
 }

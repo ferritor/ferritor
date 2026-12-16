@@ -169,6 +169,20 @@ impl IssuerKeys {
         }
     }
 
+    /// Drops the keys unless the CA with digest `ca` verified them: a
+    /// reload kept this cache having checked that CA, and a load under
+    /// another may have published since.
+    fn keep_only(&self, ca: Option<[u8; 32]>) {
+        let mut current = self.current.write().unwrap_or_else(PoisonError::into_inner);
+        if current
+            .loaded
+            .as_ref()
+            .is_some_and(|loaded| loaded.ca != ca)
+        {
+            current.loaded = None;
+        }
+    }
+
     /// The order of a load starting now, from 1.
     fn start(&self) -> u64 {
         *self.fetched.lock().unwrap_or_else(PoisonError::into_inner) = Some(Instant::now());
@@ -213,21 +227,23 @@ impl IssuerKeys {
                     }
                     Err(error) => Err(error.clone()),
                 };
-                // Published only under the CA the config names now: one
-                // swapped in and back out during the fetch verified it,
-                // not this.
+                // The CA as it is after the fetch, whatever the fetch did:
+                // keys are published only under the CA the config names
+                // now (one swapped in and back out during the fetch
+                // verified it, not this), and a failure keeps only keys
+                // that one verified.
+                let ca_after = match ca {
+                    Some(path) => read_regular(path).ok().map(|pem| Some(digest(&pem))),
+                    None => Some(None),
+                };
                 let result = fetched.and_then(|bytes| {
-                    let ca_after = match ca {
-                        Some(path) => read_regular(path).ok().map(|pem| Some(digest(&pem))),
-                        None => Some(None),
-                    };
                     if ca_after != ca_now {
                         return Err("the CA file changed during the fetch".to_owned());
                     }
                     self.take(&bytes, started, ca_now.flatten())
                 });
                 if result.is_err() {
-                    self.failed(started, ca_now);
+                    self.failed(started, ca_after);
                 }
                 result
             }
@@ -235,7 +251,7 @@ impl IssuerKeys {
     }
 
     /// A URL load that started `started` failed, having read the CA
-    /// `ca_now` (`None`: it couldn't). The keys stay only if that CA
+    /// `ca_now` after it (`None`: it couldn't). The keys stay only if that CA
     /// verified them, else they're dropped; either way no load that started
     /// before it publishes after it (one may have used another CA). One
     /// decision under the lock, so a newer load's keys are never judged by
@@ -297,7 +313,7 @@ struct State {
 }
 
 /// An `[identity]` [`Exchange::prepare`]d: `None`, the section removed.
-pub struct Prepared(Option<(Identity, Vec<Arc<IssuerKeys>>)>);
+pub struct Prepared(Option<(Identity, PreparedKeys)>);
 
 impl Prepared {
     fn identity(&self) -> Option<&Identity> {
@@ -328,19 +344,39 @@ pub struct Issued {
     pub not_after: OffsetDateTime,
 }
 
+/// Every issuer's keys (`all`, in order), and the URL issuers' caches kept
+/// over a reload with the CA each was checked against (`kept`).
+struct PreparedKeys {
+    all: Vec<Arc<IssuerKeys>>,
+    kept: Vec<(Arc<IssuerKeys>, Option<[u8; 32]>)>,
+}
+
+impl PreparedKeys {
+    /// Every issuer's keys, put in force: a kept cache keeps its keys only
+    /// if they're still the checked CA's (a load under another may have
+    /// published into it since the check).
+    fn confirmed(self) -> Vec<Arc<IssuerKeys>> {
+        for (keys, ca) in &self.kept {
+            keys.keep_only(*ca);
+        }
+        self.all
+    }
+}
+
 /// Every issuer's keys, without waiting on the network: each file's
 /// loaded, read through `files` (one that doesn't load is an error: the
 /// config points at it); each URL's the cache `previous` had for it, with
-/// the keys fetched from it before, if it's the same issuer at the same
-/// source verified with the same CA (a reload while the issuer is down
+/// the keys fetched from it before, if it's the same issuer, unchanged,
+/// verified with the same CA (a reload while the issuer is down
 /// mustn't refuse its tokens until the next fetch succeeds), else a new
 /// one, empty until [`fetch_urls`].
 fn prepare_keys(
     identity: &Identity,
     previous: Option<&State>,
     files: &mut WatchedFiles,
-) -> Result<Vec<Arc<IssuerKeys>>, String> {
+) -> Result<PreparedKeys, String> {
     let mut all = Vec::with_capacity(identity.issuers.len());
+    let mut kept = Vec::new();
     for issuer in &identity.issuers {
         let keys = Arc::new(IssuerKeys::new(issuer.jwks.clone()));
         match &issuer.jwks {
@@ -355,17 +391,18 @@ fn prepare_keys(
                 );
             }
             JwksSource::Url { ca, .. } => {
-                if let Some(kept) =
+                if let Some((keys, ca)) =
                     previous.and_then(|state| keys_to_keep(state, issuer, ca.as_deref()))
                 {
-                    all.push(kept);
+                    all.push(Arc::clone(&keys));
+                    kept.push((keys, ca));
                     continue;
                 }
             }
         }
         all.push(keys);
     }
-    Ok(all)
+    Ok(PreparedKeys { all, kept })
 }
 
 /// Fetches the URL issuers' keys into `keys` (`identity`'s, in order); one
@@ -397,23 +434,28 @@ async fn fetch_urls(identity: &Identity, keys: &[Arc<IssuerKeys>]) {
 
 /// The cache `state` holds for `issuer`, to keep over a reload: its own
 /// (never another issuer's at the same URL, which may have none), only
-/// with keys, and only if its `iss`, its source and the CA file's content
-/// are what they were fetched with.
-fn keys_to_keep(state: &State, issuer: &Issuer, ca: Option<&Path>) -> Option<Arc<IssuerKeys>> {
+/// with keys, only if the issuer is unchanged (its `iss` and source, and
+/// what its tokens may buy: keys the platform just removed mustn't get a
+/// certificate under a new mapping or audience before the fetch), and the
+/// CA file's content is what they were fetched with; with the digest of
+/// that content.
+fn keys_to_keep(
+    state: &State,
+    issuer: &Issuer,
+    ca: Option<&Path>,
+) -> Option<(Arc<IssuerKeys>, Option<[u8; 32]>)> {
     let (_, keys) = state
         .identity
         .issuers
         .iter()
         .zip(&state.keys)
-        .find(|(before, _)| {
-            before.name == issuer.name && before.iss == issuer.iss && before.jwks == issuer.jwks
-        })?;
+        .find(|(before, _)| *before == issuer)?;
     let loaded = keys.loaded()?;
     let ca_now = match ca {
         Some(path) => Some(digest(&read_regular(path).ok()?)),
         None => None,
     };
-    (loaded.ca == ca_now).then(|| Arc::clone(keys))
+    (loaded.ca == ca_now).then(|| (Arc::clone(keys), ca_now))
 }
 
 impl Exchange {
@@ -428,7 +470,7 @@ impl Exchange {
         identity: Identity,
         files: &mut WatchedFiles,
     ) -> Result<Self, String> {
-        let keys = prepare_keys(&identity, None, files)?;
+        let keys = prepare_keys(&identity, None, files)?.all;
         fetch_urls(&identity, &keys).await;
         let trust = Arc::new(Trust::new(Arc::clone(&seal), gate.in_force(), &identity));
         Ok(Self {
@@ -499,6 +541,8 @@ impl Exchange {
             return;
         };
         identity.listen_addr = current.identity.listen_addr;
+        identity.lifetime = current.identity.lifetime;
+        let keys = keys.confirmed();
         *self.state.write().unwrap_or_else(PoisonError::into_inner) =
             Arc::new(State { identity, keys });
     }
@@ -577,8 +621,11 @@ impl Exchange {
         csr: &[u8],
     ) -> Result<(String, Issued), (Option<String>, ExchangeError)> {
         let now = OffsetDateTime::now_utc();
-        let verified = match self.verify(state, token, now.unix_timestamp()) {
-            Err(TokenError::UnknownKey { issuer }) => {
+        // Judged by the keys the verification used (`without_keys`, from
+        // its snapshot), never as they are after: keys landing in between
+        // mustn't turn "not fetched yet" into the token's refusal.
+        let (verified, without_keys) = match self.verify(state, token, now.unix_timestamp()) {
+            (Err(TokenError::UnknownKey { issuer }), without_keys) => {
                 // Its issuer may have rotated its keys: fetch that one's
                 // once more (at most every MIN_REFETCH), then try again.
                 let refetched = match state.keys.get(issuer) {
@@ -588,23 +635,18 @@ impl Exchange {
                 if refetched {
                     self.verify(state, token, now.unix_timestamp())
                 } else {
-                    Err(TokenError::UnknownKey { issuer })
+                    (Err(TokenError::UnknownKey { issuer }), without_keys)
                 }
             }
             other => other,
-        }
-        .map_err(|e| match e {
-            TokenError::UnknownIssuer if state.keys.iter().any(|k| k.current().is_none()) => {
+        };
+        let verified = verified.map_err(|e| match e {
+            TokenError::UnknownIssuer if without_keys.iter().any(|&none| none) => {
                 (None, ExchangeError::KeysUnavailable)
             }
-            // Its issuer has no keys yet (a URL not fetched): not the
+            // Its issuer had no keys yet (a URL not fetched): not the
             // token's fault, and worth trying again.
-            TokenError::UnknownKey { issuer }
-                if state
-                    .keys
-                    .get(issuer)
-                    .is_some_and(|k| k.current().is_none()) =>
-            {
+            TokenError::UnknownKey { issuer } if without_keys.get(issuer) == Some(&true) => {
                 let name = state.identity.issuers.get(issuer).map(|i| i.name.clone());
                 (name, ExchangeError::KeysUnavailable)
             }
@@ -693,7 +735,14 @@ impl Exchange {
         ))
     }
 
-    fn verify(&self, state: &State, token: &str, now: i64) -> Result<token::Verified, TokenError> {
+    /// Verifies `token` against each issuer's keys as they are now; with
+    /// which issuers had none.
+    fn verify(
+        &self,
+        state: &State,
+        token: &str,
+        now: i64,
+    ) -> (Result<token::Verified, TokenError>, Vec<bool>) {
         let loaded: Vec<Option<Arc<Jwks>>> = state.keys.iter().map(|k| k.current()).collect();
         // An issuer whose keys aren't loaded takes part with none: its
         // tokens find no key.
@@ -710,7 +759,8 @@ impl Exchange {
                 keys: keys.as_deref().unwrap_or(&empty),
             })
             .collect();
-        token::verify(token, &issuers, now)
+        let without_keys = loaded.iter().map(Option::is_none).collect();
+        (token::verify(token, &issuers, now), without_keys)
     }
 }
 
@@ -878,8 +928,9 @@ mod tests {
         let reload = |identity: Identity| {
             let before = &before;
             async move {
-                let keys =
-                    prepare_keys(&identity, Some(before), &mut WatchedFiles::default()).unwrap();
+                let keys = prepare_keys(&identity, Some(before), &mut WatchedFiles::default())
+                    .unwrap()
+                    .confirmed();
                 fetch_urls(&identity, &keys).await;
                 keys
             }
@@ -898,6 +949,17 @@ mod tests {
         let mut renamed = identity(down.clone());
         renamed.issuers[0].iss = "https://elsewhere.example".to_owned();
         assert!(reload(renamed).await[0].current().is_none());
+        // What its tokens may buy changed: not kept either, so a key just
+        // removed never gets a certificate under the new rules.
+        let mut audience = identity(down.clone());
+        audience.issuers[0].audience = "elsewhere".to_owned();
+        assert!(reload(audience).await[0].current().is_none());
+        let mut mapped = identity(down.clone());
+        mapped.issuers[0].mappings = vec![crate::identity::mapping::Mapping {
+            template: crate::identity::mapping::Template::parse("k8s/{sub}", "k8s").unwrap(),
+            require: Vec::new(),
+        }];
+        assert!(reload(mapped).await[0].current().is_none());
 
         // Another CA: not kept, and a fetch under it drops what the old
         // one's verified, whoever holds the cache.
@@ -910,8 +972,25 @@ mod tests {
         held.publish(held.start(), loaded(&fetched, b"ca 1"));
         assert!(reload(identity(down.clone())).await[0].current().is_some());
 
+        // A load under another CA publishing into the kept cache between
+        // the reload's check and its apply: not put in force as the
+        // checked CA's.
+        let prepared = prepare_keys(
+            &identity(down.clone()),
+            Some(&before),
+            &mut WatchedFiles::default(),
+        )
+        .unwrap();
+        held.publish(held.start(), loaded(&fetched, b"ca 2"));
+        let applied = prepared.confirmed();
+        assert!(Arc::ptr_eq(&applied[0], &held));
+        assert!(held.current().is_none());
+        held.publish(held.start(), loaded(&fetched, b"ca 1"));
+
         let first = identity(down.clone());
-        let first = prepare_keys(&first, None, &mut WatchedFiles::default()).unwrap();
+        let first = prepare_keys(&first, None, &mut WatchedFiles::default())
+            .unwrap()
+            .all;
         assert!(first[0].current().is_none());
 
         // Two issuers at one URL, the first with nothing fetched yet: each
@@ -921,10 +1000,42 @@ mod tests {
             identity: both.clone(),
             keys: vec![Arc::new(IssuerKeys::new(down.clone())), Arc::clone(&held)],
         };
-        let reloaded = prepare_keys(&both, Some(&before), &mut WatchedFiles::default()).unwrap();
+        let reloaded = prepare_keys(&both, Some(&before), &mut WatchedFiles::default())
+            .unwrap()
+            .confirmed();
         fetch_urls(&both, &reloaded).await;
         assert!(reloaded[0].current().is_none());
         assert!(Arc::ptr_eq(&reloaded[1], &held));
+        std::fs::remove_file(&ca).unwrap();
+        std::fs::remove_file(&issuing.jwks).unwrap();
+    }
+
+    /// A URL load whose fetch fails judges the keys by the CA as it is
+    /// after the fetch: one replaced meanwhile drops what the old one
+    /// verified.
+    #[tokio::test]
+    async fn a_failed_fetch_judges_the_keys_by_the_ca_after_it() {
+        let issuing = TokenIssuer::new(&std::env::temp_dir()).unwrap();
+        let fetched = Arc::new(Jwks::parse(&std::fs::read(&issuing.jwks).unwrap()).unwrap());
+        let ca = issuing.jwks.with_extension("ca.pem");
+        std::fs::write(&ca, "ca 1").unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let source = JwksSource::Url {
+            url: format!("https://{}/jwks", listener.local_addr().unwrap()),
+            ca: Some(ca.clone()),
+        };
+        let held = Arc::new(IssuerKeys::new(source));
+        held.publish(held.start(), loaded(&fetched, b"ca 1"));
+        let load = tokio::spawn({
+            let held = Arc::clone(&held);
+            async move { held.load().await }
+        });
+        // The fetch is under way: the CA is replaced, then the fetch fails.
+        let (connection, _) = listener.accept().await.unwrap();
+        std::fs::write(&ca, "ca 2").unwrap();
+        drop(connection);
+        assert!(load.await.unwrap().is_err());
+        assert!(held.current().is_none());
         std::fs::remove_file(&ca).unwrap();
         std::fs::remove_file(&issuing.jwks).unwrap();
     }
