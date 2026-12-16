@@ -198,14 +198,6 @@ impl IssuerKeys {
         self.loads.fetch_add(1, Ordering::Relaxed).saturating_add(1)
     }
 
-    /// Starts [`MIN_REFETCH`] over: at a token's refetch, and at a load
-    /// that found keys. Never at another one that failed (a reload's, at a
-    /// file's edit, say), which mustn't put off a token's refetch once
-    /// the issuer is back.
-    fn fetched_now(&self) {
-        *self.fetched.lock().unwrap_or_else(PoisonError::into_inner) = Some(Instant::now());
-    }
-
     /// Loads the keys from their file, read through `files`; on failure
     /// the current ones stay.
     fn load_file(&self, path: &Path, files: &mut WatchedFiles) -> Result<usize, String> {
@@ -290,7 +282,6 @@ impl IssuerKeys {
     fn take(&self, bytes: &[u8], started: u64, ca: Option<[u8; 32]>) -> Result<usize, String> {
         let jwks = Jwks::parse(bytes).map_err(|e| e.to_string())?;
         let keys = jwks.len();
-        self.fetched_now();
         self.publish(
             started,
             Some(Loaded {
@@ -301,9 +292,12 @@ impl IssuerKeys {
         Ok(keys)
     }
 
-    /// For a URL source: loads again unless it was fetched within
-    /// [`MIN_REFETCH`]. Whether it tried, failed or not: either way the
-    /// keys may have changed (a failure can drop them).
+    /// For a URL source: loads again unless a token's refetch started
+    /// within [`MIN_REFETCH`]. Whether it tried, failed or not: either way
+    /// the keys may have changed (a failure can drop them). Only a token's
+    /// refetch starts the wait over, never a reload's load (at a file's
+    /// edit, say), which, failed or found, mustn't put off a token naming a
+    /// key the issuer published since.
     async fn refetch(&self) -> bool {
         if !matches!(self.source, JwksSource::Url { .. }) {
             return false;
@@ -1115,7 +1109,7 @@ mod tests {
     /// found keys, never at another load that failed (a reload's), which
     /// mustn't put off a token's refetch once the issuer is back.
     #[tokio::test]
-    async fn only_a_tokens_refetch_or_keys_found_put_off_the_next() {
+    async fn only_a_tokens_refetch_puts_off_the_next() {
         // Nothing listens there: every fetch fails.
         let keys = IssuerKeys::new(JwksSource::Url {
             url: "https://127.0.0.1:1/jwks".to_owned(),
@@ -1131,7 +1125,7 @@ mod tests {
         found
             .load_file(&issuing.jwks, &mut WatchedFiles::default())
             .unwrap();
-        assert!(found.fetched.lock().unwrap().is_some(), "keys found");
+        assert!(found.fetched.lock().unwrap().is_none(), "keys found");
         std::fs::remove_file(&issuing.jwks).unwrap();
     }
 

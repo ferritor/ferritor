@@ -1315,7 +1315,8 @@ const SETTINGS_FILES: &[(&str, config::FileFormat)] = &[
 ];
 
 /// The name `config::File::with_name("ferritor")` took first: having no
-/// format's extension, it silently dropped the whole file layer. Skipped.
+/// format's extension, it silently dropped the whole file layer. So still,
+/// loudly: none of the names is read.
 const NO_EXTENSION: &str = "ferritor";
 
 /// A file as a load read it, or as it was looked at.
@@ -1323,8 +1324,8 @@ const NO_EXTENSION: &str = "ferritor";
 enum Seen {
     /// Absent, or not a regular file.
     Missing,
-    /// There, but unreadable (its permissions, say): removing it is a
-    /// change too.
+    /// There, but unreadable (its permissions, say, or a read that hangs:
+    /// [`READ_LIMIT`]): removing it is a change too.
     Unreadable,
     /// A digest of its content.
     Content([u8; 32]),
@@ -1347,7 +1348,7 @@ impl WatchedFiles {
     /// Reads a file for a load (a regular file only, opened without
     /// blocking), keeping a digest of exactly what it returns.
     pub fn read(&mut self, path: &Path) -> std::io::Result<Vec<u8>> {
-        let read = read_regular(path);
+        let read = read_bounded(path, READ_LIMIT, read_regular);
         let seen = match &read {
             Ok(bytes) => Seen::Content(digest(bytes)),
             Err(error) => seen_failing(error),
@@ -1433,9 +1434,75 @@ impl WatchedFiles {
 }
 
 fn look_at(path: &Path) -> Seen {
-    match read_regular(path) {
+    match read_bounded(path, READ_LIMIT, read_regular) {
         Ok(bytes) => Seen::Content(digest(&Zeroizing::new(bytes))),
         Err(error) => seen_failing(&error),
+    }
+}
+
+/// How long a read of a watched file may take: one on a network file
+/// system that stopped answering would otherwise hold a reload, and every
+/// reload after it (a revocation's too), for as long as it hangs.
+const READ_LIMIT: Duration = Duration::from_secs(5);
+
+/// The reads past their limit still running, by path and read: a read
+/// can't be cancelled, so its thread is left to finish, and until it does
+/// that path's reads fail at once rather than leave another behind.
+static HANGING: std::sync::Mutex<Vec<(PathBuf, u64)>> = std::sync::Mutex::new(Vec::new());
+
+/// `read(path)` in a thread of its own, waited for `limit` at most:
+/// `TimedOut` past it, and at once while a read of `path` left past its
+/// limit hasn't finished. What a read left behind returns is zeroized.
+fn read_bounded<F>(path: &Path, limit: Duration, read: F) -> std::io::Result<Vec<u8>>
+where
+    F: FnOnce(&Path) -> std::io::Result<Vec<u8>> + Send + 'static,
+{
+    use std::sync::PoisonError;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static READS: AtomicU64 = AtomicU64::new(0);
+    let timed_out = || {
+        std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "a read of it is still hanging",
+        )
+    };
+    if HANGING
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .iter()
+        .any(|(held, _)| held == path)
+    {
+        return Err(timed_out());
+    }
+    let id = READS.fetch_add(1, Ordering::Relaxed);
+    let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (send, receive) = std::sync::mpsc::sync_channel(1);
+    let thread = {
+        let (path, done) = (path.to_owned(), Arc::clone(&done));
+        move || {
+            let read = read(&path).map(Zeroizing::new);
+            let mut hanging = HANGING.lock().unwrap_or_else(PoisonError::into_inner);
+            done.store(true, Ordering::Relaxed);
+            hanging.retain(|(_, held)| *held != id);
+            drop(hanging);
+            // Nobody waiting any more: dropped, zeroized.
+            send.send(read).ok();
+        }
+    };
+    std::thread::Builder::new()
+        .name("ferritor-read".to_owned())
+        .spawn(thread)?;
+    match receive.recv_timeout(limit) {
+        Ok(read) => read.map(|mut bytes| std::mem::take(&mut *bytes)),
+        Err(_) => {
+            // Marked under the lock the thread ends under: one that ended
+            // meanwhile isn't left marked.
+            let mut hanging = HANGING.lock().unwrap_or_else(PoisonError::into_inner);
+            if !done.load(Ordering::Relaxed) {
+                hanging.push((path.to_owned(), id));
+            }
+            Err(timed_out())
+        }
     }
 }
 
@@ -1490,14 +1557,17 @@ fn settings_file(
     let names: Vec<&(&str, config::FileFormat)> = match lookup {
         SettingsLookup::Find => {
             // `config` took an extensionless `ferritor` first, and without
-            // a format dropped the whole file, the environment alone in
-            // force. Passed over for the names after it, which is what was
-            // meant; never read (the CLI binary, say): it changes nothing.
+            // a format dropped the whole file layer, the environment alone
+            // in force: so still, an upgrade mustn't start reading a file
+            // behind it that never was (an old ferritor.toml next to the
+            // CLI binary, say). Never read; said loudly.
             if std::fs::metadata(dir.join(NO_EXTENSION)).is_ok_and(|meta| meta.is_file()) {
                 tracing::warn!(
-                    "a file \"ferritor\" has no format's extension: skipped (the settings \
-                     file is ferritor.toml, say)"
+                    "A FILE \"ferritor\" HAS NO FORMAT'S EXTENSION: no settings file read, \
+                     running on the environment's settings alone (remove or rename it to use \
+                     ferritor.toml, say)"
                 );
+                return Ok(None);
             }
             SETTINGS_FILES.iter().collect()
         }
@@ -1535,6 +1605,14 @@ fn settings_file(
                          only SIGHUP or a restart changes which settings file is used"
                     )));
                 }
+            }
+            // A read that hangs: the load fails, and what's in force stays
+            // (never the environment alone in its place).
+            Err(error) if error.kind() == std::io::ErrorKind::TimedOut => {
+                return Err(config::ConfigError::Message(format!(
+                    "reading the settings file, {name}, took over {}s: {error}",
+                    READ_LIMIT.as_secs()
+                )));
             }
             // Found but unreadable (its permissions, say): no settings
             // file, the environment alone, as `config` had it; said loudly,
@@ -2282,6 +2360,58 @@ mod tests {
             .map(|(_, seen)| *seen)
     }
 
+    /// A read that hangs gives up at its limit, and while it's left hanging
+    /// that path's reads fail at once, leaving no other behind; another
+    /// path's go on, and once it ends, reads of its path do too.
+    #[test]
+    fn a_read_that_hangs_gives_up_and_leaves_one_behind_at_most() {
+        let path = Path::new("/ferritor-test/hanging");
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let (ended, end) = std::sync::mpsc::channel::<()>();
+        let error = read_bounded(path, Duration::from_millis(50), move |_| {
+            released.recv().ok();
+            ended.send(()).ok();
+            Ok(b"late".to_vec())
+        })
+        .unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+        assert_eq!(seen_failing(&error), Seen::Unreadable);
+
+        let tried = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let error = read_bounded(path, Duration::from_secs(5), {
+            let tried = Arc::clone(&tried);
+            move |_| {
+                tried.store(true, std::sync::atomic::Ordering::Relaxed);
+                Ok(Vec::new())
+            }
+        })
+        .unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+        assert!(
+            !tried.load(std::sync::atomic::Ordering::Relaxed),
+            "not read again while one hangs"
+        );
+        let other = read_bounded(
+            Path::new("/ferritor-test/other"),
+            Duration::from_secs(5),
+            |_| Ok(b"other".to_vec()),
+        );
+        assert_eq!(other.unwrap(), b"other");
+
+        release.send(()).unwrap();
+        end.recv().unwrap();
+        // Unmarked just before its thread sends; give it the moment.
+        let mut read = Err(std::io::ErrorKind::TimedOut.into());
+        for _ in 0..100 {
+            read = read_bounded(path, Duration::from_secs(5), |_| Ok(b"again".to_vec()));
+            if read.is_ok() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(read.unwrap(), b"again");
+    }
+
     /// A load's files are watched as it read them: one changed after the
     /// read is a change even before anything else looks at it, and one
     /// changed back to what was read isn't; a file the settings no longer
@@ -2373,9 +2503,9 @@ mod tests {
 
     /// The settings file is found as `config::File::with_name` finds it,
     /// read once, the names before it watched, none after it; anything but
-    /// a regular file is passed over without waiting on it, the
-    /// extensionless one too (never read), and one that can't be read is
-    /// no settings file, as before, but watched.
+    /// a regular file is passed over without waiting on it; an
+    /// extensionless one is no settings file (never read), as before, and
+    /// so is one that can't be read, but watched.
     #[test]
     fn the_settings_file_is_read_once_and_the_names_before_it_watched() {
         let dir = scratch("settings-file").unwrap();
@@ -2453,13 +2583,16 @@ mod tests {
         let error = collect(&dir).0.unwrap_err().to_string();
         assert!(error.contains("isn't UTF-8"), "{error}");
 
-        // An extensionless one is passed over, unread: the TOML is used.
-        std::fs::write(dir.join("ferritor.toml"), "max_versions = 5\n").unwrap();
+        // An extensionless one: no settings file, as `config` had it, none
+        // of the names read (a malformed one behind it never stops
+        // startup), and itself never read.
+        std::fs::write(dir.join("ferritor.toml"), "not = [settings\n").unwrap();
         std::fs::write(dir.join("ferritor"), "not settings").unwrap();
         let (file, read) = collect(&dir);
-        assert!(file.unwrap().unwrap().contains_key("max_versions"));
-        assert_eq!(names(&read), ["ferritor.toml"]);
+        assert!(file.unwrap().is_none());
+        assert!(names(&read).is_empty());
         std::fs::remove_file(dir.join("ferritor")).unwrap();
+        std::fs::write(dir.join("ferritor.toml"), "max_versions = 5\n").unwrap();
 
         // One that can't be read: none, as `config` had it, and watched.
         let toml = dir.join("ferritor.toml");

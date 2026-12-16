@@ -296,6 +296,10 @@ async fn keep_reloading(
     // reload has replaced since is left to finish (it can't be cancelled)
     // while the new ones are looked at, never more than one so left.
     let mut looking: Option<(WatchedFiles, tokio::task::JoinHandle<WatchedFiles>)> = None;
+    // A SIGHUP's look for the settings file that hasn't loaded yet (a
+    // malformed new file, say): the reloads on a change go on looking, so
+    // fixing that file brings it in, until one loads.
+    let mut finding = false;
     let mut left: Option<tokio::task::JoinHandle<WatchedFiles>> = None;
     loop {
         let may_look = match &looking {
@@ -353,14 +357,17 @@ async fn keep_reloading(
         // which it is changes only at SIGHUP (or a restart), so one being
         // replaced (removed, then written) never hands the server to the
         // next name, nor another appearing stops its reloads.
-        let lookup = match current {
-            Some(_) => SettingsLookup::InForce(settings_in_use.as_deref()),
-            None => SettingsLookup::Find,
+        finding |= current.is_none();
+        let lookup = if finding {
+            SettingsLookup::Find
+        } else {
+            SettingsLookup::InForce(settings_in_use.as_deref())
         };
         let loaded = Settings::load_for_reload(lookup, &mut read)
             .map_err(|e| error_chain(&ReloadError::Load(e)));
         if loaded.is_ok() {
             settings_in_use = read.settings_file_used();
+            finding = false;
         }
         let settings = match loaded {
             Ok(settings) => settings,

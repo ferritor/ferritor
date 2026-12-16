@@ -19,10 +19,12 @@ in the ConfigMap: a change to the pod's spec restarts the server anyway.
 The file may also be `ferritor.json`, `.yaml`, `.yml`, `.ini`, `.ron` or
 `.json5`, looked for in that order, the first one found used. A name that
 isn't a regular file (a directory, a named pipe) is passed over for the
-next, never waited on, and so is a file named `ferritor` with no extension
-(never read: it may be the CLI). A settings file that can't be read (its
-permissions, say) is logged loudly and passed over for the environment
-alone, as if there were none: at startup the server starts only if the
+next, never waited on. A regular file named `ferritor` with no extension
+(the CLI, say) means no settings file, as it always has: it's never read,
+none of the names is looked for, and the server runs on the environment
+alone, logged loudly; rename or move it to use `ferritor.toml`. A settings
+file that can't be read (its permissions, say) is logged loudly and passed
+over for the environment alone, as if there were none: at startup the server starts only if the
 environment holds every required setting (both database URLs, say), and
 while it runs the file is read again once it can be. Which settings file
 is in force (or none) changes only at `SIGHUP` or a restart: a reload on a
@@ -365,7 +367,16 @@ names that a reload reads (the server certificate and key, the CRLs,
 Secret's update, a renewal by cert-manager), it reloads, with no signal.
 Each must be a regular file (or a link to one, as a mounted Secret's are):
 anything else, a named pipe say, is refused rather than waited on (a
-settings file name is passed over instead, as above).
+settings file name is passed over instead, as above). A read that takes
+over 5 seconds (a network file system that stopped answering) is given up
+on, and the file counts as unreadable until a read of it ends: so a file
+that hangs delays the check and a reload by those seconds at most, and
+then not at all, and an edit elsewhere (one taking grants away, say)
+still reloads. A reload whose settings file hangs that way fails and
+leaves everything as it was, never the environment alone in its place.
+After a `SIGHUP` whose look for the settings file didn't load (a new
+`ferritor.toml` with a mistake, say), the reloads on a change keep
+looking, so fixing that file brings it in, until one loads.
 `SIGHUP` reloads too, and is the only way to reopen the audit log's file
 or refresh the keyring and the stored policies at once. Either reloads, while serving:
 
