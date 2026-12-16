@@ -349,6 +349,8 @@ The server looks at `ferritor.toml` every 5 seconds, and at the files it
 names that a reload reads (the server certificate and key, the CRLs,
 `[identity]`'s JWKS files): when one changes (an edit, a ConfigMap's or a
 Secret's update, a renewal by cert-manager), it reloads, with no signal.
+Each must be a regular file (or a link to one, as a mounted Secret's are):
+anything else, a named pipe say, is refused rather than waited on.
 `SIGHUP` reloads too, and is the only way to reopen the audit log's file
 or refresh the keyring and the stored policies at once. Either reloads, while serving:
 
@@ -377,6 +379,12 @@ or refresh the keyring and the stored policies at once. Either reloads, while se
 - `[identity]` but `listen_addr` and `lifetime_secs`: issuers, their keys,
   mappings and cutoffs, applied to open connections too. Removing the
   section refuses every certificate it issued; adding it needs a restart.
+  It goes in with the `[[policy]]` or neither does: if a JWKS file doesn't
+  load, the previous `[[policy]]` stays too, so a rule written for the new
+  issuers is never in force with the old ones; and a request is admitted and
+  authorized by one reload or the other, never half of each. A `jwks_url` is fetched
+  after both are in, on its own, so a slow issuer holds up neither the
+  policy change nor the next reload.
 
 ```sh
 kill -HUP "$(pidof ferritor-server)"

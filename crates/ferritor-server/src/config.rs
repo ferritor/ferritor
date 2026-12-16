@@ -1292,6 +1292,10 @@ const SETTINGS_FILES: &[(&str, config::FileFormat)] = &[
     ("ferritor.json5", config::FileFormat::Json5),
 ];
 
+/// The name `config::File::with_name("ferritor")` would take first, and
+/// refuse: it has no format's extension.
+const NO_EXTENSION: &str = "ferritor";
+
 /// A file as a load read it, or as it was looked at.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Seen {
@@ -1315,10 +1319,10 @@ enum Seen {
 pub struct WatchedFiles(Vec<(PathBuf, Seen)>);
 
 impl WatchedFiles {
-    /// Reads a file for a load, keeping a digest of exactly what it
-    /// returns.
+    /// Reads a file for a load (a regular file only, see
+    /// [`read_regular`]), keeping a digest of exactly what it returns.
     pub fn read(&mut self, path: &Path) -> std::io::Result<Vec<u8>> {
-        let read = std::fs::read(path);
+        let read = read_regular(path);
         let seen = match &read {
             Ok(bytes) => Seen::Content(digest(bytes)),
             Err(_) => Seen::Missing,
@@ -1359,10 +1363,7 @@ impl WatchedFiles {
     /// it didn't read looked at now; a file it doesn't name is dropped.
     #[must_use]
     pub fn for_settings(mut self, settings: &Settings) -> Self {
-        let mut named: Vec<PathBuf> = SETTINGS_FILES
-            .iter()
-            .map(|(name, _)| PathBuf::from(name))
-            .collect();
+        let mut named = Vec::new();
         if let Some(tls) = &settings.tls {
             named.extend([tls.cert.clone(), tls.key.clone()]);
             named.extend(tls.crl.clone());
@@ -1370,7 +1371,16 @@ impl WatchedFiles {
         if let Some(identity) = &settings.identity {
             named.extend(identity.issuer.iter().filter_map(|i| i.jwks_file.clone()));
         }
-        self.0.retain(|(path, _)| named.contains(path));
+        // The settings file's names as the load looked at them: up to the
+        // one it used (a file under a later name changes nothing).
+        let settings_file = |path: &Path| {
+            path == Path::new(NO_EXTENSION)
+                || SETTINGS_FILES
+                    .iter()
+                    .any(|(name, _)| path == Path::new(name))
+        };
+        self.0
+            .retain(|(path, _)| settings_file(path) || named.contains(path));
         for path in named {
             if !self.0.iter().any(|(held, _)| *held == path) {
                 let seen = look_at(&path);
@@ -1382,52 +1392,79 @@ impl WatchedFiles {
 }
 
 fn look_at(path: &Path) -> Seen {
-    std::fs::read(path).map_or(Seen::Missing, |bytes| {
+    read_regular(path).map_or(Seen::Missing, |bytes| {
         Seen::Content(digest(&Zeroizing::new(bytes)))
     })
 }
 
-fn digest(bytes: &[u8]) -> [u8; 32] {
+/// A regular file's content; anything else (a FIFO, a directory, a device)
+/// is an error, `InvalidInput`. The open never waits: a FIFO with no writer
+/// would hold startup or the settings check until one came along. The type
+/// is checked on what was opened, so a swap after a check can't either.
+pub(crate) fn read_regular(path: &Path) -> std::io::Result<Vec<u8>> {
+    use std::io::Read as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(rustix::fs::OFlags::NONBLOCK.bits().cast_signed())
+        .open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "not a regular file",
+        ));
+    }
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+pub(crate) fn digest(bytes: &[u8]) -> [u8; 32] {
     use sha2::Digest as _;
     sha2::Sha256::digest(bytes).into()
 }
 
 /// The settings file in `dir` (`""`: the working directory) that
 /// `config::File::with_name("ferritor")` would find, read through `files`
-/// with every other name it may have; `None` if there's none.
+/// with the names before it; `None` if there's none.
 fn settings_file(
     dir: &Path,
     files: &mut WatchedFiles,
 ) -> Result<Option<config::File<config::FileSourceString, config::FileFormat>>, config::ConfigError>
 {
-    // An exact match comes first there, and has no format's extension.
-    if dir.join("ferritor").is_file() {
+    // An exact match comes first there, and has no format's extension:
+    // watched, so removing it is a change.
+    if files.read(&dir.join(NO_EXTENSION)).is_ok() {
         return Err(config::ConfigError::Message(
             "the settings file \"ferritor\" has no format's extension (ferritor.toml, say)"
                 .to_owned(),
         ));
     }
-    let mut found = None;
+    // Read up to the first one found: what comes after it changes nothing,
+    // and isn't read (a stalled mount there mustn't hold startup).
     for (name, format) in SETTINGS_FILES {
-        let path = dir.join(name);
-        match files.read(&path) {
-            Ok(bytes) if found.is_none() => {
+        match files.read(&dir.join(name)) {
+            Ok(bytes) => {
                 let bytes = Zeroizing::new(bytes);
                 // A leading byte order mark skipped, as `config` does.
                 let text = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes);
                 let text = std::str::from_utf8(text)
                     .map_err(|_| config::ConfigError::Message(format!("{name} isn't UTF-8")))?;
-                found = Some(config::File::from_str(text, *format));
+                return Ok(Some(config::File::from_str(text, *format)));
             }
-            // Read only to be watched: the first one found is the settings.
-            Ok(_) => {}
-            Err(e) if found.is_none() && path.is_file() => {
+            // Absent, or not a regular file: as `config`, which takes only
+            // a file.
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::InvalidInput
+                ) => {}
+            Err(e) => {
                 return Err(config::ConfigError::Message(format!("reading {name}: {e}")));
             }
-            Err(_) => {}
         }
     }
-    Ok(found)
+    Ok(None)
 }
 
 /// Refuses a settings file with a top-level key [`Settings`] doesn't have:
@@ -2236,9 +2273,11 @@ mod tests {
     }
 
     /// The settings file is found as `config::File::with_name` finds it,
-    /// read once, and every name it may have is watched.
+    /// read once, the names before it watched (and the extensionless one,
+    /// which is refused), none after it; anything but a regular file is
+    /// passed over without waiting on it.
     #[test]
-    fn the_settings_file_is_read_once_and_every_name_watched() {
+    fn the_settings_file_is_read_once_and_the_names_before_it_watched() {
         let dir = scratch("settings-file");
         let collect = |dir: &Path| {
             let mut read = WatchedFiles::default();
@@ -2246,29 +2285,52 @@ mod tests {
                 .map(|file| file.map(|file| config::Source::collect(&file).unwrap()));
             (file, read)
         };
+        let names = |read: &WatchedFiles| {
+            read.0
+                .iter()
+                .map(|(path, _)| path.file_name().unwrap().to_str().unwrap().to_owned())
+                .collect::<Vec<_>>()
+        };
 
         let (file, read) = collect(&dir);
         assert!(file.unwrap().is_none());
-        assert_eq!(read.0.len(), SETTINGS_FILES.len());
+        assert_eq!(read.0.len(), SETTINGS_FILES.len() + 1);
         assert!(read.0.iter().all(|(_, seen)| *seen == Seen::Missing));
 
-        // TOML first, whatever else is there; the YAML watched too.
+        // A FIFO under an earlier name: passed over, never waited on.
+        let fifo = dir.join("ferritor.json");
+        let made = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap();
+        assert!(made.success());
         std::fs::write(dir.join("ferritor.yaml"), "listen_addr: 127.0.0.1:1\n").unwrap();
         let (file, read) = collect(&dir);
         assert!(file.unwrap().unwrap().contains_key("listen_addr"));
+        assert_eq!(
+            names(&read),
+            [
+                "ferritor",
+                "ferritor.toml",
+                "ferritor.json",
+                "ferritor.yaml"
+            ]
+        );
+        assert_eq!(seen(&read, &fifo), Some(Seen::Missing));
+        assert_eq!(read.again(), read, "looking again doesn't wait either");
+        std::fs::remove_file(&fifo).unwrap();
+
+        // TOML first, whatever else is there, which isn't read.
         std::fs::write(dir.join("ferritor.toml"), "max_versions = 3\n").unwrap();
-        let (file, read_both) = collect(&dir);
+        let (file, read_toml) = collect(&dir);
         let file = file.unwrap().unwrap();
         assert!(file.contains_key("max_versions") && !file.contains_key("listen_addr"));
-        assert_ne!(read_both, read);
+        assert_eq!(names(&read_toml), ["ferritor", "ferritor.toml"]);
         assert_eq!(
-            seen(&read_both, &dir.join("ferritor.toml")),
+            seen(&read_toml, &dir.join("ferritor.toml")),
             Some(Seen::Content(digest(b"max_versions = 3\n")))
         );
-        assert!(matches!(
-            seen(&read_both, &dir.join("ferritor.yaml")),
-            Some(Seen::Content(_))
-        ));
+        assert_ne!(read_toml.again(), read, "the TOML appearing is a change");
 
         // A byte order mark, as an editor may write one (JSON's parser
         // would refuse it); the JSON found before the YAML.
@@ -2290,9 +2352,14 @@ mod tests {
         std::fs::write(dir.join("ferritor.toml"), [0xff, 0xfe]).unwrap();
         let error = collect(&dir).0.unwrap_err().to_string();
         assert!(error.contains("isn't UTF-8"), "{error}");
+
+        // Refused, and watched: removing it is a change.
         std::fs::write(dir.join("ferritor"), "").unwrap();
-        let error = collect(&dir).0.unwrap_err().to_string();
+        let (file, read) = collect(&dir);
+        let error = file.unwrap_err().to_string();
         assert!(error.contains("no format's extension"), "{error}");
+        std::fs::remove_file(dir.join("ferritor")).unwrap();
+        assert_ne!(read.again(), read);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

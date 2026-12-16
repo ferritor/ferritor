@@ -92,8 +92,11 @@ startup, every 10 minutes, at every reload, and once more (at most once a
 minute) when a token names a key the set doesn't have, which is how an
 issuer's key rotation is picked up. A fetch takes at most 5 seconds and
 256 KiB; one that fails keeps the keys already loaded (a reload's too, while
-the URL is the same), and until the first one succeeds that issuer's tokens
-are refused (`UNAVAILABLE`). A file that doesn't load refuses to start (or to reload).
+the issuer's `iss`, its URL and its `jwks_ca` file's content are the same),
+and until the first one succeeds that issuer's tokens are refused
+(`UNAVAILABLE`). A fetch never replaces the keys of one that started after it,
+and one that fails after `jwks_ca`'s content changed drops the keys the old
+CA verified. A file that doesn't load refuses to start (or to reload).
 
 For Kubernetes, the cluster's JWKS is at its service account issuer's
 `/openid/v1/jwks` (`kubectl get --raw /openid/v1/jwks > jwks.json`), and

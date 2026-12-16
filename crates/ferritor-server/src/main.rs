@@ -18,7 +18,9 @@ use ferritor_server::crl::StaleWatch;
 use ferritor_server::destroy::Destroy;
 use ferritor_server::generate::Profiles;
 use ferritor_server::health::Readiness;
+use ferritor_server::identity::Identity;
 use ferritor_server::identity::exchange::{self, Exchange};
+use ferritor_server::identity::trust::Admitted;
 use ferritor_server::metrics::{Chosen, Exporting};
 use ferritor_server::namespaces::Namespaces;
 use ferritor_server::policies::Policies;
@@ -258,8 +260,8 @@ async fn keep_reloading(
             }
             _ = ticks.tick() => false,
         };
-        let current = watched.again();
-        if signalled {
+        // On SIGHUP, the audit log reopened before any file is looked at.
+        let current = if signalled {
             // First, so everything this reload records lands in the new file.
             gate.reopen_audit_log();
             // The keyring too: independent of the settings file. In its own
@@ -274,11 +276,15 @@ async fn keep_reloading(
                     refresh_policies(&seal, &gate, "sighup", true).await;
                 }
             });
-        } else if current == watched {
-            continue;
+            None
         } else {
+            let current = watched.again();
+            if current == watched {
+                continue;
+            }
             tracing::info!("the settings file, or a file it names, changed: reloading");
-        }
+            Some(current)
+        };
         // Every file this reload reads, as a digest of the very bytes it
         // used: one changed while it's read (even changed and changed back)
         // is a change at the next check.
@@ -287,7 +293,7 @@ async fn keep_reloading(
             Ok(settings) => settings,
             Err(e) => {
                 // Waits for the next change, not the next tick.
-                watched = read.or(current);
+                watched = read.or(current.unwrap_or_else(|| watched.again()));
                 let error = error_chain(&ReloadError::Load(e));
                 tracing::error!(%error, "NOTHING RELOADED: still running as before");
                 gate.reload_policy(PolicyReload::Failed(error.clone()));
@@ -357,28 +363,68 @@ async fn keep_reloading(
                 );
             }
         }
-        match settings.authz_for_reload(tls.is_some()) {
-            Ok(Some(ReloadedPolicy { authz, info })) => {
-                tracing::info!(
-                    rules = info.rules,
-                    fingerprint = info.fingerprint,
-                    "reloaded the [[policy]]"
-                );
-                gate.reload_policy(PolicyReload::Reloaded(authz, info));
+        // The [[policy]] and [identity] together or neither: a rule written
+        // for the new issuers (or their mappings) never in force with the
+        // old ones, nor the reverse. [identity] is checked and its files
+        // read first; what's left to apply can't fail.
+        let policy = settings
+            .authz_for_reload(tls.is_some())
+            .map_err(|e| error_chain(&e));
+        let identity = match &tls {
+            Some(_) => prepare_identity(&settings, exchange.as_deref(), &mut read),
+            None => Ok(IdentityReload::Nothing),
+        };
+        let fetch = match (policy, identity) {
+            (Ok(policy), Ok(identity)) => {
+                // What [identity] admits goes in with the [[policy]], in one
+                // write: no request is admitted by one reload and decided
+                // by the other.
+                let admitted = match &identity {
+                    IdentityReload::Prepared(_, prepared) => Some(prepared.0.admitted()),
+                    IdentityReload::Nothing | IdentityReload::Added => None,
+                };
+                apply_policy(policy, admitted, &gate);
+                apply_identity(identity, &gate)
             }
-            Ok(None) => {
-                tracing::info!("dev mode: no policy to reload");
-                gate.reload_policy(PolicyReload::Skipped("dev mode: no policy"));
+            (Err(error), identity) => {
+                tracing::error!(%error, "POLICY NOT RELOADED: still running the previous one");
+                gate.reload_policy(PolicyReload::Failed(error.clone()));
+                match identity {
+                    Ok(IdentityReload::Prepared(..)) => {
+                        let error = format!(
+                            "not reloaded without the [[policy]], which didn't load: {error}"
+                        );
+                        tracing::error!(%error, "[identity] NOT RELOADED: still running the previous one");
+                        gate.identity_reloaded(Err(error));
+                    }
+                    Err(error) => {
+                        tracing::error!(%error, "[identity] NOT RELOADED: still running the previous one");
+                        gate.identity_reloaded(Err(error));
+                    }
+                    // Nothing to put in force, or added: it takes a restart.
+                    Ok(identity) => {
+                        apply_identity(identity, &gate);
+                    }
+                }
+                false
             }
-            Err(e) => {
-                let error = error_chain(&e);
+            (Ok(_), Err(error)) => {
+                tracing::error!(%error, "[identity] NOT RELOADED: still running the previous one");
+                gate.identity_reloaded(Err(error.clone()));
+                let error = format!("not reloaded without [identity], which didn't load: {error}");
                 tracing::error!(%error, "POLICY NOT RELOADED: still running the previous one");
                 gate.reload_policy(PolicyReload::Failed(error));
+                false
             }
-        }
+        };
         if let Some(tls) = &tls {
             reload_tls(&settings, tls, &gate, &mut read);
-            reload_identity(&settings, &gate, exchange.as_deref(), &mut read).await;
+        }
+        // In a task of its own: a slow issuer holds up neither this
+        // reload nor the next.
+        if fetch && let Some(exchange) = &exchange {
+            let exchange = Arc::clone(exchange);
+            tokio::spawn(async move { exchange.fetch_keys().await });
         }
         watched = read.for_settings(&settings);
     }
@@ -425,45 +471,83 @@ fn reload_tls(settings: &Settings, tls: &ServerTls, gate: &Gate, files: &mut Wat
     gate.revocation_reloaded(reloaded);
 }
 
-/// The `[identity]` part of a SIGHUP: issuers, mappings, cutoffs and their
-/// keys (see `Exchange::reload`). Its listener needs a restart, as does
-/// adding the section to a server started without it.
-async fn reload_identity(
-    settings: &Settings,
-    gate: &Gate,
-    exchange: Option<&Exchange>,
-    files: &mut WatchedFiles,
-) {
-    let identity = match settings.identity() {
-        Ok(identity) => identity,
-        Err(error) => {
-            tracing::error!(%error, "[identity] NOT RELOADED: still running the previous one");
-            gate.identity_reloaded(Err(error));
-            return;
+/// The `[[policy]]` reloaded, put in force, with what `[identity]` now
+/// admits (`None`: as it is).
+fn apply_policy(policy: Option<ReloadedPolicy>, admitted: Option<Arc<Admitted>>, gate: &Gate) {
+    match policy {
+        Some(ReloadedPolicy { authz, info }) => {
+            tracing::info!(
+                rules = info.rules,
+                fingerprint = info.fingerprint,
+                "reloaded the [[policy]]"
+            );
+            gate.reload_policy_with(PolicyReload::Reloaded(authz, info), admitted);
         }
-    };
+        None => {
+            tracing::info!("dev mode: no policy to reload");
+            gate.reload_policy_with(PolicyReload::Skipped("dev mode: no policy"), admitted);
+        }
+    }
+}
+
+/// What a reload does with `[identity]`, decided before anything is put in
+/// force.
+enum IdentityReload<'a> {
+    /// No section, before or after.
+    Nothing,
+    /// Added to a server started without it: it takes a restart.
+    Added,
+    /// Checked and its files' keys loaded (`None`: the section removed).
+    Prepared(&'a Exchange, Box<(exchange::Prepared, Option<Identity>)>),
+}
+
+/// The `[identity]` part of a reload, up to what can fail: issuers,
+/// mappings, cutoffs and their files' keys (see `Exchange::prepare`). Its
+/// listener needs a restart, as does adding the section to a server
+/// started without it.
+fn prepare_identity<'a>(
+    settings: &Settings,
+    exchange: Option<&'a Exchange>,
+    files: &mut WatchedFiles,
+) -> Result<IdentityReload<'a>, String> {
+    let identity = settings.identity()?;
     let Some(exchange) = exchange else {
-        if identity.is_some() {
+        return Ok(if identity.is_some() {
+            IdentityReload::Added
+        } else {
+            IdentityReload::Nothing
+        });
+    };
+    let prepared = exchange.prepare(identity.clone(), files)?;
+    Ok(IdentityReload::Prepared(
+        exchange,
+        Box::new((prepared, identity)),
+    ))
+}
+
+/// Puts a prepared `[identity]` in force; whether its URL issuers' keys
+/// are then to be fetched.
+fn apply_identity(identity: IdentityReload<'_>, gate: &Gate) -> bool {
+    match identity {
+        IdentityReload::Nothing => false,
+        IdentityReload::Added => {
             tracing::warn!("[identity] was added: it takes effect on restart");
             gate.identity_reloaded(Ok(Err("[identity] was added: it takes effect on restart")));
+            false
         }
-        return;
-    };
-    match exchange.reload_watched(identity.clone(), files).await {
-        Ok(()) => {
+        IdentityReload::Prepared(exchange, prepared) => {
+            let (prepared, identity) = *prepared;
+            exchange.apply(prepared);
             if identity.is_none() {
                 tracing::warn!(
                     "[identity] was removed: nothing is exchanged, and no certificate it issued \
                      is accepted any more (its listener stays open until restart)"
                 );
             } else {
-                tracing::info!("reloaded [identity] and its issuers' keys");
+                tracing::info!("reloaded [identity]");
             }
             gate.identity_reloaded(Ok(Ok(identity.as_ref())));
-        }
-        Err(error) => {
-            tracing::error!(%error, "[identity] NOT RELOADED: still running the previous one");
-            gate.identity_reloaded(Err(error));
+            true
         }
     }
 }

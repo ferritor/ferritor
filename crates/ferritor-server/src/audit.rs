@@ -127,8 +127,11 @@ use crate::audit_otlp::Otlp;
 pub use crate::audit_otlp::OtlpSettings;
 use crate::audit_syslog::Syslog;
 pub use crate::audit_syslog::SyslogSettings;
-use crate::authz::{Action, Authorizer, Caller, Denied, Stored, StoredPolicies, Target};
+use crate::authz::{
+    Action, Authorizer, Caller, Denied, InForceCell, Stored, StoredPolicies, Target,
+};
 use crate::crl::CrlInfo;
+use crate::identity::trust::Admitted;
 use crate::metrics::metrics;
 use crate::policy::PolicyInfo;
 use crate::ratelimit::{self, Admission, Clock, Episodes, Limiter, Limits, Quota, SystemClock};
@@ -940,7 +943,9 @@ pub enum Refused {
 /// serving ([`Gate::reload_policy`]): each check uses whichever is current when
 /// it asks, and a call already authorized finishes under the old one.
 pub struct Gate {
-    authz: RwLock<Arc<dyn Authorizer>>,
+    /// The config's access rules, the `[[policy]]` with what `[identity]`
+    /// admits (see [`crate::authz::InForce`]).
+    in_force: Arc<InForceCell>,
     /// The stored policies (`policies`), asked about a secret request the
     /// config rules didn't allow. Unset: none (as before stored policies).
     stored: OnceLock<Arc<dyn StoredPolicies>>,
@@ -997,7 +1002,7 @@ impl Gate {
     /// which a limit's outcome mustn't depend on the machine's speed.
     pub fn with_clock(authz: Arc<dyn Authorizer>, log: AuditLog, clock: Arc<dyn Clock>) -> Self {
         Self {
-            authz: RwLock::new(authz),
+            in_force: Arc::new(InForceCell::new(authz)),
             stored: OnceLock::new(),
             stored_failure: Mutex::new(None),
             log,
@@ -1174,9 +1179,16 @@ impl Gate {
         }
     }
 
-    /// The current authorizer. The lock is held only to clone the `Arc`.
+    /// The authorizer this request decides by (see
+    /// [`InForceCell::pinned`]).
     fn authz(&self) -> Arc<dyn Authorizer> {
-        Arc::clone(&self.authz.read().unwrap_or_else(PoisonError::into_inner))
+        Arc::clone(&self.in_force.pinned().authz)
+    }
+
+    /// The access rules' cell, for the workload trust to read what
+    /// `[identity]` admits from.
+    pub fn in_force(&self) -> Arc<InForceCell> {
+        Arc::clone(&self.in_force)
     }
 
     /// The config rules in force (secured mode), for listing and checking.
@@ -1222,6 +1234,13 @@ impl Gate {
     /// (`"event": "policy_reload"`). Queued without waiting: there's no
     /// caller to refuse.
     pub fn reload_policy(&self, reload: PolicyReload) {
+        self.reload_policy_with(reload, None);
+    }
+
+    /// [`Gate::reload_policy`], with what `[identity]` now admits put in
+    /// force in the same write (`None`: it stays as it is), so no request
+    /// is admitted by one reload and authorized by the other.
+    pub fn reload_policy_with(&self, reload: PolicyReload, admitted: Option<Arc<Admitted>>) {
         let result = match &reload {
             PolicyReload::Reloaded(..) => "succeeded",
             PolicyReload::Skipped(_) => "skipped",
@@ -1230,7 +1249,7 @@ impl Gate {
         metrics().reload("policy", result);
         let event = match reload {
             PolicyReload::Reloaded(authz, info) => {
-                *self.authz.write().unwrap_or_else(PoisonError::into_inner) = authz;
+                self.in_force.replace(Some(authz), admitted);
                 Event::PolicyReload {
                     result: "succeeded",
                     source: "config",
@@ -1241,15 +1260,20 @@ impl Gate {
                     reason: None,
                 }
             }
-            PolicyReload::Skipped(reason) => Event::PolicyReload {
-                result: "skipped",
-                source: "config",
-                trigger: None,
-                revision: None,
-                rules: None,
-                fingerprint: None,
-                reason: Some(reason.to_owned()),
-            },
+            PolicyReload::Skipped(reason) => {
+                if admitted.is_some() {
+                    self.in_force.replace(None, admitted);
+                }
+                Event::PolicyReload {
+                    result: "skipped",
+                    source: "config",
+                    trigger: None,
+                    revision: None,
+                    rules: None,
+                    fingerprint: None,
+                    reason: Some(reason.to_owned()),
+                }
+            }
             PolicyReload::Failed(error) => Event::PolicyReload {
                 result: "failed",
                 source: "config",
