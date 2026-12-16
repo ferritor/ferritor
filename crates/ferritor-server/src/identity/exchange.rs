@@ -123,6 +123,10 @@ struct Published {
     /// replaces what one that started after it published.
     started: u64,
     loaded: Option<Loaded>,
+    /// The latest failed URL load: when it started, and the CA it saw
+    /// after (`None`: unreadable). A load that started before it publishes
+    /// keys only if that CA verified them.
+    failed: Option<(u64, Option<Option<[u8; 32]>>)>,
 }
 
 /// One issuer's keys, as currently loaded. Shared by a reload that keeps
@@ -141,6 +145,7 @@ impl IssuerKeys {
             current: RwLock::new(Published {
                 started: 0,
                 loaded: None,
+                failed: None,
             }),
             loads: AtomicU64::new(0),
             fetched: Mutex::new(None),
@@ -161,11 +166,16 @@ impl IssuerKeys {
 
     /// Takes what a load that started `started` found (`None`: drops the
     /// keys), unless one that started after it already published (a slow
-    /// fetch mustn't bring back a key a newer one dropped).
+    /// fetch mustn't bring back a key a newer one dropped), or it's keys a
+    /// CA verified that a failed load that started after it didn't see.
     fn publish(&self, started: u64, loaded: Option<Loaded>) {
         let mut current = self.current.write().unwrap_or_else(PoisonError::into_inner);
-        if current.started < started {
-            *current = Published { started, loaded };
+        let shut_out = current.failed.is_some_and(|(failed, ca)| {
+            started < failed && loaded.as_ref().is_some_and(|loaded| Some(loaded.ca) != ca)
+        });
+        if current.started < started && !shut_out {
+            current.started = started;
+            current.loaded = loaded;
         }
     }
 
@@ -252,19 +262,19 @@ impl IssuerKeys {
 
     /// A URL load that started `started` failed, having read the CA
     /// `ca_now` after it (`None`: it couldn't). The keys stay only if that CA
-    /// verified them, else they're dropped; either way no load that started
-    /// before it publishes after it (one may have used another CA). One
-    /// decision under the lock, so a newer load's keys are never judged by
-    /// an older look.
+    /// verified them, else they're dropped; and a load that started before
+    /// it publishes after it only keys that CA verified (one may have used
+    /// another CA; one under the same CA, a key removed say, still lands).
+    /// One decision under the lock, so a newer load's keys are never judged
+    /// by an older look.
     fn failed(&self, started: u64, ca_now: Option<Option<[u8; 32]>>) {
         let mut current = self.current.write().unwrap_or_else(PoisonError::into_inner);
         if current.started < started {
             let verified = |loaded: &Loaded| Some(loaded.ca) == ca_now;
-            let kept = current.loaded.take().filter(verified);
-            *current = Published {
-                started,
-                loaded: kept,
-            };
+            current.loaded = current.loaded.take().filter(verified);
+            if current.failed.is_none_or(|(failed, _)| failed < started) {
+                current.failed = Some((started, ca_now));
+            }
         }
     }
 
@@ -733,9 +743,6 @@ async fn verify_refetching(
         other => other,
     };
     verified.map_err(|e| match e {
-        TokenError::UnknownIssuer if without_keys.iter().any(|&none| none) => {
-            (None, ExchangeError::KeysUnavailable)
-        }
         // Its issuer had no keys yet (a URL not fetched): not the
         // token's fault, and worth trying again.
         TokenError::UnknownKey { issuer } if without_keys.get(issuer) == Some(&true) => {
@@ -1112,9 +1119,10 @@ mod tests {
     }
 
     /// A failed URL load keeps keys only the CA it read verified, and drops
-    /// anything else; either way no load that started before it publishes
-    /// after, an empty cache's included. Judged under the lock, against whatever
-    /// is published then.
+    /// anything else; a load that started before it publishes after it
+    /// only keys that CA verified (a key removal under the same CA still
+    /// lands), an empty cache's included. Judged under the lock, against
+    /// whatever is published then.
     #[test]
     fn a_failed_load_keeps_only_keys_its_ca_verified() {
         let keys = IssuerKeys::new(JwksSource::File("unused".into()));
@@ -1122,20 +1130,24 @@ mod tests {
         let ca = |text: &[u8]| Some(Some(digest(text)));
         keys.publish(1, loaded(&jwks, b"a"));
 
-        // The same CA: kept, and an older load shut out all the same (it
-        // may have read another CA meanwhile).
+        // The same CA: kept. An older load under another CA shut out (it
+        // may have read it before a change); under the same, it lands.
         keys.failed(3, ca(b"a"));
         assert!(Arc::ptr_eq(&keys.current().unwrap(), &jwks));
         keys.publish(2, loaded(&Arc::new(Jwks::default()), b"b"));
         assert!(Arc::ptr_eq(&keys.current().unwrap(), &jwks));
+        let removed = Arc::new(Jwks::default());
+        keys.publish(2, loaded(&removed, b"a"));
+        assert!(Arc::ptr_eq(&keys.current().unwrap(), &removed));
 
-        // Another CA, or none readable: dropped, and older loads shut out.
+        // Another CA, or none readable: dropped, and older loads under
+        // any other shut out.
         keys.failed(5, ca(b"b"));
         assert!(keys.current().is_none());
         keys.publish(4, loaded(&jwks, b"a"));
         assert!(keys.current().is_none());
         keys.failed(7, None);
-        keys.publish(6, loaded(&jwks, b"a"));
+        keys.publish(6, loaded(&jwks, b"b"));
         assert!(keys.current().is_none(), "recorded on an empty cache too");
 
         // A newer load's keys, published first, judged as they are.

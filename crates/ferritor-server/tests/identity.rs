@@ -584,6 +584,14 @@ async fn an_issuer_without_keys_is_unavailable() {
         .unwrap();
     let refused = env.exchange(&token).await.unwrap().err().unwrap();
     assert_eq!(refused.code(), Code::Unavailable, "{refused:?}");
+    // A token no issuer configured has: refused meanwhile all the same,
+    // its issuer's keys being nobody's to fetch.
+    let stranger = env
+        .issuing
+        .token(&json!({"repository_owner": "acme", "iss": "https://elsewhere.example"}))
+        .unwrap();
+    let refused = env.exchange(&stranger).await.unwrap().err().unwrap();
+    assert_eq!(refused.code(), Code::Unauthenticated, "{refused:?}");
     env.destroy().await.unwrap();
 }
 

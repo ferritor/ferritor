@@ -1317,8 +1317,11 @@ const NO_EXTENSION: &str = "ferritor";
 /// A file as a load read it, or as it was looked at.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Seen {
-    /// Absent or unreadable.
+    /// Absent, or not a regular file.
     Missing,
+    /// There, but unreadable (its permissions, say): removing it is a
+    /// change too.
+    Unreadable,
     /// A digest of its content.
     Content([u8; 32]),
     /// Read twice by one load, different each time: never the same as the
@@ -1343,7 +1346,7 @@ impl WatchedFiles {
         let read = read_regular(path);
         let seen = match &read {
             Ok(bytes) => Seen::Content(digest(bytes)),
-            Err(_) => Seen::Missing,
+            Err(error) => seen_failing(error),
         };
         match self.0.iter_mut().find(|(held, _)| held == path) {
             Some((_, held)) if *held != seen => *held = Seen::Torn,
@@ -1374,6 +1377,26 @@ impl WatchedFiles {
             }
         }
         self
+    }
+
+    /// The settings file a load that read these used (`None`: none, the
+    /// environment alone).
+    pub fn settings_file_used(&self) -> Option<PathBuf> {
+        self.settings_file_in(Path::new(""))
+    }
+
+    /// [`WatchedFiles::settings_file_used`], looked for in `dir`: the one
+    /// name read, since a load stops there.
+    fn settings_file_in(&self, dir: &Path) -> Option<PathBuf> {
+        self.0
+            .iter()
+            .find(|(path, seen)| {
+                matches!(seen, Seen::Content(_) | Seen::Torn)
+                    && SETTINGS_FILES
+                        .iter()
+                        .any(|(name, _)| *path == dir.join(name))
+            })
+            .map(|(path, _)| path.clone())
     }
 
     /// What to watch after a load of `settings` that read these files: the
@@ -1409,9 +1432,19 @@ impl WatchedFiles {
 }
 
 fn look_at(path: &Path) -> Seen {
-    read_regular(path).map_or(Seen::Missing, |bytes| {
-        Seen::Content(digest(&Zeroizing::new(bytes)))
-    })
+    match read_regular(path) {
+        Ok(bytes) => Seen::Content(digest(&Zeroizing::new(bytes))),
+        Err(error) => seen_failing(&error),
+    }
+}
+
+/// A file that couldn't be read: absent (or not a regular file), or there
+/// but unreadable, told apart so going from one to the other is a change.
+fn seen_failing(error: &std::io::Error) -> Seen {
+    match error.kind() {
+        std::io::ErrorKind::NotFound | std::io::ErrorKind::InvalidInput => Seen::Missing,
+        _ => Seen::Unreadable,
+    }
 }
 
 /// A regular file's content; anything else (a FIFO, a directory, a device)
@@ -2354,6 +2387,11 @@ mod tests {
         assert!(file.contains_key("max_versions") && !file.contains_key("listen_addr"));
         assert_eq!(names(&read_toml), ["ferritor.toml"]);
         assert_eq!(
+            read_toml.settings_file_in(&dir),
+            Some(dir.join("ferritor.toml"))
+        );
+        assert_eq!(read.settings_file_in(&dir), Some(dir.join("ferritor.yaml")));
+        assert_eq!(
             seen(&read_toml, &dir.join("ferritor.toml")),
             Some(Seen::Content(digest(b"max_versions = 3\n")))
         );
@@ -2396,9 +2434,16 @@ mod tests {
             let (file, read) = collect(&dir);
             assert!(file.unwrap().is_none());
             assert_eq!(names(&read), ["ferritor.toml"]);
+            assert_eq!(read.settings_file_in(&dir), None);
             std::fs::set_permissions(&toml, std::os::unix::fs::PermissionsExt::from_mode(0o600))
                 .unwrap();
             assert_ne!(read.again(), read, "readable again: a change");
+            // Unreadable, then removed: a change too.
+            std::fs::set_permissions(&toml, std::os::unix::fs::PermissionsExt::from_mode(0o000))
+                .unwrap();
+            let (_, read) = collect(&dir);
+            std::fs::remove_file(&toml).unwrap();
+            assert_ne!(read.again(), read, "removed: a change");
         }
         std::fs::remove_dir_all(&dir).unwrap();
     }

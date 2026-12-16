@@ -1,4 +1,5 @@
 use std::io::IsTerminal;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
@@ -221,6 +222,13 @@ struct Reloaded {
 /// How often the settings file and the files it names are looked at.
 const SETTINGS_CHECK: Duration = Duration::from_secs(5);
 
+/// What a reload starts from: the files to watch, and which settings file
+/// is in force (`None`: none, the environment alone).
+struct Watching {
+    files: WatchedFiles,
+    settings_file: Option<PathBuf>,
+}
+
 /// On every SIGHUP, and whenever the settings file or a file it names
 /// changes (looked at every `SETTINGS_CHECK`: a ConfigMap's or a Secret's
 /// update lands in the file without a signal), re-reads the settings and
@@ -235,7 +243,7 @@ const SETTINGS_CHECK: Duration = Duration::from_secs(5);
 /// fingerprints.
 async fn keep_reloading(
     mut hangup: Signal,
-    mut watched: WatchedFiles,
+    watching: Watching,
     tls: Option<ServerTls>,
     seal: Arc<Seal>,
     gate: Arc<Gate>,
@@ -247,6 +255,10 @@ async fn keep_reloading(
         schedule,
         profiles,
     } = reloaded;
+    let Watching {
+        files: mut watched,
+        settings_file: mut settings_in_use,
+    } = watching;
     // SIGHUP's own work in a task of its own, so a reload held up by a
     // file (a stuck network file system) never holds up the next signal's.
     let hangups = Arc::new(tokio::sync::Notify::new());
@@ -336,14 +348,36 @@ async fn keep_reloading(
         // used: one changed while it's read (even changed and changed back)
         // is a change at the next check.
         let mut read = WatchedFiles::default();
-        let settings = match Settings::load_for_reload(&mut read) {
+        let loaded = Settings::load_for_reload(&mut read)
+            .map_err(|e| error_chain(&ReloadError::Load(e)))
+            .and_then(|settings| {
+                // Which settings file is in force changes only at SIGHUP (or
+                // a restart): one being replaced (removed, then written)
+                // mustn't hand the server to the next name, or to the
+                // environment alone, for as long as that takes.
+                let used = read.settings_file_used();
+                if current.is_some() && used != settings_in_use {
+                    let name = |file: &Option<PathBuf>| match file {
+                        Some(file) => file.display().to_string(),
+                        None => "none (the environment alone)".to_owned(),
+                    };
+                    return Err(format!(
+                        "the settings file in force is {}, and would now be {}: only SIGHUP \
+                         or a restart changes which it is",
+                        name(&settings_in_use),
+                        name(&used)
+                    ));
+                }
+                settings_in_use = used;
+                Ok(settings)
+            });
+        let settings = match loaded {
             Ok(settings) => settings,
-            Err(e) => {
+            Err(error) => {
                 // Waits for the next change, not the next tick; the files it
                 // didn't read as last looked at (looking again here could
                 // hang on one: the check does it, aside).
                 watched = read.or(current.unwrap_or_else(|| watched.clone()));
-                let error = error_chain(&ReloadError::Load(e));
                 tracing::error!(%error, "NOTHING RELOADED: still running as before");
                 gate.reload_policy(PolicyReload::Failed(error.clone()));
                 if tls.is_some() {
@@ -1189,9 +1223,13 @@ async fn main() -> anyhow::Result<()> {
         }
         _ => None,
     };
+    let settings_file = read.settings_file_used();
     tokio::spawn(keep_reloading(
         hangup,
-        read.for_settings(&settings),
+        Watching {
+            settings_file,
+            files: read.for_settings(&settings),
+        },
         security.tls.clone(),
         Arc::clone(&seal),
         Arc::clone(&gate),

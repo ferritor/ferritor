@@ -21,8 +21,13 @@ The file may also be `ferritor.json`, `.yaml`, `.yml`, `.ini`, `.ron` or
 isn't a regular file (a directory, a named pipe) is passed over for the
 next, never waited on, and so is a file named `ferritor` with no extension
 (never read: it may be the CLI). A settings file that can't be read (its
-permissions, say) is logged loudly and the server runs on the environment
-alone, as if there were none; it's read once it can be.
+permissions, say) is logged loudly and passed over for the environment
+alone, as if there were none: at startup the server starts only if the
+environment holds every required setting (both database URLs, say), and
+while it runs the file is read again once it can be. Which settings file
+is in force (or none) changes only at `SIGHUP` or a restart: a reload on a
+change keeps to it, so one being replaced (removed, then written) never
+hands the server to the next name meanwhile.
 
 **`ferritor.example.toml`** documents every setting with its default: copy it
 to `ferritor.toml` (gitignored) and edit. As shipped it's a dev-mode config;
