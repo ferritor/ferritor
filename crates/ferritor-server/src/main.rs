@@ -247,23 +247,57 @@ async fn keep_reloading(
         schedule,
         profiles,
     } = reloaded;
+    // SIGHUP's own work in a task of its own, so a reload held up by a
+    // file (a stuck network file system) never holds up the next signal's.
+    let hangups = Arc::new(tokio::sync::Notify::new());
+    tokio::spawn({
+        let (seal, gate, hangups) = (Arc::clone(&seal), Arc::clone(&gate), Arc::clone(&hangups));
+        async move {
+            while hangup.recv().await.is_some() {
+                // First, so everything the reload records lands in the new
+                // file.
+                gate.reopen_audit_log();
+                // The keyring too: independent of the settings file. In its
+                // own task, so the policy reload (how access is revoked in a
+                // hurry) doesn't wait behind the admin lock or a slow keys
+                // database.
+                tokio::spawn({
+                    let (seal, gate) = (Arc::clone(&seal), Arc::clone(&gate));
+                    async move {
+                        keyring::refresh(&seal, &gate, "sighup", None, true)
+                            .await
+                            .ok();
+                        refresh_policies(&seal, &gate, "sighup", true).await;
+                    }
+                });
+                // Then the reload: signals while one runs make one more.
+                hangups.notify_one();
+            }
+        }
+    });
     let mut ticks =
         tokio::time::interval_at(tokio::time::Instant::now() + SETTINGS_CHECK, SETTINGS_CHECK);
     ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     // The files looked at aside, with what they were looked at against: a
-    // read that hangs (a stuck network file system) never holds up a
-    // SIGHUP, and its audit log's reopen.
+    // read that hangs never holds up a SIGHUP. One that hangs on files a
+    // reload has replaced since is left to finish (it can't be cancelled)
+    // while the new ones are looked at, never more than one so left.
     let mut looking: Option<(WatchedFiles, tokio::task::JoinHandle<WatchedFiles>)> = None;
+    let mut left: Option<tokio::task::JoinHandle<WatchedFiles>> = None;
     loop {
+        let may_look = match &looking {
+            None => true,
+            Some((against, _)) => {
+                *against != watched && left.as_ref().is_none_or(|task| task.is_finished())
+            }
+        };
         // The files as they are now, or `None` for a SIGHUP.
         let looked = tokio::select! {
-            received = hangup.recv() => {
-                if received.is_none() {
-                    return;
+            () = hangups.notified() => None,
+            _ = ticks.tick(), if may_look => {
+                if let Some((_, stale)) = looking.take() {
+                    left = Some(stale);
                 }
-                None
-            }
-            _ = ticks.tick(), if looking.is_none() => {
                 let before = watched.clone();
                 looking = Some((watched.clone(), tokio::task::spawn_blocking(move || before.again())));
                 continue;
@@ -289,39 +323,26 @@ async fn keep_reloading(
                 }
             }
         };
-        // On SIGHUP, the audit log reopened before any file is looked at.
-        let current = if let Some(current) = looked {
-            if current == watched {
-                continue;
+        // On SIGHUP, the audit log was reopened before any file is looked at.
+        let current = match looked {
+            Some(current) if current == watched => continue,
+            Some(current) => {
+                tracing::info!("the settings file, or a file it names, changed: reloading");
+                Some(current)
             }
-            tracing::info!("the settings file, or a file it names, changed: reloading");
-            Some(current)
-        } else {
-            // First, so everything this reload records lands in the new file.
-            gate.reopen_audit_log();
-            // The keyring too: independent of the settings file. In its own
-            // task, so the policy reload (how access is revoked in a hurry)
-            // doesn't wait behind the admin lock or a slow keys database.
-            tokio::spawn({
-                let (seal, gate) = (Arc::clone(&seal), Arc::clone(&gate));
-                async move {
-                    keyring::refresh(&seal, &gate, "sighup", None, true)
-                        .await
-                        .ok();
-                    refresh_policies(&seal, &gate, "sighup", true).await;
-                }
-            });
-            None
+            None => None,
         };
         // Every file this reload reads, as a digest of the very bytes it
         // used: one changed while it's read (even changed and changed back)
         // is a change at the next check.
         let mut read = WatchedFiles::default();
-        let settings = match Settings::load(&mut read) {
+        let settings = match Settings::load_for_reload(&mut read) {
             Ok(settings) => settings,
             Err(e) => {
-                // Waits for the next change, not the next tick.
-                watched = read.or(current.unwrap_or_else(|| watched.again()));
+                // Waits for the next change, not the next tick; the files it
+                // didn't read as last looked at (looking again here could
+                // hang on one: the check does it, aside).
+                watched = read.or(current.unwrap_or_else(|| watched.clone()));
                 let error = error_chain(&ReloadError::Load(e));
                 tracing::error!(%error, "NOTHING RELOADED: still running as before");
                 gate.reload_policy(PolicyReload::Failed(error.clone()));

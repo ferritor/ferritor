@@ -538,11 +538,20 @@ impl Settings {
     /// The settings file (read through `files`), then the environment
     /// over it.
     pub fn load(files: &mut WatchedFiles) -> Result<Self, config::ConfigError> {
+        let settings = Self::load_for_reload(files)?;
+        settings.identity().map_err(config::ConfigError::Message)?;
+        Ok(settings)
+    }
+
+    /// [`Settings::load`] but for `[identity]`'s checks, which a reload
+    /// makes itself ([`Settings::identity`]): a `[[policy]]` that only
+    /// takes grants away goes in without an `[identity]` that doesn't load.
+    pub fn load_for_reload(files: &mut WatchedFiles) -> Result<Self, config::ConfigError> {
         let file = settings_file(Path::new(""), files)?;
         if let Some(file) = &file {
             ensure_known_keys(file)?;
         }
-        Self::from_builder(
+        Self::from_builder_but_identity(
             config::Config::builder()
                 .add_source(file.into_iter().collect::<Vec<_>>())
                 .add_source(environment()),
@@ -551,7 +560,17 @@ impl Settings {
 
     /// Defaults, the given sources, then every check that can fail without
     /// touching the filesystem.
+    #[cfg(test)]
     fn from_builder(
+        builder: config::ConfigBuilder<config::builder::DefaultState>,
+    ) -> Result<Self, config::ConfigError> {
+        let settings = Self::from_builder_but_identity(builder)?;
+        settings.identity().map_err(config::ConfigError::Message)?;
+        Ok(settings)
+    }
+
+    /// [`Settings::from_builder`] but for `[identity]`'s checks.
+    fn from_builder_but_identity(
         builder: config::ConfigBuilder<config::builder::DefaultState>,
     ) -> Result<Self, config::ConfigError> {
         let settings: Self = builder
@@ -600,7 +619,6 @@ impl Settings {
         settings
             .generate_profiles()
             .map_err(config::ConfigError::Message)?;
-        settings.identity().map_err(config::ConfigError::Message)?;
         settings.metrics().map_err(config::ConfigError::Message)?;
         if let Some(otlp) = &settings.audit_otlp {
             audit_otlp_endpoint(otlp).map_err(config::ConfigError::Message)?;
@@ -1292,8 +1310,8 @@ const SETTINGS_FILES: &[(&str, config::FileFormat)] = &[
     ("ferritor.json5", config::FileFormat::Json5),
 ];
 
-/// The name `config::File::with_name("ferritor")` would take first, and
-/// refuse: it has no format's extension.
+/// The name `config::File::with_name("ferritor")` took first: having no
+/// format's extension, it silently dropped the whole file layer. Skipped.
 const NO_EXTENSION: &str = "ferritor";
 
 /// A file as a load read it, or as it was looked at.
@@ -1374,10 +1392,9 @@ impl WatchedFiles {
         // The settings file's names as the load looked at them: up to the
         // one it used (a file under a later name changes nothing).
         let settings_file = |path: &Path| {
-            path == Path::new(NO_EXTENSION)
-                || SETTINGS_FILES
-                    .iter()
-                    .any(|(name, _)| path == Path::new(name))
+            SETTINGS_FILES
+                .iter()
+                .any(|(name, _)| path == Path::new(name))
         };
         self.0
             .retain(|(path, _)| settings_file(path) || named.contains(path));
@@ -1435,13 +1452,15 @@ fn settings_file(
     files: &mut WatchedFiles,
 ) -> Result<Option<config::File<config::FileSourceString, config::FileFormat>>, config::ConfigError>
 {
-    // An exact match comes first there, and has no format's extension:
-    // watched, so removing it is a change.
-    if files.read(&dir.join(NO_EXTENSION)).is_ok() {
-        return Err(config::ConfigError::Message(
-            "the settings file \"ferritor\" has no format's extension (ferritor.toml, say)"
-                .to_owned(),
-        ));
+    // `config` took an extensionless `ferritor` first, and without a format
+    // dropped the whole file, the environment alone in force. Passed over
+    // for the names after it, which is what was meant; never read (the CLI
+    // binary, say), since it changes nothing.
+    if std::fs::metadata(dir.join(NO_EXTENSION)).is_ok_and(|meta| meta.is_file()) {
+        tracing::warn!(
+            "a file \"ferritor\" has no format's extension: skipped (the settings file is \
+             ferritor.toml, say)"
+        );
     }
     // Read up to the first one found: what comes after it changes nothing,
     // and isn't read (a stalled mount there mustn't hold startup).
@@ -1462,8 +1481,16 @@ fn settings_file(
                     e.kind(),
                     std::io::ErrorKind::NotFound | std::io::ErrorKind::InvalidInput
                 ) => {}
-            Err(e) => {
-                return Err(config::ConfigError::Message(format!("reading {name}: {e}")));
+            // Found but unreadable (its permissions, say): no settings
+            // file, the environment alone, as `config` had it; said loudly,
+            // and watched, so it's read once it can be.
+            Err(error) => {
+                tracing::warn!(
+                    file = name,
+                    %error,
+                    "THE SETTINGS FILE CAN'T BE READ: running on the environment's settings alone"
+                );
+                return Ok(None);
             }
         }
     }
@@ -1857,6 +1884,7 @@ pub use ferritor_core::net::is_loopback;
 mod tests {
     use super::*;
     use crate::authz::{Action, Caller, Target};
+    use ferritor_testkit::TestResult;
 
     const DATABASES: &str = r#"
         keys_database_url = "postgres://k"
@@ -2172,10 +2200,10 @@ mod tests {
         .map_err(|e| e.to_string())
     }
 
-    fn scratch(name: &str) -> PathBuf {
+    fn scratch(name: &str) -> TestResult<PathBuf> {
         let dir = std::env::temp_dir().join(format!("ferritor-{name}-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
+        std::fs::create_dir_all(&dir)?;
+        Ok(dir)
     }
 
     fn seen(watched: &WatchedFiles, path: &Path) -> Option<Seen> {
@@ -2193,7 +2221,7 @@ mod tests {
     /// at then.
     #[test]
     fn the_watched_files_are_what_the_load_read() {
-        let dir = scratch("watch");
+        let dir = scratch("watch").unwrap();
         let file = |name: &str, text: &str| {
             let path = dir.join(name);
             std::fs::write(&path, text).unwrap();
@@ -2276,12 +2304,13 @@ mod tests {
     }
 
     /// The settings file is found as `config::File::with_name` finds it,
-    /// read once, the names before it watched (and the extensionless one,
-    /// which is refused), none after it; anything but a regular file is
-    /// passed over without waiting on it.
+    /// read once, the names before it watched, none after it; anything but
+    /// a regular file is passed over without waiting on it, the
+    /// extensionless one too (never read), and one that can't be read is
+    /// no settings file, as before, but watched.
     #[test]
     fn the_settings_file_is_read_once_and_the_names_before_it_watched() {
-        let dir = scratch("settings-file");
+        let dir = scratch("settings-file").unwrap();
         let collect = |dir: &Path| {
             let mut read = WatchedFiles::default();
             let file = settings_file(dir, &mut read)
@@ -2297,7 +2326,7 @@ mod tests {
 
         let (file, read) = collect(&dir);
         assert!(file.unwrap().is_none());
-        assert_eq!(read.0.len(), SETTINGS_FILES.len() + 1);
+        assert_eq!(read.0.len(), SETTINGS_FILES.len());
         assert!(read.0.iter().all(|(_, seen)| *seen == Seen::Missing));
 
         // A FIFO under an earlier name: passed over, never waited on.
@@ -2312,12 +2341,7 @@ mod tests {
         assert!(file.unwrap().unwrap().contains_key("listen_addr"));
         assert_eq!(
             names(&read),
-            [
-                "ferritor",
-                "ferritor.toml",
-                "ferritor.json",
-                "ferritor.yaml"
-            ]
+            ["ferritor.toml", "ferritor.json", "ferritor.yaml"]
         );
         assert_eq!(seen(&read, &fifo), Some(Seen::Missing));
         assert_eq!(read.again(), read, "looking again doesn't wait either");
@@ -2328,7 +2352,7 @@ mod tests {
         let (file, read_toml) = collect(&dir);
         let file = file.unwrap().unwrap();
         assert!(file.contains_key("max_versions") && !file.contains_key("listen_addr"));
-        assert_eq!(names(&read_toml), ["ferritor", "ferritor.toml"]);
+        assert_eq!(names(&read_toml), ["ferritor.toml"]);
         assert_eq!(
             seen(&read_toml, &dir.join("ferritor.toml")),
             Some(Seen::Content(digest(b"max_versions = 3\n")))
@@ -2356,13 +2380,26 @@ mod tests {
         let error = collect(&dir).0.unwrap_err().to_string();
         assert!(error.contains("isn't UTF-8"), "{error}");
 
-        // Refused, and watched: removing it is a change.
-        std::fs::write(dir.join("ferritor"), "").unwrap();
+        // An extensionless one is passed over, unread: the TOML is used.
+        std::fs::write(dir.join("ferritor.toml"), "max_versions = 5\n").unwrap();
+        std::fs::write(dir.join("ferritor"), "not settings").unwrap();
         let (file, read) = collect(&dir);
-        let error = file.unwrap_err().to_string();
-        assert!(error.contains("no format's extension"), "{error}");
+        assert!(file.unwrap().unwrap().contains_key("max_versions"));
+        assert_eq!(names(&read), ["ferritor.toml"]);
         std::fs::remove_file(dir.join("ferritor")).unwrap();
-        assert_ne!(read.again(), read);
+
+        // One that can't be read: none, as `config` had it, and watched.
+        let toml = dir.join("ferritor.toml");
+        std::fs::set_permissions(&toml, std::os::unix::fs::PermissionsExt::from_mode(0o000))
+            .unwrap();
+        if std::fs::read(&toml).is_err() {
+            let (file, read) = collect(&dir);
+            assert!(file.unwrap().is_none());
+            assert_eq!(names(&read), ["ferritor.toml"]);
+            std::fs::set_permissions(&toml, std::os::unix::fs::PermissionsExt::from_mode(0o600))
+                .unwrap();
+            assert_ne!(read.again(), read, "readable again: a change");
+        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

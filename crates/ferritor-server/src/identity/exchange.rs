@@ -283,7 +283,8 @@ impl IssuerKeys {
     }
 
     /// For a URL source: loads again unless it was fetched within
-    /// [`MIN_REFETCH`]. Whether it did.
+    /// [`MIN_REFETCH`]. Whether it tried, failed or not: either way the
+    /// keys may have changed (a failure can drop them).
     async fn refetch(&self) -> bool {
         if !matches!(self.source, JwksSource::Url { .. }) {
             return false;
@@ -296,13 +297,10 @@ impl IssuerKeys {
         if recent {
             return false;
         }
-        match self.load().await {
-            Ok(_) => true,
-            Err(error) => {
-                tracing::warn!(error, "fetching a token issuer's keys failed");
-                false
-            }
+        if let Err(error) = self.load().await {
+            tracing::warn!(error, "fetching a token issuer's keys failed");
         }
+        true
     }
 }
 
@@ -621,37 +619,7 @@ impl Exchange {
         csr: &[u8],
     ) -> Result<(String, Issued), (Option<String>, ExchangeError)> {
         let now = OffsetDateTime::now_utc();
-        // Judged by the keys the verification used (`without_keys`, from
-        // its snapshot), never as they are after: keys landing in between
-        // mustn't turn "not fetched yet" into the token's refusal.
-        let (verified, without_keys) = match self.verify(state, token, now.unix_timestamp()) {
-            (Err(TokenError::UnknownKey { issuer }), without_keys) => {
-                // Its issuer may have rotated its keys: fetch that one's
-                // once more (at most every MIN_REFETCH), then try again.
-                let refetched = match state.keys.get(issuer) {
-                    Some(keys) => keys.refetch().await,
-                    None => false,
-                };
-                if refetched {
-                    self.verify(state, token, now.unix_timestamp())
-                } else {
-                    (Err(TokenError::UnknownKey { issuer }), without_keys)
-                }
-            }
-            other => other,
-        };
-        let verified = verified.map_err(|e| match e {
-            TokenError::UnknownIssuer if without_keys.iter().any(|&none| none) => {
-                (None, ExchangeError::KeysUnavailable)
-            }
-            // Its issuer had no keys yet (a URL not fetched): not the
-            // token's fault, and worth trying again.
-            TokenError::UnknownKey { issuer } if without_keys.get(issuer) == Some(&true) => {
-                let name = state.identity.issuers.get(issuer).map(|i| i.name.clone());
-                (name, ExchangeError::KeysUnavailable)
-            }
-            e => (None, ExchangeError::Token(e)),
-        })?;
+        let verified = verify_refetching(state, token, now.unix_timestamp()).await?;
         let issuer = &state.identity.issuers[verified.issuer];
         let name = Some(issuer.name.clone());
         let mapped = mapping::map(&issuer.mappings, &verified.claims)
@@ -734,34 +702,75 @@ impl Exchange {
             },
         ))
     }
+}
 
-    /// Verifies `token` against each issuer's keys as they are now; with
-    /// which issuers had none.
-    fn verify(
-        &self,
-        state: &State,
-        token: &str,
-        now: i64,
-    ) -> (Result<token::Verified, TokenError>, Vec<bool>) {
-        let loaded: Vec<Option<Arc<Jwks>>> = state.keys.iter().map(|k| k.current()).collect();
-        // An issuer whose keys aren't loaded takes part with none: its
-        // tokens find no key.
-        let empty = Jwks::default();
-        let issuers: Vec<Checked<'_>> = state
-            .identity
-            .issuers
-            .iter()
-            .zip(&loaded)
-            .map(|(issuer, keys)| Checked {
-                iss: &issuer.iss,
-                audience: &issuer.audience,
-                max_age: issuer.max_token_age,
-                keys: keys.as_deref().unwrap_or(&empty),
-            })
-            .collect();
-        let without_keys = loaded.iter().map(Option::is_none).collect();
-        (token::verify(token, &issuers, now), without_keys)
-    }
+/// Verifies `token` against the issuers' keys, fetching its issuer's again
+/// for a key they lack; the error with the issuer's name once known.
+async fn verify_refetching(
+    state: &State,
+    token: &str,
+    now: i64,
+) -> Result<token::Verified, (Option<String>, ExchangeError)> {
+    // Judged by the keys the verification used (`without_keys`, from
+    // its snapshot), never as they are after: keys landing in between
+    // mustn't turn "not fetched yet" into the token's refusal.
+    let (verified, without_keys) = match verify(state, token, now) {
+        (Err(TokenError::UnknownKey { issuer }), without_keys) => {
+            // Its issuer may have rotated its keys: fetch that one's
+            // once more (at most every MIN_REFETCH), then try again,
+            // judged by what the fetch left (a failed one may have
+            // dropped them: not the token's fault).
+            let refetched = match state.keys.get(issuer) {
+                Some(keys) => keys.refetch().await,
+                None => false,
+            };
+            if refetched {
+                verify(state, token, now)
+            } else {
+                (Err(TokenError::UnknownKey { issuer }), without_keys)
+            }
+        }
+        other => other,
+    };
+    verified.map_err(|e| match e {
+        TokenError::UnknownIssuer if without_keys.iter().any(|&none| none) => {
+            (None, ExchangeError::KeysUnavailable)
+        }
+        // Its issuer had no keys yet (a URL not fetched): not the
+        // token's fault, and worth trying again.
+        TokenError::UnknownKey { issuer } if without_keys.get(issuer) == Some(&true) => {
+            let name = state.identity.issuers.get(issuer).map(|i| i.name.clone());
+            (name, ExchangeError::KeysUnavailable)
+        }
+        e => (None, ExchangeError::Token(e)),
+    })
+}
+
+/// Verifies `token` against each issuer's keys as they are now; with
+/// which issuers had none.
+fn verify(
+    state: &State,
+    token: &str,
+    now: i64,
+) -> (Result<token::Verified, TokenError>, Vec<bool>) {
+    let loaded: Vec<Option<Arc<Jwks>>> = state.keys.iter().map(|k| k.current()).collect();
+    // An issuer whose keys aren't loaded takes part with none: its
+    // tokens find no key.
+    let empty = Jwks::default();
+    let issuers: Vec<Checked<'_>> = state
+        .identity
+        .issuers
+        .iter()
+        .zip(&loaded)
+        .map(|(issuer, keys)| Checked {
+            iss: &issuer.iss,
+            audience: &issuer.audience,
+            max_age: issuer.max_token_age,
+            keys: keys.as_deref().unwrap_or(&empty),
+        })
+        .collect();
+    let without_keys = loaded.iter().map(Option::is_none).collect();
+    (token::verify(token, &issuers, now), without_keys)
 }
 
 /// Fetches a JWKS over https, verified with `ca` (PEM) or the public web
@@ -1036,6 +1045,51 @@ mod tests {
         drop(connection);
         assert!(load.await.unwrap().is_err());
         assert!(held.current().is_none());
+        std::fs::remove_file(&ca).unwrap();
+        std::fs::remove_file(&issuing.jwks).unwrap();
+    }
+
+    /// A token whose key its issuer's keys lack, after a refetch that
+    /// failed and dropped them (the CA replaced): not the token's fault,
+    /// `KeysUnavailable` the first time too. Kept, the token's own.
+    #[tokio::test]
+    async fn a_refetch_that_drops_the_keys_is_no_fault_of_the_token() {
+        let issuing = TokenIssuer::new(&std::env::temp_dir()).unwrap();
+        let ca = issuing.jwks.with_extension("ca.pem");
+        std::fs::write(&ca, "ca 1").unwrap();
+        // Nothing listens there: every fetch fails.
+        let source = JwksSource::Url {
+            url: "https://127.0.0.1:1/jwks".to_owned(),
+            ca: Some(ca.clone()),
+        };
+        let mut config = identity(source.clone());
+        config.issuers[0].iss = ferritor_testkit::jwt::ISS.to_owned();
+        let keys = Arc::new(IssuerKeys::new(source));
+        let state = State {
+            identity: config,
+            keys: vec![Arc::clone(&keys)],
+        };
+        let token = issuing.token(&serde_json::json!({"sub": "x"})).unwrap();
+        let now = OffsetDateTime::now_utc().unix_timestamp();
+        // Keys without the token's, the last fetch long enough ago.
+        let none_of_its = |keys: &IssuerKeys| {
+            keys.publish(keys.start(), loaded(&Arc::new(Jwks::default()), b"ca 1"));
+            *keys.fetched.lock().unwrap() = None;
+        };
+
+        none_of_its(&keys);
+        std::fs::write(&ca, "ca 2").unwrap();
+        let (_, refused) = verify_refetching(&state, &token, now).await.unwrap_err();
+        assert!(matches!(refused, ExchangeError::KeysUnavailable));
+        assert!(keys.current().is_none());
+
+        std::fs::write(&ca, "ca 1").unwrap();
+        none_of_its(&keys);
+        let (_, refused) = verify_refetching(&state, &token, now).await.unwrap_err();
+        assert!(matches!(
+            refused,
+            ExchangeError::Token(TokenError::UnknownKey { .. })
+        ));
         std::fs::remove_file(&ca).unwrap();
         std::fs::remove_file(&issuing.jwks).unwrap();
     }
