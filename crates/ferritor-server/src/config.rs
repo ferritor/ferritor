@@ -538,7 +538,7 @@ impl Settings {
     /// The settings file (read through `files`), then the environment
     /// over it.
     pub fn load(files: &mut WatchedFiles) -> Result<Self, config::ConfigError> {
-        let settings = Self::load_for_reload(files)?;
+        let settings = Self::load_for_reload(SettingsLookup::Find, files)?;
         settings.identity().map_err(config::ConfigError::Message)?;
         Ok(settings)
     }
@@ -546,8 +546,12 @@ impl Settings {
     /// [`Settings::load`] but for `[identity]`'s checks, which a reload
     /// makes itself ([`Settings::identity`]): a `[[policy]]` that only
     /// takes grants away goes in without an `[identity]` that doesn't load.
-    pub fn load_for_reload(files: &mut WatchedFiles) -> Result<Self, config::ConfigError> {
-        let file = settings_file(Path::new(""), files)?;
+    /// The settings file as `lookup` says.
+    pub fn load_for_reload(
+        lookup: SettingsLookup<'_>,
+        files: &mut WatchedFiles,
+    ) -> Result<Self, config::ConfigError> {
+        let file = settings_file(Path::new(""), lookup, files)?;
         if let Some(file) = &file {
             ensure_known_keys(file)?;
         }
@@ -1379,8 +1383,8 @@ impl WatchedFiles {
         self
     }
 
-    /// The settings file a load that read these used (`None`: none, the
-    /// environment alone).
+    /// The settings file a load that read these found (`None`: none, the
+    /// environment alone), unreadable or not: the one in force.
     pub fn settings_file_used(&self) -> Option<PathBuf> {
         self.settings_file_in(Path::new(""))
     }
@@ -1391,7 +1395,7 @@ impl WatchedFiles {
         self.0
             .iter()
             .find(|(path, seen)| {
-                matches!(seen, Seen::Content(_) | Seen::Torn)
+                matches!(seen, Seen::Content(_) | Seen::Torn | Seen::Unreadable)
                     && SETTINGS_FILES
                         .iter()
                         .any(|(name, _)| *path == dir.join(name))
@@ -1412,15 +1416,12 @@ impl WatchedFiles {
         if let Some(identity) = &settings.identity {
             named.extend(identity.issuer.iter().filter_map(|i| i.jwks_file.clone()));
         }
-        // The settings file's names as the load looked at them: up to the
-        // one it used (a file under a later name changes nothing).
-        let settings_file = |path: &Path| {
-            SETTINGS_FILES
-                .iter()
-                .any(|(name, _)| path == Path::new(name))
-        };
-        self.0
-            .retain(|(path, _)| settings_file(path) || named.contains(path));
+        // Of the settings file's names, the one in force alone: a reload on
+        // a change reads no other (only SIGHUP looks them up again).
+        let in_force = self.settings_file_used();
+        self.0.retain(|(path, _)| {
+            in_force.as_deref() == Some(path.as_path()) || named.contains(path)
+        });
         for path in named {
             if !self.0.iter().any(|(held, _)| *held == path) {
                 let seen = look_at(&path);
@@ -1482,22 +1483,34 @@ pub(crate) fn digest(bytes: &[u8]) -> [u8; 32] {
 /// with the names before it; `None` if there's none.
 fn settings_file(
     dir: &Path,
+    lookup: SettingsLookup<'_>,
     files: &mut WatchedFiles,
 ) -> Result<Option<config::File<config::FileSourceString, config::FileFormat>>, config::ConfigError>
 {
-    // `config` took an extensionless `ferritor` first, and without a format
-    // dropped the whole file, the environment alone in force. Passed over
-    // for the names after it, which is what was meant; never read (the CLI
-    // binary, say), since it changes nothing.
-    if std::fs::metadata(dir.join(NO_EXTENSION)).is_ok_and(|meta| meta.is_file()) {
-        tracing::warn!(
-            "a file \"ferritor\" has no format's extension: skipped (the settings file is \
-             ferritor.toml, say)"
-        );
-    }
+    let names: Vec<&(&str, config::FileFormat)> = match lookup {
+        SettingsLookup::Find => {
+            // `config` took an extensionless `ferritor` first, and without
+            // a format dropped the whole file, the environment alone in
+            // force. Passed over for the names after it, which is what was
+            // meant; never read (the CLI binary, say): it changes nothing.
+            if std::fs::metadata(dir.join(NO_EXTENSION)).is_ok_and(|meta| meta.is_file()) {
+                tracing::warn!(
+                    "a file \"ferritor\" has no format's extension: skipped (the settings \
+                     file is ferritor.toml, say)"
+                );
+            }
+            SETTINGS_FILES.iter().collect()
+        }
+        SettingsLookup::InForce(None) => return Ok(None),
+        SettingsLookup::InForce(Some(path)) => SETTINGS_FILES
+            .iter()
+            .filter(|(name, _)| dir.join(name) == path)
+            .collect(),
+    };
+    let in_force = matches!(lookup, SettingsLookup::InForce(_));
     // Read up to the first one found: what comes after it changes nothing,
     // and isn't read (a stalled mount there mustn't hold startup).
-    for (name, format) in SETTINGS_FILES {
+    for (name, format) in names {
         match files.read(&dir.join(name)) {
             Ok(bytes) => {
                 let bytes = Zeroizing::new(bytes);
@@ -1507,13 +1520,22 @@ fn settings_file(
                     .map_err(|_| config::ConfigError::Message(format!("{name} isn't UTF-8")))?;
                 return Ok(Some(config::File::from_str(text, *format)));
             }
-            // Absent, or not a regular file: as `config`, which takes only
-            // a file.
+            // Absent, or not a regular file: the next name, as `config`,
+            // which takes only a file; the one in force, though, isn't
+            // replaced by another but at SIGHUP (it may be being written).
             Err(e)
                 if matches!(
                     e.kind(),
                     std::io::ErrorKind::NotFound | std::io::ErrorKind::InvalidInput
-                ) => {}
+                ) =>
+            {
+                if in_force {
+                    return Err(config::ConfigError::Message(format!(
+                        "the settings file in force, {name}, is gone or not a regular file: \
+                         only SIGHUP or a restart changes which settings file is used"
+                    )));
+                }
+            }
             // Found but unreadable (its permissions, say): no settings
             // file, the environment alone, as `config` had it; said loudly,
             // and watched, so it's read once it can be.
@@ -1528,6 +1550,19 @@ fn settings_file(
         }
     }
     Ok(None)
+}
+
+/// Which settings file a load reads.
+#[derive(Clone, Copy, Debug)]
+pub enum SettingsLookup<'a> {
+    /// The first of the names found (`ferritor.toml`, `ferritor.json`, …),
+    /// as at startup and SIGHUP.
+    Find,
+    /// Only the one in force (`None`: none, the environment alone), as a
+    /// reload on a change reads: it never switches to another, so one
+    /// being replaced (removed, then written) never hands the server to
+    /// the next name, nor an unrelated file appearing stop its reloads.
+    InForce(Option<&'a Path>),
 }
 
 /// Refuses a settings file with a top-level key [`Settings`] doesn't have:
@@ -2346,7 +2381,7 @@ mod tests {
         let dir = scratch("settings-file").unwrap();
         let collect = |dir: &Path| {
             let mut read = WatchedFiles::default();
-            let file = settings_file(dir, &mut read)
+            let file = settings_file(dir, SettingsLookup::Find, &mut read)
                 .map(|file| file.map(|file| config::Source::collect(&file).unwrap()));
             (file, read)
         };
@@ -2434,7 +2469,7 @@ mod tests {
             let (file, read) = collect(&dir);
             assert!(file.unwrap().is_none());
             assert_eq!(names(&read), ["ferritor.toml"]);
-            assert_eq!(read.settings_file_in(&dir), None);
+            assert_eq!(read.settings_file_in(&dir), Some(toml.clone()));
             std::fs::set_permissions(&toml, std::os::unix::fs::PermissionsExt::from_mode(0o600))
                 .unwrap();
             assert_ne!(read.again(), read, "readable again: a change");
@@ -2445,6 +2480,41 @@ mod tests {
             std::fs::remove_file(&toml).unwrap();
             assert_ne!(read.again(), read, "removed: a change");
         }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A reload on a change reads the settings file in force alone: not
+    /// one appearing before it in the order, nor any when none is; one
+    /// gone is refused (only SIGHUP switches), and watched for coming back.
+    #[test]
+    fn a_reload_on_a_change_reads_only_the_settings_file_in_force() {
+        let dir = scratch("in-force").unwrap();
+        let load = |lookup: SettingsLookup<'_>| {
+            let mut read = WatchedFiles::default();
+            let file = settings_file(&dir, lookup, &mut read)
+                .map(|file| file.map(|file| config::Source::collect(&file).unwrap()));
+            (file, read)
+        };
+        let json = dir.join("ferritor.json");
+        std::fs::write(&json, r#"{"max_versions": 4}"#).unwrap();
+        std::fs::write(dir.join("ferritor.toml"), "max_versions = 3\n").unwrap();
+
+        let (file, read) = load(SettingsLookup::InForce(Some(&json)));
+        let versions = file.unwrap().unwrap()["max_versions"].clone();
+        assert_eq!(versions.into_int().unwrap(), 4);
+        assert_eq!(read.0.len(), 1);
+        assert_eq!(read.settings_file_in(&dir), Some(json.clone()));
+
+        let (file, read) = load(SettingsLookup::InForce(None));
+        assert!(file.unwrap().is_none());
+        assert!(read.0.is_empty());
+
+        std::fs::remove_file(&json).unwrap();
+        let (file, read) = load(SettingsLookup::InForce(Some(&json)));
+        let error = file.unwrap_err().to_string();
+        assert!(error.contains("is gone"), "{error}");
+        std::fs::write(&json, r#"{"max_versions": 5}"#).unwrap();
+        assert_ne!(read.again(), read, "back: a change");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

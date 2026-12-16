@@ -195,8 +195,15 @@ impl IssuerKeys {
 
     /// The order of a load starting now, from 1.
     fn start(&self) -> u64 {
-        *self.fetched.lock().unwrap_or_else(PoisonError::into_inner) = Some(Instant::now());
         self.loads.fetch_add(1, Ordering::Relaxed).saturating_add(1)
+    }
+
+    /// Starts [`MIN_REFETCH`] over: at a token's refetch, and at a load
+    /// that found keys. Never at another one that failed (a reload's, at a
+    /// file's edit, say), which mustn't put off a token's refetch once
+    /// the issuer is back.
+    fn fetched_now(&self) {
+        *self.fetched.lock().unwrap_or_else(PoisonError::into_inner) = Some(Instant::now());
     }
 
     /// Loads the keys from their file, read through `files`; on failure
@@ -269,12 +276,13 @@ impl IssuerKeys {
     /// by an older look.
     fn failed(&self, started: u64, ca_now: Option<Option<[u8; 32]>>) {
         let mut current = self.current.write().unwrap_or_else(PoisonError::into_inner);
-        if current.started < started {
+        // A failure that started before the latest one changes nothing: that
+        // one judged the keys by a newer look.
+        let latest = current.failed.is_none_or(|(failed, _)| failed < started);
+        if current.started < started && latest {
             let verified = |loaded: &Loaded| Some(loaded.ca) == ca_now;
             current.loaded = current.loaded.take().filter(verified);
-            if current.failed.is_none_or(|(failed, _)| failed < started) {
-                current.failed = Some((started, ca_now));
-            }
+            current.failed = Some((started, ca_now));
         }
     }
 
@@ -282,6 +290,7 @@ impl IssuerKeys {
     fn take(&self, bytes: &[u8], started: u64, ca: Option<[u8; 32]>) -> Result<usize, String> {
         let jwks = Jwks::parse(bytes).map_err(|e| e.to_string())?;
         let keys = jwks.len();
+        self.fetched_now();
         self.publish(
             started,
             Some(Loaded {
@@ -299,13 +308,14 @@ impl IssuerKeys {
         if !matches!(self.source, JwksSource::Url { .. }) {
             return false;
         }
-        let recent = self
-            .fetched
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .is_some_and(|at| at.elapsed() < MIN_REFETCH);
-        if recent {
-            return false;
+        {
+            // Looked at and started over in one step: two tokens at once
+            // make one fetch.
+            let mut fetched = self.fetched.lock().unwrap_or_else(PoisonError::into_inner);
+            if fetched.is_some_and(|at| at.elapsed() < MIN_REFETCH) {
+                return false;
+            }
+            *fetched = Some(Instant::now());
         }
         if let Err(error) = self.load().await {
             tracing::warn!(error, "fetching a token issuer's keys failed");
@@ -1101,6 +1111,30 @@ mod tests {
         std::fs::remove_file(&issuing.jwks).unwrap();
     }
 
+    /// The refetch's wait starts at a token's refetch and at a load that
+    /// found keys, never at another load that failed (a reload's), which
+    /// mustn't put off a token's refetch once the issuer is back.
+    #[tokio::test]
+    async fn only_a_tokens_refetch_or_keys_found_put_off_the_next() {
+        // Nothing listens there: every fetch fails.
+        let keys = IssuerKeys::new(JwksSource::Url {
+            url: "https://127.0.0.1:1/jwks".to_owned(),
+            ca: None,
+        });
+        assert!(keys.load().await.is_err());
+        assert!(keys.fetched.lock().unwrap().is_none(), "a failed load");
+        assert!(keys.refetch().await, "tried");
+        assert!(!keys.refetch().await, "within MIN_REFETCH of the last try");
+
+        let issuing = TokenIssuer::new(&std::env::temp_dir()).unwrap();
+        let found = IssuerKeys::new(JwksSource::File(issuing.jwks.clone()));
+        found
+            .load_file(&issuing.jwks, &mut WatchedFiles::default())
+            .unwrap();
+        assert!(found.fetched.lock().unwrap().is_some(), "keys found");
+        std::fs::remove_file(&issuing.jwks).unwrap();
+    }
+
     /// A load that started before another never replaces what it published,
     /// its keys or their removal.
     #[test]
@@ -1156,6 +1190,10 @@ mod tests {
         assert!(keys.current().is_some());
         // An older failure changes nothing.
         keys.failed(2, None);
+        assert!(keys.current().is_some());
+        // Nor does one older than the latest failure, which kept the keys.
+        keys.failed(11, ca(b"b"));
+        keys.failed(10, ca(b"a"));
         assert!(keys.current().is_some());
     }
 }

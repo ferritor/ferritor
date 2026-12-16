@@ -26,8 +26,9 @@ alone, as if there were none: at startup the server starts only if the
 environment holds every required setting (both database URLs, say), and
 while it runs the file is read again once it can be. Which settings file
 is in force (or none) changes only at `SIGHUP` or a restart: a reload on a
-change keeps to it, so one being replaced (removed, then written) never
-hands the server to the next name meanwhile.
+change reads that one alone, so one being replaced (removed, then written)
+never hands the server to the next name meanwhile, and another appearing
+changes nothing until then.
 
 **`ferritor.example.toml`** documents every setting with its default: copy it
 to `ferritor.toml` (gitignored) and edit. As shipped it's a dev-mode config;
@@ -398,7 +399,8 @@ or refresh the keyring and the stored policies at once. Either reloads, while se
   rule written for the new issuers is never in force with the old ones,
   unless the new `[[policy]]` only takes grants away (every action it allows,
   on every path, to every identity, a rule in force allowed already): that
-  goes in alone, so revoking access never waits for `[identity]`. A request
+  goes in first, before `[identity]`'s files are read, so revoking access
+  never waits for `[identity]`. A request
   is admitted and authorized by one reload or the other, never half of
   each. A `jwks_url` is fetched
   after both are in, on its own, so a slow issuer holds up neither the

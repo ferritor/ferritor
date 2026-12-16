@@ -13,7 +13,8 @@ use ferritor_keystore::Keystore;
 use ferritor_server::audit::{AuditLog, Drain, Gate, PolicyReload};
 use ferritor_server::authz::StoredPolicies;
 use ferritor_server::config::{
-    self, CertificatePem, PrometheusListener, ReloadError, ReloadedPolicy, Settings, WatchedFiles,
+    self, CertificatePem, PrometheusListener, ReloadError, ReloadedPolicy, Settings,
+    SettingsLookup, WatchedFiles,
 };
 use ferritor_server::crl::StaleWatch;
 use ferritor_server::destroy::Destroy;
@@ -348,29 +349,19 @@ async fn keep_reloading(
         // used: one changed while it's read (even changed and changed back)
         // is a change at the next check.
         let mut read = WatchedFiles::default();
-        let loaded = Settings::load_for_reload(&mut read)
-            .map_err(|e| error_chain(&ReloadError::Load(e)))
-            .and_then(|settings| {
-                // Which settings file is in force changes only at SIGHUP (or
-                // a restart): one being replaced (removed, then written)
-                // mustn't hand the server to the next name, or to the
-                // environment alone, for as long as that takes.
-                let used = read.settings_file_used();
-                if current.is_some() && used != settings_in_use {
-                    let name = |file: &Option<PathBuf>| match file {
-                        Some(file) => file.display().to_string(),
-                        None => "none (the environment alone)".to_owned(),
-                    };
-                    return Err(format!(
-                        "the settings file in force is {}, and would now be {}: only SIGHUP \
-                         or a restart changes which it is",
-                        name(&settings_in_use),
-                        name(&used)
-                    ));
-                }
-                settings_in_use = used;
-                Ok(settings)
-            });
+        // A reload on a change reads the settings file in force alone:
+        // which it is changes only at SIGHUP (or a restart), so one being
+        // replaced (removed, then written) never hands the server to the
+        // next name, nor another appearing stops its reloads.
+        let lookup = match current {
+            Some(_) => SettingsLookup::InForce(settings_in_use.as_deref()),
+            None => SettingsLookup::Find,
+        };
+        let loaded = Settings::load_for_reload(lookup, &mut read)
+            .map_err(|e| error_chain(&ReloadError::Load(e)));
+        if loaded.is_ok() {
+            settings_in_use = read.settings_file_used();
+        }
         let settings = match loaded {
             Ok(settings) => settings,
             Err(error) => {
@@ -450,22 +441,33 @@ async fn keep_reloading(
         // for the new issuers (or their mappings) never in force with the
         // old ones, nor the reverse. [identity] is checked and its files
         // read first; what's left to apply can't fail. One exception: a
-        // [[policy]] that only takes grants away goes in without an
-        // [identity] that can't (a revocation never waits for it).
-        let policy = settings
-            .authz_for_reload(tls.is_some())
-            .map_err(|e| error_chain(&e));
+        // [[policy]] that only takes grants away goes in at once, before
+        // [identity]'s files are read (one may hang, or not load): nothing
+        // it allows needs the new [identity], and a revocation never waits.
+        let policy = match settings.authz_for_reload(tls.is_some()) {
+            Ok(Some(reloaded)) if narrows(&reloaded, &gate) && !in_force(&reloaded, &gate) => {
+                tracing::info!(
+                    "the [[policy]] only takes grants away: in force before [identity] is read"
+                );
+                apply_policy(Some(reloaded), None, &gate);
+                Ok(PolicyStep::InForce)
+            }
+            Ok(reloaded) => Ok(PolicyStep::Pending(reloaded)),
+            Err(e) => Err(error_chain(&e)),
+        };
         let identity = match &tls {
             Some(_) => prepare_identity(&settings, exchange.as_deref(), &mut read),
             None => Ok(IdentityReload::Nothing),
         };
         let fetch = match (policy, identity) {
             (Ok(policy), Ok(IdentityReload::Added)) => {
-                apply_policy_alone(
-                    policy,
-                    "[identity] was added: it takes effect on restart",
-                    &gate,
-                );
+                if let PolicyStep::Pending(policy) = policy {
+                    apply_policy_alone(
+                        policy,
+                        "[identity] was added: it takes effect on restart",
+                        &gate,
+                    );
+                }
                 apply_identity(IdentityReload::Added, &gate)
             }
             (Ok(policy), Ok(identity)) => {
@@ -476,7 +478,22 @@ async fn keep_reloading(
                     IdentityReload::Prepared(_, prepared) => Some(prepared.0.admitted()),
                     IdentityReload::Nothing | IdentityReload::Added => None,
                 };
-                apply_policy(policy, admitted, &gate);
+                match policy {
+                    PolicyStep::Pending(policy) => apply_policy(policy, admitted, &gate),
+                    // Already in force: what [identity] admits goes in with
+                    // it now, in one write all the same.
+                    PolicyStep::InForce => {
+                        if admitted.is_some() {
+                            gate.reload_policy_with(
+                                PolicyReload::Skipped(
+                                    "in force already, before [identity]: it only takes \
+                                     grants away",
+                                ),
+                                admitted,
+                            );
+                        }
+                    }
+                }
                 apply_identity(identity, &gate)
             }
             (Err(error), identity) => {
@@ -504,7 +521,9 @@ async fn keep_reloading(
             (Ok(policy), Err(error)) => {
                 tracing::error!(%error, "[identity] NOT RELOADED: still running the previous one");
                 gate.identity_reloaded(Err(error.clone()));
-                apply_policy_alone(policy, &format!("[identity] didn't load: {error}"), &gate);
+                if let PolicyStep::Pending(policy) = policy {
+                    apply_policy_alone(policy, &format!("[identity] didn't load: {error}"), &gate);
+                }
                 false
             }
         };
@@ -581,6 +600,36 @@ fn apply_policy(policy: Option<ReloadedPolicy>, admitted: Option<Arc<Admitted>>,
     }
 }
 
+/// Where a reload's `[[policy]]` is: to put in force (with `[identity]`,
+/// or alone), or in force already (it only took grants away).
+enum PolicyStep {
+    Pending(Option<ReloadedPolicy>),
+    InForce,
+}
+
+/// Whether `reloaded` only takes grants away from the `[[policy]]` in force
+/// (`Policy::only_narrows`): it allows nothing new whatever `[identity]`
+/// admits.
+fn narrows(reloaded: &ReloadedPolicy, gate: &Gate) -> bool {
+    reloaded.authz.as_policy().is_some_and(|new| {
+        gate.in_force()
+            .current()
+            .authz
+            .as_policy()
+            .is_some_and(|before| new.only_narrows(before))
+    })
+}
+
+/// Whether `reloaded` is the `[[policy]]` in force, by its fingerprint.
+fn in_force(reloaded: &ReloadedPolicy, gate: &Gate) -> bool {
+    gate.in_force()
+        .current()
+        .authz
+        .as_policy()
+        .and_then(|policy| policy.info().ok())
+        .is_some_and(|info| info.fingerprint == reloaded.info.fingerprint)
+}
+
 /// A reloaded `[[policy]]` whose `[identity]` can't go in with it (`why`):
 /// put in force only if it takes grants away from the one in force
 /// (`Policy::only_narrows`), which allows nothing new whatever `[identity]`
@@ -592,14 +641,7 @@ fn apply_policy_alone(policy: Option<ReloadedPolicy>, why: &str, gate: &Gate) {
         apply_policy(policy, None, gate);
         return;
     };
-    let narrows = reloaded.authz.as_policy().is_some_and(|new| {
-        gate.in_force()
-            .current()
-            .authz
-            .as_policy()
-            .is_some_and(|before| new.only_narrows(before))
-    });
-    if narrows {
+    if narrows(reloaded, gate) {
         tracing::warn!(
             why,
             "the [[policy]] goes in without [identity]: it only takes grants away"
