@@ -369,7 +369,7 @@ Each must be a regular file (or a link to one, as a mounted Secret's are):
 anything else, a named pipe say, is refused rather than waited on (a
 settings file name is passed over instead, as above). A read that takes
 over 5 seconds (a network file system that stopped answering) is given up
-on, and the file counts as unreadable until a read of it ends: so a file
+on, a `jwks_ca`'s too (unreadable, as if it were missing), and the file counts as unreadable until a read of it ends: so a file
 that hangs delays the check and a reload by those seconds at most, and
 then not at all, and an edit elsewhere (one taking grants away, say)
 still reloads. A reload whose settings file hangs that way fails and

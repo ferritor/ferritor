@@ -1348,7 +1348,7 @@ impl WatchedFiles {
     /// Reads a file for a load (a regular file only, opened without
     /// blocking), keeping a digest of exactly what it returns.
     pub fn read(&mut self, path: &Path) -> std::io::Result<Vec<u8>> {
-        let read = read_bounded(path, READ_LIMIT, read_regular);
+        let read = read_regular_within_limit(path);
         let seen = match &read {
             Ok(bytes) => Seen::Content(digest(bytes)),
             Err(error) => seen_failing(error),
@@ -1434,7 +1434,7 @@ impl WatchedFiles {
 }
 
 fn look_at(path: &Path) -> Seen {
-    match read_bounded(path, READ_LIMIT, read_regular) {
+    match read_regular_within_limit(path) {
         Ok(bytes) => Seen::Content(digest(&Zeroizing::new(bytes))),
         Err(error) => seen_failing(&error),
     }
@@ -1504,6 +1504,13 @@ where
             Err(timed_out())
         }
     }
+}
+
+/// [`read_regular`] given up on past [`READ_LIMIT`] ([`read_bounded`]): for
+/// a file a reload reads without watching it (a `jwks_ca`), which mustn't
+/// hold the reload either.
+pub(crate) fn read_regular_within_limit(path: &Path) -> std::io::Result<Vec<u8>> {
+    read_bounded(path, READ_LIMIT, read_regular)
 }
 
 /// A file that couldn't be read: absent (or not a regular file), or there

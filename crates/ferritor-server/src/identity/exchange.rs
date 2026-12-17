@@ -36,7 +36,7 @@ use super::token::{self, IssuerKeys as Checked, TokenError};
 use super::trust::{Admitted, Trust, admitted};
 use super::{Identity, Issuer, JwksSource};
 use crate::audit::{Exchanged, Gate};
-use crate::config::{WatchedFiles, digest, read_regular};
+use crate::config::{WatchedFiles, digest, read_regular_within_limit};
 use crate::identity::ca::CaError;
 use crate::metrics::metrics;
 use crate::seal::Seal;
@@ -219,7 +219,7 @@ impl IssuerKeys {
                 let pem = ca
                     .as_deref()
                     .map(|path| {
-                        read_regular(path)
+                        read_regular_within_limit(path)
                             .map(|pem| (path, pem))
                             .map_err(|e| format!("reading {}: {e}", path.display()))
                     })
@@ -242,7 +242,9 @@ impl IssuerKeys {
                 // verified it, not this), and a failure keeps only keys
                 // that one verified.
                 let ca_after = match ca {
-                    Some(path) => read_regular(path).ok().map(|pem| Some(digest(&pem))),
+                    Some(path) => read_regular_within_limit(path)
+                        .ok()
+                        .map(|pem| Some(digest(&pem))),
                     None => Some(None),
                 };
                 let result = fetched.and_then(|bytes| {
@@ -464,7 +466,7 @@ fn keys_to_keep(
         .find(|(before, _)| *before == issuer)?;
     let loaded = keys.loaded()?;
     let ca_now = match ca {
-        Some(path) => Some(digest(&read_regular(path).ok()?)),
+        Some(path) => Some(digest(&read_regular_within_limit(path).ok()?)),
         None => None,
     };
     (loaded.ca == ca_now).then(|| (Arc::clone(keys), ca_now))
