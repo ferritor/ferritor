@@ -1027,10 +1027,11 @@ impl Secrets {
         if pending.latest().is_none()
             && let Some(max) = self.quotas.max_paths(&path.namespace())
         {
-            let claimed = pending.claim_slot(max).await?;
-            // After the quota lock's wait, a seal wins over the limit.
+            let claimed = pending.claim_slot(max).await;
+            // After the quota lock's wait, a seal wins over the limit and
+            // over the wait's timeout.
             self.unsealed_since(epoch)?;
-            Self::within_quota(path, max, claimed)?;
+            Self::within_quota(path, max, claimed?)?;
         }
         // The version is bound into both ciphertexts, so it's fixed first.
         // Then synchronous crypto only: no await while the lock is held.
@@ -1137,10 +1138,11 @@ impl Secrets {
         if pending.makes_live()
             && let Some(max) = self.quotas.max_paths(&path.namespace())
         {
-            let claimed = pending.claim_slot(max).await?;
-            // After the quota lock's wait, a seal wins over the limit.
+            let claimed = pending.claim_slot(max).await;
+            // After the quota lock's wait, a seal wins over the limit and
+            // over the wait's timeout.
             self.unsealed_since(epoch)?;
-            Self::within_quota(path, max, claimed)?;
+            Self::within_quota(path, max, claimed?)?;
         }
         pending.commit().await.map_err(Failure::at_commit)?;
         Ok(restored)

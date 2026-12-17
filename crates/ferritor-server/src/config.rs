@@ -542,13 +542,23 @@ impl Settings {
     /// over it.
     pub fn load(files: &mut WatchedFiles) -> Result<Self, config::ConfigError> {
         let settings = Self::load_for_reload(SettingsLookup::Find, files)?;
-        settings.identity().map_err(config::ConfigError::Message)?;
+        settings.checks_a_reload_makes_itself()?;
         Ok(settings)
     }
 
-    /// [`Settings::load`] but for `[identity]`'s checks, which a reload
-    /// makes itself ([`Settings::identity`]): a `[[policy]]` that only
-    /// takes grants away goes in without an `[identity]` that doesn't load.
+    /// What a reload checks section by section, keeping the previous one
+    /// in force for a section that fails, rather than refusing the whole
+    /// load: `[identity]` and `[quota]`. At startup, before any database.
+    fn checks_a_reload_makes_itself(&self) -> Result<(), config::ConfigError> {
+        self.identity().map_err(config::ConfigError::Message)?;
+        self.quotas().map_err(config::ConfigError::Message)?;
+        Ok(())
+    }
+
+    /// [`Settings::load`] but for `[identity]`'s and `[quota]`'s checks,
+    /// which a reload makes itself ([`Settings::identity`],
+    /// [`Settings::quotas`]): a `[[policy]]` that only takes grants away
+    /// goes in without an `[identity]` or a `[quota]` that doesn't load.
     /// The settings file as `lookup` says.
     pub fn load_for_reload(
         lookup: SettingsLookup<'_>,
@@ -558,7 +568,7 @@ impl Settings {
         if let Some(file) = &file {
             ensure_known_keys(file)?;
         }
-        Self::from_builder_but_identity(
+        Self::from_builder_but_reload_checks(
             config::Config::builder()
                 .add_source(file.into_iter().collect::<Vec<_>>())
                 .add_source(environment()),
@@ -571,13 +581,14 @@ impl Settings {
     fn from_builder(
         builder: config::ConfigBuilder<config::builder::DefaultState>,
     ) -> Result<Self, config::ConfigError> {
-        let settings = Self::from_builder_but_identity(builder)?;
-        settings.identity().map_err(config::ConfigError::Message)?;
+        let settings = Self::from_builder_but_reload_checks(builder)?;
+        settings.checks_a_reload_makes_itself()?;
         Ok(settings)
     }
 
-    /// [`Settings::from_builder`] but for `[identity]`'s checks.
-    fn from_builder_but_identity(
+    /// [`Settings::from_builder`] but for the checks a reload makes itself
+    /// (`[identity]`'s, `[quota]`'s).
+    fn from_builder_but_reload_checks(
         builder: config::ConfigBuilder<config::builder::DefaultState>,
     ) -> Result<Self, config::ConfigError> {
         let settings: Self = builder
@@ -627,7 +638,6 @@ impl Settings {
             .generate_profiles()
             .map_err(config::ConfigError::Message)?;
         settings.metrics().map_err(config::ConfigError::Message)?;
-        settings.quotas().map_err(config::ConfigError::Message)?;
         if let Some(otlp) = &settings.audit_otlp {
             audit_otlp_endpoint(otlp).map_err(config::ConfigError::Message)?;
         }
@@ -2748,6 +2758,23 @@ mod tests {
             from_env.quotas().unwrap().max_paths(&namespace("app")),
             Some(7)
         );
+    }
+
+    /// A bad `[quota]` refuses a startup, but a reload loads past it and
+    /// keeps the quotas in force itself: a `[[policy]]` taking grants away
+    /// must never wait for it.
+    #[test]
+    fn a_bad_quota_never_holds_a_reloads_policy() {
+        let toml = "keys_database_url = \"postgres://k\"\ndata_database_url = \"postgres://d\"\n\
+                    [quota]\nmax_paths_per_namespace = 50001\n";
+        let source = || {
+            config::Config::builder()
+                .add_source(config::File::from_str(toml, config::FileFormat::Toml))
+        };
+        let error = Settings::from_builder(source()).unwrap_err().to_string();
+        assert!(error.contains("at most 50000"), "{error}");
+        let reloaded = Settings::from_builder_but_reload_checks(source()).unwrap();
+        assert!(reloaded.quotas().is_err());
     }
 
     #[test]
