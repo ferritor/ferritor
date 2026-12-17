@@ -1,15 +1,36 @@
 ---
 title: 'Configuration'
-description: 'Dev and secured mode, every setting in ferritor.toml with its default, environment variables, and what reloads on SIGHUP.'
+description: 'Dev and secured mode, every setting in ferritor.toml with its default, environment variables, and what reloads without a restart.'
 seo:
   title: 'ferritor configuration reference: every setting'
 ---
 
 The server reads an optional `ferritor.toml` in its working directory,
 overridden by `FERRITOR_*` environment variables (nested keys with `__`, e.g.
-`FERRITOR_TLS__CERT`). Policies can only come from `ferritor.toml`. It
-takes no arguments: `--version` and `--help` print and exit, and any other
-is refused (exit code 2) before anything is read, rather than ignored.
+`FERRITOR_TLS__CERT`), setting by setting, at startup and at every reload:
+a variable wins over the file, the file over the default. Policies can only
+come from `ferritor.toml`. It takes no arguments: `--version` and `--help`
+print and exit, and any other is refused (exit code 2) before anything is
+read, rather than ignored (a command line is any local user's to read, and
+the database URLs carry passwords). In a pod, put what takes a restart (the
+listeners, the databases, `[metrics]`) in its environment and what reloads
+in the ConfigMap: a change to the pod's spec restarts the server anyway.
+
+The file may also be `ferritor.json`, `.yaml`, `.yml`, `.ini`, `.ron` or
+`.json5`, looked for in that order, the first one found used. A name that
+isn't a regular file (a directory, a named pipe) is passed over for the
+next, never waited on. A regular file named `ferritor` with no extension
+(the CLI, say) means no settings file, as it always has: it's never read,
+none of the names is looked for, and the server runs on the environment
+alone, logged loudly; rename or move it to use `ferritor.toml`. A settings
+file that can't be read (its permissions, say) is logged loudly and passed
+over for the environment alone, as if there were none: at startup the server starts only if the
+environment holds every required setting (both database URLs, say), and
+while it runs the file is read again once it can be. Which settings file
+is in force (or none) changes only at `SIGHUP` or a restart: a reload on a
+change reads that one alone, so one being replaced (removed, then written)
+never hands the server to the next name meanwhile, and another appearing
+changes nothing until then.
 
 **`ferritor.example.toml`** documents every setting with its default: copy it
 to `ferritor.toml` (gitignored) and edit. As shipped it's a dev-mode config;
@@ -340,18 +361,37 @@ The CLI over TLS: `--addr https://…` with `--ca`, `--cert` and `--key` (or
 
 ## Reloading without a restart
 
-`SIGHUP` reloads, while serving:
+The server looks at `ferritor.toml` every 5 seconds, and at the files it
+names that a reload reads (the server certificate and key, the CRLs,
+`[identity]`'s JWKS files): when one changes (an edit, a ConfigMap's or a
+Secret's update, a renewal by cert-manager), it reloads, with no signal.
+Each must be a regular file (or a link to one, as a mounted Secret's are):
+anything else, a named pipe say, is refused rather than waited on (a
+settings file name is passed over instead, as above). A read that takes
+over 5 seconds (a network file system that stopped answering) is given up
+on, a `jwks_ca`'s too (unreadable, as if it were missing), and the file counts as unreadable until a read of it ends: so a file
+that hangs delays the check and a reload by those seconds at most, and
+then not at all, and an edit elsewhere (one taking grants away, say)
+still reloads. A reload whose settings file hangs that way fails and
+leaves everything as it was, never the environment alone in its place.
+After a `SIGHUP` whose look for the settings file didn't load (a new
+`ferritor.toml` with a mistake, say), the reloads on a change keep
+looking, so fixing that file brings it in, until one loads.
+`SIGHUP` reloads too, and is the only way to reopen the audit log's file
+or refresh the keyring and the stored policies at once. Either reloads, while serving:
 
-- the audit log's file, first: the chain ends in the old file and a new one
-  starts at the path, so logrotate can rename it, then signal
-  ([audit log](/operations/audit#the-file));
+- at `SIGHUP` only, the audit log's file, first: the chain ends in the old
+  file and a new one starts at the path, so logrotate can rename it, then
+  signal ([audit log](/operations/audit#the-file));
 - the `[[policy]]` (each check uses the current one; a call already
-  authorized finishes under the old), and the stored policies;
+  authorized finishes under the old);
 - in secured mode, the server certificate and key (new handshakes present
   them, so renewing a short-lived certificate needs no restart) and the CRLs
   (applied to open connections too);
-- the keyring, in its own task, so a policy reload (how access is revoked in
-  a hurry) never waits behind it;
+- at `SIGHUP` only, the keyring and the stored policies, in their own task,
+  so a policy reload (how access is revoked in a hurry) never waits behind
+  them (both have their own refresh too: `keyring_refresh_secs`,
+  `policy_refresh_secs`);
 - the rotation reminders' ages (`rotation_max_age_days`, `kek_max_age_days`,
   `root_key_max_age_days`, `rotation_warn_days`), for every due date from
   then on;
@@ -365,6 +405,17 @@ The CLI over TLS: `--addr https://…` with `--ca`, `--cert` and `--key` (or
 - `[identity]` but `listen_addr` and `lifetime_secs`: issuers, their keys,
   mappings and cutoffs, applied to open connections too. Removing the
   section refuses every certificate it issued; adding it needs a restart.
+  It goes in with the `[[policy]]` or neither does: if a JWKS file doesn't
+  load (or the section was added), the previous `[[policy]]` stays too, so a
+  rule written for the new issuers is never in force with the old ones,
+  unless the new `[[policy]]` only takes grants away (every action it allows,
+  on every path, to every identity, a rule in force allowed already): that
+  goes in first, before `[identity]`'s files are read, so revoking access
+  never waits for `[identity]`. A request
+  is admitted and authorized by one reload or the other, never half of
+  each. A `jwks_url` is fetched
+  after both are in, on its own, so a slow issuer holds up neither the
+  policy change nor the next reload.
 
 ```sh
 kill -HUP "$(pidof ferritor-server)"

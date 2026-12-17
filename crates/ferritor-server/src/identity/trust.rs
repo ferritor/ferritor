@@ -13,11 +13,15 @@ use time::OffsetDateTime;
 use x509_parser::prelude::{FromDer, X509Certificate};
 
 use super::{Identity, MAX_LIFETIME};
+use crate::authz::InForceCell;
 use crate::seal::Seal;
 use crate::tls::{WorkloadCa, WorkloadTrust};
 
+/// What `[identity]` admits of the certificates its issuing CAs signed:
+/// part of the [`crate::authz::InForce`] rules, swapped with the
+/// `[[policy]]`.
 #[derive(Debug, Default)]
-struct Admitted {
+pub struct Admitted {
     /// Configured issuers, with their cutoffs (unix seconds).
     issuers: Vec<(String, Option<i64>)>,
     /// Single identities' cutoffs.
@@ -27,14 +31,22 @@ struct Admitted {
 /// See the module docs.
 pub struct Trust {
     seal: Arc<Seal>,
-    admitted: RwLock<Arc<Admitted>>,
+    /// The server's access rules: what `[identity]` admits is read from
+    /// there, with the `[[policy]]` the same request is decided by.
+    in_force: Arc<InForceCell>,
     /// The issuing CAs last seen unsealed: while sealed they're all
     /// untrusted, so a connection opened before the seal is refused as
     /// revoked rather than treated as the operators' PKI's.
     seen: RwLock<Vec<WorkloadCa>>,
 }
 
-fn admitted(identity: &Identity) -> Admitted {
+/// What `identity` admits (`None`: the section is gone, so nothing it
+/// issued is admitted any more).
+pub fn admitted(identity: Option<&Identity>) -> Arc<Admitted> {
+    Arc::new(identity.map(admitted_by).unwrap_or_default())
+}
+
+fn admitted_by(identity: &Identity) -> Admitted {
     Admitted {
         issuers: identity
             .issuers
@@ -46,26 +58,26 @@ fn admitted(identity: &Identity) -> Admitted {
 }
 
 impl Trust {
-    pub fn new(seal: Arc<Seal>, identity: &Identity) -> Self {
+    /// Puts what `identity` admits in force in `in_force`.
+    pub fn new(seal: Arc<Seal>, in_force: Arc<InForceCell>, identity: &Identity) -> Self {
+        in_force.replace(None, Some(admitted(Some(identity))));
         Self {
             seal,
-            admitted: RwLock::new(Arc::new(admitted(identity))),
+            in_force,
             seen: RwLock::new(Vec::new()),
         }
     }
 
     /// The config's issuers and cutoffs, after a reload (`None`: the
-    /// section is gone, so nothing issued is admitted any more).
+    /// section is gone, so nothing issued is admitted any more), on their
+    /// own: a reload of the settings puts them in with the `[[policy]]`
+    /// ([`crate::audit::Gate::reload_policy_with`]).
     pub fn reload(&self, identity: Option<&Identity>) {
-        let next = identity.map(admitted).unwrap_or_default();
-        *self
-            .admitted
-            .write()
-            .unwrap_or_else(PoisonError::into_inner) = Arc::new(next);
+        self.in_force.replace(None, Some(admitted(identity)));
     }
 
     fn admitted(&self) -> Arc<Admitted> {
-        Arc::clone(&self.admitted.read().unwrap_or_else(PoisonError::into_inner))
+        Arc::clone(&self.in_force.pinned().admitted)
     }
 }
 

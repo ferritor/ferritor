@@ -17,6 +17,7 @@
 
 use std::net::SocketAddr;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::{Duration, Instant};
 
@@ -32,9 +33,10 @@ use tokio_rustls::rustls::{self, ClientConfig, RootCertStore};
 use super::jwk::{Jwks, MAX_JWKS_BYTES};
 use super::mapping::{self, MapError};
 use super::token::{self, IssuerKeys as Checked, TokenError};
-use super::trust::Trust;
-use super::{Identity, JwksSource};
+use super::trust::{Admitted, Trust, admitted};
+use super::{Identity, Issuer, JwksSource};
 use crate::audit::{Exchanged, Gate};
+use crate::config::{WatchedFiles, digest, read_regular_within_limit};
 use crate::identity::ca::CaError;
 use crate::metrics::metrics;
 use crate::seal::Seal;
@@ -107,10 +109,32 @@ impl ExchangeError {
     }
 }
 
-/// One issuer's keys, as currently loaded.
+/// Keys as a load published them.
+#[derive(Clone)]
+struct Loaded {
+    jwks: Arc<Jwks>,
+    /// A digest of the CA file a URL source's fetch was verified with.
+    ca: Option<[u8; 32]>,
+}
+
+/// What the latest load to publish left: its keys, or none.
+struct Published {
+    /// When that load started, in this cache's order: a load never
+    /// replaces what one that started after it published.
+    started: u64,
+    loaded: Option<Loaded>,
+    /// The latest failed URL load: when it started, and the CA it saw
+    /// after (`None`: unreadable). A load that started before it publishes
+    /// keys only if that CA verified them.
+    failed: Option<(u64, Option<Option<[u8; 32]>>)>,
+}
+
+/// One issuer's keys, as currently loaded. Shared by a reload that keeps
+/// them (see [`keys_to_keep`]), so a refresh running then lands in it too.
 struct IssuerKeys {
     source: JwksSource,
-    current: RwLock<Option<Arc<Jwks>>>,
+    current: RwLock<Published>,
+    loads: AtomicU64,
     fetched: Mutex<Option<Instant>>,
 }
 
@@ -118,54 +142,181 @@ impl IssuerKeys {
     fn new(source: JwksSource) -> Self {
         Self {
             source,
-            current: RwLock::new(None),
+            current: RwLock::new(Published {
+                started: 0,
+                loaded: None,
+                failed: None,
+            }),
+            loads: AtomicU64::new(0),
             fetched: Mutex::new(None),
         }
     }
 
     fn current(&self) -> Option<Arc<Jwks>> {
+        self.loaded().map(|loaded| loaded.jwks)
+    }
+
+    fn loaded(&self) -> Option<Loaded> {
         self.current
             .read()
             .unwrap_or_else(PoisonError::into_inner)
+            .loaded
             .clone()
     }
 
-    /// Loads the keys from their source; on failure the current ones stay.
+    /// Takes what a load that started `started` found (`None`: drops the
+    /// keys), unless one that started after it already published (a slow
+    /// fetch mustn't bring back a key a newer one dropped), or it's keys a
+    /// CA verified that a failed load that started after it didn't see.
+    fn publish(&self, started: u64, loaded: Option<Loaded>) {
+        let mut current = self.current.write().unwrap_or_else(PoisonError::into_inner);
+        let shut_out = current.failed.is_some_and(|(failed, ca)| {
+            started < failed && loaded.as_ref().is_some_and(|loaded| Some(loaded.ca) != ca)
+        });
+        if current.started < started && !shut_out {
+            current.started = started;
+            current.loaded = loaded;
+        }
+    }
+
+    /// Drops the keys unless the CA with digest `ca` verified them: a
+    /// reload kept this cache having checked that CA, and a load under
+    /// another may have published since.
+    fn keep_only(&self, ca: Option<[u8; 32]>) {
+        let mut current = self.current.write().unwrap_or_else(PoisonError::into_inner);
+        if current
+            .loaded
+            .as_ref()
+            .is_some_and(|loaded| loaded.ca != ca)
+        {
+            current.loaded = None;
+        }
+    }
+
+    /// The order of a load starting now, from 1.
+    fn start(&self) -> u64 {
+        self.loads.fetch_add(1, Ordering::Relaxed).saturating_add(1)
+    }
+
+    /// Loads the keys from their file, read through `files`; on failure
+    /// the current ones stay.
+    fn load_file(&self, path: &Path, files: &mut WatchedFiles) -> Result<usize, String> {
+        let started = self.start();
+        let bytes = files
+            .read(path)
+            .map_err(|e| format!("reading {}: {e}", path.display()))?;
+        self.take(&bytes, started, None)
+    }
+
+    /// Loads the keys from their source; on failure the current ones stay
+    /// (a URL's, only if verified with the CA as it is now: see
+    /// [`IssuerKeys::failed`]).
     async fn load(&self) -> Result<usize, String> {
-        *self.fetched.lock().unwrap_or_else(PoisonError::into_inner) = Some(Instant::now());
-        let bytes = match &self.source {
-            JwksSource::File(path) => {
-                std::fs::read(path).map_err(|e| format!("reading {}: {e}", path.display()))?
+        match &self.source {
+            JwksSource::File(path) => self.load_file(path, &mut WatchedFiles::default()),
+            JwksSource::Url { url, ca } => {
+                let started = self.start();
+                let pem = ca
+                    .as_deref()
+                    .map(|path| {
+                        read_regular_within_limit(path)
+                            .map(|pem| (path, pem))
+                            .map_err(|e| format!("reading {}: {e}", path.display()))
+                    })
+                    .transpose();
+                // The CA the keys would be verified with now: `None` if
+                // it can't be read.
+                let ca_now = match &pem {
+                    Ok(pem) => Some(pem.as_ref().map(|(_, pem)| digest(pem))),
+                    Err(_) => None,
+                };
+                let fetched = match &pem {
+                    Ok(pem) => {
+                        fetch(url, pem.as_ref().map(|(path, pem)| (*path, pem.as_slice()))).await
+                    }
+                    Err(error) => Err(error.clone()),
+                };
+                // The CA as it is after the fetch, whatever the fetch did:
+                // keys are published only under the CA the config names
+                // now (one swapped in and back out during the fetch
+                // verified it, not this), and a failure keeps only keys
+                // that one verified.
+                let ca_after = match ca {
+                    Some(path) => read_regular_within_limit(path)
+                        .ok()
+                        .map(|pem| Some(digest(&pem))),
+                    None => Some(None),
+                };
+                let result = fetched.and_then(|bytes| {
+                    if ca_after != ca_now {
+                        return Err("the CA file changed during the fetch".to_owned());
+                    }
+                    self.take(&bytes, started, ca_now.flatten())
+                });
+                if result.is_err() {
+                    self.failed(started, ca_after);
+                }
+                result
             }
-            JwksSource::Url { url, ca } => fetch(url, ca.as_deref()).await?,
-        };
-        let jwks = Jwks::parse(&bytes).map_err(|e| e.to_string())?;
+        }
+    }
+
+    /// A URL load that started `started` failed, having read the CA
+    /// `ca_now` after it (`None`: it couldn't). The keys stay only if that CA
+    /// verified them, else they're dropped; and a load that started before
+    /// it publishes after it only keys that CA verified (one may have used
+    /// another CA; one under the same CA, a key removed say, still lands).
+    /// One decision under the lock, so a newer load's keys are never judged
+    /// by an older look.
+    fn failed(&self, started: u64, ca_now: Option<Option<[u8; 32]>>) {
+        let mut current = self.current.write().unwrap_or_else(PoisonError::into_inner);
+        // A failure that started before the latest one changes nothing: that
+        // one judged the keys by a newer look.
+        let latest = current.failed.is_none_or(|(failed, _)| failed < started);
+        if current.started < started && latest {
+            let verified = |loaded: &Loaded| Some(loaded.ca) == ca_now;
+            current.loaded = current.loaded.take().filter(verified);
+            current.failed = Some((started, ca_now));
+        }
+    }
+
+    /// Publishes the keys in `bytes`, a load's that started `started`.
+    fn take(&self, bytes: &[u8], started: u64, ca: Option<[u8; 32]>) -> Result<usize, String> {
+        let jwks = Jwks::parse(bytes).map_err(|e| e.to_string())?;
         let keys = jwks.len();
-        *self.current.write().unwrap_or_else(PoisonError::into_inner) = Some(Arc::new(jwks));
+        self.publish(
+            started,
+            Some(Loaded {
+                jwks: Arc::new(jwks),
+                ca,
+            }),
+        );
         Ok(keys)
     }
 
-    /// For a URL source: loads again unless it was fetched within
-    /// [`MIN_REFETCH`]. Whether it did.
+    /// For a URL source: loads again unless a token's refetch started
+    /// within [`MIN_REFETCH`]. Whether it tried, failed or not: either way
+    /// the keys may have changed (a failure can drop them). Only a token's
+    /// refetch starts the wait over, never a reload's load (at a file's
+    /// edit, say), which, failed or found, mustn't put off a token naming a
+    /// key the issuer published since.
     async fn refetch(&self) -> bool {
         if !matches!(self.source, JwksSource::Url { .. }) {
             return false;
         }
-        let recent = self
-            .fetched
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .is_some_and(|at| at.elapsed() < MIN_REFETCH);
-        if recent {
-            return false;
-        }
-        match self.load().await {
-            Ok(_) => true,
-            Err(error) => {
-                tracing::warn!(error, "fetching a token issuer's keys failed");
-                false
+        {
+            // Looked at and started over in one step: two tokens at once
+            // make one fetch.
+            let mut fetched = self.fetched.lock().unwrap_or_else(PoisonError::into_inner);
+            if fetched.is_some_and(|at| at.elapsed() < MIN_REFETCH) {
+                return false;
             }
+            *fetched = Some(Instant::now());
         }
+        if let Err(error) = self.load().await {
+            tracing::warn!(error, "fetching a token issuer's keys failed");
+        }
+        true
     }
 }
 
@@ -173,6 +324,22 @@ impl IssuerKeys {
 struct State {
     identity: Identity,
     keys: Vec<Arc<IssuerKeys>>,
+}
+
+/// An `[identity]` [`Exchange::prepare`]d: `None`, the section removed.
+pub struct Prepared(Option<(Identity, PreparedKeys)>);
+
+impl Prepared {
+    fn identity(&self) -> Option<&Identity> {
+        self.0.as_ref().map(|(identity, _)| identity)
+    }
+
+    /// What it admits of the certificates already issued, to put in force
+    /// with the `[[policy]]` ([`Gate::reload_policy_with`]) before
+    /// [`Exchange::apply`].
+    pub fn admitted(&self) -> Arc<Admitted> {
+        admitted(self.identity())
+    }
 }
 
 /// See the module docs.
@@ -191,39 +358,135 @@ pub struct Issued {
     pub not_after: OffsetDateTime,
 }
 
-/// Loads every issuer's keys: a file that doesn't load is an error (the
-/// config points at it); a URL that doesn't answer is logged, and its
-/// tokens refused until a fetch succeeds.
-async fn load_keys(identity: &Identity) -> Result<Vec<Arc<IssuerKeys>>, String> {
+/// Every issuer's keys (`all`, in order), and the URL issuers' caches kept
+/// over a reload with the CA each was checked against (`kept`).
+struct PreparedKeys {
+    all: Vec<Arc<IssuerKeys>>,
+    kept: Vec<(Arc<IssuerKeys>, Option<[u8; 32]>)>,
+}
+
+impl PreparedKeys {
+    /// Every issuer's keys, put in force: a kept cache keeps its keys only
+    /// if they're still the checked CA's (a load under another may have
+    /// published into it since the check).
+    fn confirmed(self) -> Vec<Arc<IssuerKeys>> {
+        for (keys, ca) in &self.kept {
+            keys.keep_only(*ca);
+        }
+        self.all
+    }
+}
+
+/// Every issuer's keys, without waiting on the network: each file's
+/// loaded, read through `files` (one that doesn't load is an error: the
+/// config points at it); each URL's the cache `previous` had for it, with
+/// the keys fetched from it before, if it's the same issuer, unchanged,
+/// verified with the same CA (a reload while the issuer is down
+/// mustn't refuse its tokens until the next fetch succeeds), else a new
+/// one, empty until [`fetch_urls`].
+fn prepare_keys(
+    identity: &Identity,
+    previous: Option<&State>,
+    files: &mut WatchedFiles,
+) -> Result<PreparedKeys, String> {
     let mut all = Vec::with_capacity(identity.issuers.len());
+    let mut kept = Vec::new();
     for issuer in &identity.issuers {
         let keys = Arc::new(IssuerKeys::new(issuer.jwks.clone()));
-        match (keys.load().await, &issuer.jwks) {
-            (Ok(count), _) => {
+        match &issuer.jwks {
+            JwksSource::File(path) => {
+                let count = keys
+                    .load_file(path, files)
+                    .map_err(|error| format!("identity.issuer {:?}: {error}", issuer.name))?;
                 tracing::info!(
                     issuer = issuer.name,
                     keys = count,
                     "token issuer's keys loaded"
                 );
             }
-            (Err(error), JwksSource::File(_)) => {
-                return Err(format!("identity.issuer {:?}: {error}", issuer.name));
+            JwksSource::Url { ca, .. } => {
+                if let Some((keys, ca)) =
+                    previous.and_then(|state| keys_to_keep(state, issuer, ca.as_deref()))
+                {
+                    all.push(Arc::clone(&keys));
+                    kept.push((keys, ca));
+                    continue;
+                }
             }
-            (Err(error), JwksSource::Url { .. }) => tracing::warn!(
+        }
+        all.push(keys);
+    }
+    Ok(PreparedKeys { all, kept })
+}
+
+/// Fetches the URL issuers' keys into `keys` (`identity`'s, in order); one
+/// that fails keeps what [`prepare_keys`] started it with.
+async fn fetch_urls(identity: &Identity, keys: &[Arc<IssuerKeys>]) {
+    for (issuer, keys) in identity.issuers.iter().zip(keys) {
+        if !matches!(keys.source, JwksSource::Url { .. }) {
+            continue;
+        }
+        match keys.load().await {
+            Ok(count) => tracing::info!(
+                issuer = issuer.name,
+                keys = count,
+                "token issuer's keys loaded"
+            ),
+            Err(error) if keys.current().is_some() => tracing::warn!(
+                issuer = issuer.name,
+                error,
+                "fetching the token issuer's keys failed: keeping the ones fetched before"
+            ),
+            Err(error) => tracing::warn!(
                 issuer = issuer.name,
                 error,
                 "fetching the token issuer's keys failed: its tokens are refused until a fetch succeeds"
             ),
         }
-        all.push(keys);
     }
-    Ok(all)
+}
+
+/// The cache `state` holds for `issuer`, to keep over a reload: its own
+/// (never another issuer's at the same URL, which may have none), only
+/// with keys, only if the issuer is unchanged (its `iss` and source, and
+/// what its tokens may buy: keys the platform just removed mustn't get a
+/// certificate under a new mapping or audience before the fetch), and the
+/// CA file's content is what they were fetched with; with the digest of
+/// that content.
+fn keys_to_keep(
+    state: &State,
+    issuer: &Issuer,
+    ca: Option<&Path>,
+) -> Option<(Arc<IssuerKeys>, Option<[u8; 32]>)> {
+    let (_, keys) = state
+        .identity
+        .issuers
+        .iter()
+        .zip(&state.keys)
+        .find(|(before, _)| *before == issuer)?;
+    let loaded = keys.loaded()?;
+    let ca_now = match ca {
+        Some(path) => Some(digest(&read_regular_within_limit(path).ok()?)),
+        None => None,
+    };
+    (loaded.ca == ca_now).then(|| (Arc::clone(keys), ca_now))
 }
 
 impl Exchange {
     pub async fn new(seal: Arc<Seal>, gate: Arc<Gate>, identity: Identity) -> Result<Self, String> {
-        let keys = load_keys(&identity).await?;
-        let trust = Arc::new(Trust::new(Arc::clone(&seal), &identity));
+        Self::new_watched(seal, gate, identity, &mut WatchedFiles::default()).await
+    }
+
+    /// [`Exchange::new`], its JWKS files read through `files`.
+    pub async fn new_watched(
+        seal: Arc<Seal>,
+        gate: Arc<Gate>,
+        identity: Identity,
+        files: &mut WatchedFiles,
+    ) -> Result<Self, String> {
+        let keys = prepare_keys(&identity, None, files)?.all;
+        fetch_urls(&identity, &keys).await;
+        let trust = Arc::new(Trust::new(Arc::clone(&seal), gate.in_force(), &identity));
         Ok(Self {
             seal,
             gate,
@@ -242,9 +505,46 @@ impl Exchange {
     /// change. On an error the current ones stay. `None`: the section is
     /// gone, so nothing is exchanged and nothing issued is admitted.
     pub async fn reload(&self, identity: Option<Identity>) -> Result<(), String> {
-        let Some(mut identity) = identity else {
-            self.trust.reload(None);
-            let current = self.state();
+        self.reload_watched(identity, &mut WatchedFiles::default())
+            .await
+    }
+
+    /// [`Exchange::reload`], its JWKS files read through `files`.
+    pub async fn reload_watched(
+        &self,
+        identity: Option<Identity>,
+        files: &mut WatchedFiles,
+    ) -> Result<(), String> {
+        let prepared = self.prepare(identity, files)?;
+        self.trust.reload(prepared.identity());
+        self.apply(prepared);
+        self.fetch_keys().await;
+        Ok(())
+    }
+
+    /// A reloaded `[identity]` checked and its files' keys loaded, ready to
+    /// [`apply`](Exchange::apply) with nothing left that can fail, so a
+    /// reload can put it in force together with the `[[policy]]` or not at
+    /// all. A URL issuer's keys come after, with
+    /// [`fetch_keys`](Exchange::fetch_keys).
+    pub fn prepare(
+        &self,
+        identity: Option<Identity>,
+        files: &mut WatchedFiles,
+    ) -> Result<Prepared, String> {
+        let Some(identity) = identity else {
+            return Ok(Prepared(None));
+        };
+        let keys = prepare_keys(&identity, Some(&self.state()), files)?;
+        Ok(Prepared(Some((identity, keys))))
+    }
+
+    /// Puts a prepared `[identity]` in force for the exchange: issuers,
+    /// mappings, keys. What it admits of certificates already issued goes
+    /// in with the `[[policy]]`, before this ([`Prepared::admitted`]).
+    pub fn apply(&self, prepared: Prepared) {
+        let current = self.state();
+        let Some((mut identity, keys)) = prepared.0 else {
             let mut emptied = current.identity.clone();
             emptied.issuers.clear();
             emptied.revoked.clear();
@@ -252,15 +552,20 @@ impl Exchange {
                 identity: emptied,
                 keys: Vec::new(),
             });
-            return Ok(());
+            return;
         };
-        let keys = load_keys(&identity).await?;
-        let current = self.state();
         identity.listen_addr = current.identity.listen_addr;
-        self.trust.reload(Some(&identity));
+        identity.lifetime = current.identity.lifetime;
+        let keys = keys.confirmed();
         *self.state.write().unwrap_or_else(PoisonError::into_inner) =
             Arc::new(State { identity, keys });
-        Ok(())
+    }
+
+    /// Fetches the URL issuers' keys of the `[identity]` in force, after an
+    /// [`apply`](Exchange::apply).
+    pub async fn fetch_keys(&self) {
+        let state = self.state();
+        fetch_urls(&state.identity, &state.keys).await;
     }
 
     fn state(&self) -> Arc<State> {
@@ -330,28 +635,7 @@ impl Exchange {
         csr: &[u8],
     ) -> Result<(String, Issued), (Option<String>, ExchangeError)> {
         let now = OffsetDateTime::now_utc();
-        let verified = match self.verify(state, token, now.unix_timestamp()) {
-            Err(TokenError::UnknownKey { issuer }) => {
-                // Its issuer may have rotated its keys: fetch that one's
-                // once more (at most every MIN_REFETCH), then try again.
-                let refetched = match state.keys.get(issuer) {
-                    Some(keys) => keys.refetch().await,
-                    None => false,
-                };
-                if refetched {
-                    self.verify(state, token, now.unix_timestamp())
-                } else {
-                    Err(TokenError::UnknownKey { issuer })
-                }
-            }
-            other => other,
-        }
-        .map_err(|e| match e {
-            TokenError::UnknownIssuer if state.keys.iter().any(|k| k.current().is_none()) => {
-                (None, ExchangeError::KeysUnavailable)
-            }
-            e => (None, ExchangeError::Token(e)),
-        })?;
+        let verified = verify_refetching(state, token, now.unix_timestamp()).await?;
         let issuer = &state.identity.issuers[verified.issuer];
         let name = Some(issuer.name.clone());
         let mapped = mapping::map(&issuer.mappings, &verified.claims)
@@ -434,37 +718,83 @@ impl Exchange {
             },
         ))
     }
+}
 
-    fn verify(&self, state: &State, token: &str, now: i64) -> Result<token::Verified, TokenError> {
-        let loaded: Vec<Option<Arc<Jwks>>> = state.keys.iter().map(|k| k.current()).collect();
-        // An issuer whose keys aren't loaded takes part with none: its
-        // tokens find no key.
-        let empty = Jwks::default();
-        let issuers: Vec<Checked<'_>> = state
-            .identity
-            .issuers
-            .iter()
-            .zip(&loaded)
-            .map(|(issuer, keys)| Checked {
-                iss: &issuer.iss,
-                audience: &issuer.audience,
-                max_age: issuer.max_token_age,
-                keys: keys.as_deref().unwrap_or(&empty),
-            })
-            .collect();
-        token::verify(token, &issuers, now)
-    }
+/// Verifies `token` against the issuers' keys, fetching its issuer's again
+/// for a key they lack; the error with the issuer's name once known.
+async fn verify_refetching(
+    state: &State,
+    token: &str,
+    now: i64,
+) -> Result<token::Verified, (Option<String>, ExchangeError)> {
+    // Judged by the keys the verification used (`without_keys`, from
+    // its snapshot), never as they are after: keys landing in between
+    // mustn't turn "not fetched yet" into the token's refusal.
+    let (verified, without_keys) = match verify(state, token, now) {
+        (Err(TokenError::UnknownKey { issuer }), without_keys) => {
+            // Its issuer may have rotated its keys: fetch that one's
+            // once more (at most every MIN_REFETCH), then try again,
+            // judged by what the fetch left (a failed one may have
+            // dropped them: not the token's fault).
+            let refetched = match state.keys.get(issuer) {
+                Some(keys) => keys.refetch().await,
+                None => false,
+            };
+            if refetched {
+                verify(state, token, now)
+            } else {
+                (Err(TokenError::UnknownKey { issuer }), without_keys)
+            }
+        }
+        other => other,
+    };
+    verified.map_err(|e| match e {
+        // Its issuer had no keys yet (a URL not fetched): not the
+        // token's fault, and worth trying again.
+        TokenError::UnknownKey { issuer } if without_keys.get(issuer) == Some(&true) => {
+            let name = state.identity.issuers.get(issuer).map(|i| i.name.clone());
+            (name, ExchangeError::KeysUnavailable)
+        }
+        e => (None, ExchangeError::Token(e)),
+    })
+}
+
+/// Verifies `token` against each issuer's keys as they are now; with
+/// which issuers had none.
+fn verify(
+    state: &State,
+    token: &str,
+    now: i64,
+) -> (Result<token::Verified, TokenError>, Vec<bool>) {
+    let loaded: Vec<Option<Arc<Jwks>>> = state.keys.iter().map(|k| k.current()).collect();
+    // An issuer whose keys aren't loaded takes part with none: its
+    // tokens find no key.
+    let empty = Jwks::default();
+    let issuers: Vec<Checked<'_>> = state
+        .identity
+        .issuers
+        .iter()
+        .zip(&loaded)
+        .map(|(issuer, keys)| Checked {
+            iss: &issuer.iss,
+            audience: &issuer.audience,
+            max_age: issuer.max_token_age,
+            keys: keys.as_deref().unwrap_or(&empty),
+        })
+        .collect();
+    let without_keys = loaded.iter().map(Option::is_none).collect();
+    (token::verify(token, &issuers, now), without_keys)
 }
 
 /// Fetches a JWKS over https, verified with `ca` (PEM) or the public web
 /// PKI roots, within [`FETCH_TIMEOUT`] and [`MAX_JWKS_BYTES`].
-async fn fetch(url: &str, ca: Option<&Path>) -> Result<Vec<u8>, String> {
+async fn fetch(url: &str, ca: Option<(&Path, &[u8])>) -> Result<Vec<u8>, String> {
     tokio::time::timeout(FETCH_TIMEOUT, fetch_unbounded(url, ca))
         .await
         .map_err(|_| format!("{url}: no answer within {} s", FETCH_TIMEOUT.as_secs()))?
 }
 
-async fn fetch_unbounded(url: &str, ca: Option<&Path>) -> Result<Vec<u8>, String> {
+async fn fetch_unbounded(url: &str, ca: Option<(&Path, &[u8])>) -> Result<Vec<u8>, String> {
     let uri: hyper::Uri = url.parse().map_err(|e| format!("{url}: {e}"))?;
     if uri.scheme_str() != Some("https") {
         return Err(format!("{url}: not https"));
@@ -476,9 +806,8 @@ async fn fetch_unbounded(url: &str, ca: Option<&Path>) -> Result<Vec<u8>, String
     let port = uri.port_u16().unwrap_or(443);
     let mut roots = RootCertStore::empty();
     match ca {
-        Some(ca) => {
-            let pem = std::fs::read(ca).map_err(|e| format!("reading {}: {e}", ca.display()))?;
-            for cert in CertificateDer::pem_slice_iter(&pem) {
+        Some((ca, pem)) => {
+            for cert in CertificateDer::pem_slice_iter(pem) {
                 let cert = cert.map_err(|e| format!("{}: {e}", ca.display()))?;
                 roots
                     .add(cert)
@@ -525,4 +854,342 @@ async fn fetch_unbounded(url: &str, ca: Option<&Path>) -> Result<Vec<u8>, String
         .await
         .map_err(|e| format!("{url}: {e}"))?;
     Ok(body.to_bytes().to_vec())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::num::NonZeroU32;
+
+    use ferritor_testkit::jwt::TokenIssuer;
+
+    use super::*;
+    use crate::identity::{DEFAULT_LIFETIME, DEFAULT_MAX_TOKEN_AGE, Issuer};
+
+    fn identity(jwks: JwksSource) -> Identity {
+        issuers(&[("k8s", jwks)])
+    }
+
+    fn issuers(issuers: &[(&str, JwksSource)]) -> Identity {
+        Identity {
+            listen_addr: "127.0.0.1:7071".parse().unwrap(),
+            lifetime: DEFAULT_LIFETIME,
+            issuers: issuers
+                .iter()
+                .map(|(name, jwks)| Issuer {
+                    name: (*name).to_owned(),
+                    iss: "https://k8s.example".to_owned(),
+                    audience: "ferritor".to_owned(),
+                    max_token_age: DEFAULT_MAX_TOKEN_AGE,
+                    exchange_burst: NonZeroU32::new(10).unwrap(),
+                    login: false,
+                    lifetime: None,
+                    jwks: jwks.clone(),
+                    mappings: Vec::new(),
+                    not_before: None,
+                })
+                .collect(),
+            revoked: Vec::new(),
+        }
+    }
+
+    /// A JWKS file is watched as the load read it, and a reload that
+    /// can't load it keeps the keys in force but still says what it read.
+    #[test]
+    fn a_jwks_file_is_watched_as_it_was_read() {
+        let issuing = TokenIssuer::new(&std::env::temp_dir()).unwrap();
+        let source = JwksSource::File(issuing.jwks.clone());
+        let mut read = WatchedFiles::default();
+        prepare_keys(&identity(source.clone()), None, &mut read).unwrap();
+        assert_eq!(read.again(), read);
+        let keys = std::fs::read(&issuing.jwks).unwrap();
+        std::fs::write(&issuing.jwks, b"not json").unwrap();
+        assert_ne!(read.again(), read);
+
+        let mut broken = WatchedFiles::default();
+        assert!(prepare_keys(&identity(source), None, &mut broken).is_err());
+        assert_eq!(
+            broken.again(),
+            broken,
+            "what it read: no reload every check"
+        );
+        std::fs::write(&issuing.jwks, keys).unwrap();
+        assert_ne!(broken.again(), broken);
+        assert_eq!(read.again(), read);
+        std::fs::remove_file(&issuing.jwks).unwrap();
+    }
+
+    fn loaded(jwks: &Arc<Jwks>, ca: &[u8]) -> Option<Loaded> {
+        Some(Loaded {
+            jwks: Arc::clone(jwks),
+            ca: Some(digest(ca)),
+        })
+    }
+
+    /// A reload while a URL issuer is down keeps the keys fetched from it
+    /// before, so its tokens aren't refused until the next fetch succeeds:
+    /// its cache, so a refresh landing meanwhile lands for the reload too;
+    /// only the same issuer's, at the same source, verified with the same
+    /// CA. A first load has nothing to keep.
+    #[tokio::test]
+    async fn a_reload_keeps_a_url_issuers_keys_its_fetch_cant_get() {
+        let issuing = TokenIssuer::new(&std::env::temp_dir()).unwrap();
+        let fetched = Arc::new(Jwks::parse(&std::fs::read(&issuing.jwks).unwrap()).unwrap());
+        let ca = issuing.jwks.with_extension("ca.pem");
+        std::fs::write(&ca, "ca 1").unwrap();
+        // Nothing listens there: every fetch fails.
+        let down = JwksSource::Url {
+            url: "https://127.0.0.1:1/jwks".to_owned(),
+            ca: Some(ca.clone()),
+        };
+        let held = Arc::new(IssuerKeys::new(down.clone()));
+        held.publish(1, loaded(&fetched, b"ca 1"));
+        let before = State {
+            identity: identity(down.clone()),
+            keys: vec![Arc::clone(&held)],
+        };
+        let reload = |identity: Identity| {
+            let before = &before;
+            async move {
+                let keys = prepare_keys(&identity, Some(before), &mut WatchedFiles::default())
+                    .unwrap()
+                    .confirmed();
+                fetch_urls(&identity, &keys).await;
+                keys
+            }
+        };
+
+        let reloaded = reload(identity(down.clone())).await;
+        assert!(Arc::ptr_eq(&reloaded[0], &held), "its own cache");
+        assert!(Arc::ptr_eq(&held.current().unwrap(), &fetched));
+
+        // Another source, or another `iss`: nothing kept.
+        let elsewhere = JwksSource::Url {
+            url: "https://127.0.0.1:1/other".to_owned(),
+            ca: Some(ca.clone()),
+        };
+        assert!(reload(identity(elsewhere)).await[0].current().is_none());
+        let mut renamed = identity(down.clone());
+        renamed.issuers[0].iss = "https://elsewhere.example".to_owned();
+        assert!(reload(renamed).await[0].current().is_none());
+        // What its tokens may buy changed: not kept either, so a key just
+        // removed never gets a certificate under the new rules.
+        let mut audience = identity(down.clone());
+        audience.issuers[0].audience = "elsewhere".to_owned();
+        assert!(reload(audience).await[0].current().is_none());
+        let mut mapped = identity(down.clone());
+        mapped.issuers[0].mappings = vec![crate::identity::mapping::Mapping {
+            template: crate::identity::mapping::Template::parse("k8s/{sub}", "k8s").unwrap(),
+            require: Vec::new(),
+        }];
+        assert!(reload(mapped).await[0].current().is_none());
+
+        // Another CA: not kept, and a fetch under it drops what the old
+        // one's verified, whoever holds the cache.
+        std::fs::write(&ca, "ca 2").unwrap();
+        assert!(reload(identity(down.clone())).await[0].current().is_none());
+        assert!(held.current().is_some());
+        assert!(held.load().await.is_err(), "a refresh, say");
+        assert!(held.current().is_none());
+        std::fs::write(&ca, "ca 1").unwrap();
+        held.publish(held.start(), loaded(&fetched, b"ca 1"));
+        assert!(reload(identity(down.clone())).await[0].current().is_some());
+
+        // A load under another CA publishing into the kept cache between
+        // the reload's check and its apply: not put in force as the
+        // checked CA's.
+        let prepared = prepare_keys(
+            &identity(down.clone()),
+            Some(&before),
+            &mut WatchedFiles::default(),
+        )
+        .unwrap();
+        held.publish(held.start(), loaded(&fetched, b"ca 2"));
+        let applied = prepared.confirmed();
+        assert!(Arc::ptr_eq(&applied[0], &held));
+        assert!(held.current().is_none());
+        held.publish(held.start(), loaded(&fetched, b"ca 1"));
+
+        let first = identity(down.clone());
+        let first = prepare_keys(&first, None, &mut WatchedFiles::default())
+            .unwrap()
+            .all;
+        assert!(first[0].current().is_none());
+
+        // Two issuers at one URL, the first with nothing fetched yet: each
+        // keeps its own, the second never gets the first's empty cache.
+        let both = issuers(&[("a", down.clone()), ("b", down.clone())]);
+        let before = State {
+            identity: both.clone(),
+            keys: vec![Arc::new(IssuerKeys::new(down.clone())), Arc::clone(&held)],
+        };
+        let reloaded = prepare_keys(&both, Some(&before), &mut WatchedFiles::default())
+            .unwrap()
+            .confirmed();
+        fetch_urls(&both, &reloaded).await;
+        assert!(reloaded[0].current().is_none());
+        assert!(Arc::ptr_eq(&reloaded[1], &held));
+        std::fs::remove_file(&ca).unwrap();
+        std::fs::remove_file(&issuing.jwks).unwrap();
+    }
+
+    /// A URL load whose fetch fails judges the keys by the CA as it is
+    /// after the fetch: one replaced meanwhile drops what the old one
+    /// verified.
+    #[tokio::test]
+    async fn a_failed_fetch_judges_the_keys_by_the_ca_after_it() {
+        let issuing = TokenIssuer::new(&std::env::temp_dir()).unwrap();
+        let fetched = Arc::new(Jwks::parse(&std::fs::read(&issuing.jwks).unwrap()).unwrap());
+        let ca = issuing.jwks.with_extension("ca.pem");
+        std::fs::write(&ca, "ca 1").unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let source = JwksSource::Url {
+            url: format!("https://{}/jwks", listener.local_addr().unwrap()),
+            ca: Some(ca.clone()),
+        };
+        let held = Arc::new(IssuerKeys::new(source));
+        held.publish(held.start(), loaded(&fetched, b"ca 1"));
+        let load = tokio::spawn({
+            let held = Arc::clone(&held);
+            async move { held.load().await }
+        });
+        // The fetch is under way: the CA is replaced, then the fetch fails.
+        let (connection, _) = listener.accept().await.unwrap();
+        std::fs::write(&ca, "ca 2").unwrap();
+        drop(connection);
+        assert!(load.await.unwrap().is_err());
+        assert!(held.current().is_none());
+        std::fs::remove_file(&ca).unwrap();
+        std::fs::remove_file(&issuing.jwks).unwrap();
+    }
+
+    /// A token whose key its issuer's keys lack, after a refetch that
+    /// failed and dropped them (the CA replaced): not the token's fault,
+    /// `KeysUnavailable` the first time too. Kept, the token's own.
+    #[tokio::test]
+    async fn a_refetch_that_drops_the_keys_is_no_fault_of_the_token() {
+        let issuing = TokenIssuer::new(&std::env::temp_dir()).unwrap();
+        let ca = issuing.jwks.with_extension("ca.pem");
+        std::fs::write(&ca, "ca 1").unwrap();
+        // Nothing listens there: every fetch fails.
+        let source = JwksSource::Url {
+            url: "https://127.0.0.1:1/jwks".to_owned(),
+            ca: Some(ca.clone()),
+        };
+        let mut config = identity(source.clone());
+        config.issuers[0].iss = ferritor_testkit::jwt::ISS.to_owned();
+        let keys = Arc::new(IssuerKeys::new(source));
+        let state = State {
+            identity: config,
+            keys: vec![Arc::clone(&keys)],
+        };
+        let token = issuing.token(&serde_json::json!({"sub": "x"})).unwrap();
+        let now = OffsetDateTime::now_utc().unix_timestamp();
+        // Keys without the token's, the last fetch long enough ago.
+        let none_of_its = |keys: &IssuerKeys| {
+            keys.publish(keys.start(), loaded(&Arc::new(Jwks::default()), b"ca 1"));
+            *keys.fetched.lock().unwrap() = None;
+        };
+
+        none_of_its(&keys);
+        std::fs::write(&ca, "ca 2").unwrap();
+        let (_, refused) = verify_refetching(&state, &token, now).await.unwrap_err();
+        assert!(matches!(refused, ExchangeError::KeysUnavailable));
+        assert!(keys.current().is_none());
+
+        std::fs::write(&ca, "ca 1").unwrap();
+        none_of_its(&keys);
+        let (_, refused) = verify_refetching(&state, &token, now).await.unwrap_err();
+        assert!(matches!(
+            refused,
+            ExchangeError::Token(TokenError::UnknownKey { .. })
+        ));
+        std::fs::remove_file(&ca).unwrap();
+        std::fs::remove_file(&issuing.jwks).unwrap();
+    }
+
+    /// The refetch's wait starts at a token's refetch and at a load that
+    /// found keys, never at another load that failed (a reload's), which
+    /// mustn't put off a token's refetch once the issuer is back.
+    #[tokio::test]
+    async fn only_a_tokens_refetch_puts_off_the_next() {
+        // Nothing listens there: every fetch fails.
+        let keys = IssuerKeys::new(JwksSource::Url {
+            url: "https://127.0.0.1:1/jwks".to_owned(),
+            ca: None,
+        });
+        assert!(keys.load().await.is_err());
+        assert!(keys.fetched.lock().unwrap().is_none(), "a failed load");
+        assert!(keys.refetch().await, "tried");
+        assert!(!keys.refetch().await, "within MIN_REFETCH of the last try");
+
+        let issuing = TokenIssuer::new(&std::env::temp_dir()).unwrap();
+        let found = IssuerKeys::new(JwksSource::File(issuing.jwks.clone()));
+        found
+            .load_file(&issuing.jwks, &mut WatchedFiles::default())
+            .unwrap();
+        assert!(found.fetched.lock().unwrap().is_none(), "keys found");
+        std::fs::remove_file(&issuing.jwks).unwrap();
+    }
+
+    /// A load that started before another never replaces what it published,
+    /// its keys or their removal.
+    #[test]
+    fn a_slow_load_never_replaces_a_newer_ones_keys() {
+        let keys = IssuerKeys::new(JwksSource::File("unused".into()));
+        let newer = Arc::new(Jwks::default());
+        keys.publish(2, loaded(&newer, b""));
+        keys.publish(1, loaded(&Arc::new(Jwks::default()), b""));
+        assert!(Arc::ptr_eq(&keys.current().unwrap(), &newer));
+        keys.publish(1, None);
+        assert!(keys.current().is_some());
+        keys.publish(3, None);
+        assert!(keys.current().is_none());
+        keys.publish(2, loaded(&newer, b""));
+        assert!(keys.current().is_none());
+    }
+
+    /// A failed URL load keeps keys only the CA it read verified, and drops
+    /// anything else; a load that started before it publishes after it
+    /// only keys that CA verified (a key removal under the same CA still
+    /// lands), an empty cache's included. Judged under the lock, against
+    /// whatever is published then.
+    #[test]
+    fn a_failed_load_keeps_only_keys_its_ca_verified() {
+        let keys = IssuerKeys::new(JwksSource::File("unused".into()));
+        let jwks = Arc::new(Jwks::default());
+        let ca = |text: &[u8]| Some(Some(digest(text)));
+        keys.publish(1, loaded(&jwks, b"a"));
+
+        // The same CA: kept. An older load under another CA shut out (it
+        // may have read it before a change); under the same, it lands.
+        keys.failed(3, ca(b"a"));
+        assert!(Arc::ptr_eq(&keys.current().unwrap(), &jwks));
+        keys.publish(2, loaded(&Arc::new(Jwks::default()), b"b"));
+        assert!(Arc::ptr_eq(&keys.current().unwrap(), &jwks));
+        let removed = Arc::new(Jwks::default());
+        keys.publish(2, loaded(&removed, b"a"));
+        assert!(Arc::ptr_eq(&keys.current().unwrap(), &removed));
+
+        // Another CA, or none readable: dropped, and older loads under
+        // any other shut out.
+        keys.failed(5, ca(b"b"));
+        assert!(keys.current().is_none());
+        keys.publish(4, loaded(&jwks, b"a"));
+        assert!(keys.current().is_none());
+        keys.failed(7, None);
+        keys.publish(6, loaded(&jwks, b"b"));
+        assert!(keys.current().is_none(), "recorded on an empty cache too");
+
+        // A newer load's keys, published first, judged as they are.
+        keys.publish(8, loaded(&jwks, b"b"));
+        keys.failed(9, ca(b"b"));
+        assert!(keys.current().is_some());
+        // An older failure changes nothing.
+        keys.failed(2, None);
+        assert!(keys.current().is_some());
+        // Nor does one older than the latest failure, which kept the keys.
+        keys.failed(11, ca(b"b"));
+        keys.failed(10, ca(b"a"));
+        assert!(keys.current().is_some());
+    }
 }

@@ -71,7 +71,8 @@ next request (`revoked`, audited); a new connection fails the handshake.
 A CRL past its `nextUpdate` is **still used** (rustls's default): a CRL
 publisher that stalls must not lock every client out. It's warned about at
 load, once when one in force goes stale while serving, and visible as the
-`ferritor.tls.crl.next_update` gauge. Renew the file and send SIGHUP. A
+`ferritor.tls.crl.next_update` gauge. Renew the file: the server picks it
+up within seconds, or at SIGHUP. A
 reloaded CRL with a lower CRL number than the one it replaces is warned
 about (it may un-revoke certificates); removing the setting revokes nothing
 from then on.
@@ -113,7 +114,9 @@ server certificate, reloaded with it, and asks for no client certificate.
 
 ## Server certificate
 
-Reloaded on SIGHUP (see [configuration](/reference/configuration)). One that isn't valid
+Reloaded when its files change, or on SIGHUP (see
+[configuration](/reference/configuration#reloading-without-a-restart)), so a renewal
+in place (cert-manager's, say) needs no restart. One that isn't valid
 now is refused at startup and on reload; the `ferritor.server_certificate.expiry`
 gauge tells when to renew.
 

@@ -147,7 +147,8 @@ of its own.
 One of `content` and `source`, at most 1 MiB.
 
 `[metrics]`, how metrics leave the agent ([below](#metrics)), read at
-startup:
+startup; each key also comes as a flag or a variable, which wins over the
+file ([below](#metrics)):
 
 | Key | Default | |
 |---|---|---|
@@ -362,7 +363,9 @@ once.
   it too if the agent owns it (otherwise a warning: the application must
   still be able to enter it).
 - **`[metrics]` takes a restart**: a change is logged and the rest
-  applied. So do `[exec]`'s `on_change` and `grace_secs` (its variables
+  applied. A key given as a flag or a variable instead ([Metrics](#metrics))
+  wins over the file's, at every reload too, and the file's other keys
+  still apply. So do `[exec]`'s `on_change` and `grace_secs` (its variables
   reload like any template); adding or removing `[exec]` is refused.
 
 Whoever can write the config file chooses what the agent writes where,
@@ -538,7 +541,15 @@ therefore costs one denied read per replica per backoff step.
 ## Metrics
 
 `[metrics]` chooses how the agent's metrics leave it, as the server's do:
-OTLP, Prometheus (plaintext, `127.0.0.1:9465` by default) or none. Its
+OTLP, Prometheus (plaintext, `127.0.0.1:9465` by default) or none. Since
+it's set up once, at startup, each key also comes as a flag of `run`,
+`once` and `exec`, or a variable: `--metrics-exporter`
+(`FERRITOR_AGENT_METRICS_EXPORTER`), `--metrics-listen-addr`
+(`_LISTEN_ADDR`), `--metrics-tls` (`_TLS`). A flag wins over its variable,
+either over the file's key, and the file's over the default, key by key;
+one the file also sets is logged as ignored. In a pod, set them in its spec
+and keep the config file to what reloads: a change to the spec restarts the
+agent anyway. A Windows service takes them on its command line. Its
 instruments (rounds, calls, secrets by state, the last success, the
 certificate's expiry), what to alert on, a `PodMonitor` for sidecars and a
 Grafana dashboard: [monitoring](/operations/monitoring#the-agent).

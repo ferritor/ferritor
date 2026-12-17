@@ -6,6 +6,9 @@
 # (`listen_addr` -> FERRITOR_LISTEN_ADDR, `[tls] cert` -> FERRITOR_TLS__CERT).
 # The [[policy]] entries can only come from this file.
 #
+# "Reloaded on SIGHUP" below: also when this file, or a file it names (the
+# certificate and key, the CRLs, a JWKS file), changes, looked at every 5 s.
+#
 # A misspelled key here refuses to start; a misspelled FERRITOR_ variable is
 # silently ignored. Settings, defaults and modes: https://ferritor.dev/reference/configuration.
 #

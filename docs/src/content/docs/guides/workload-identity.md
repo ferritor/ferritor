@@ -39,7 +39,8 @@ workload                                 ferritor (exchange listener: TLS, no cl
    wrapped by the root key in the keys database, like a KEK. Every server
    picks it up at its next keyring refresh (or SIGHUP).
 
-2. **Trust an issuer** in `ferritor.toml`, and reload (SIGHUP) or restart:
+2. **Trust an issuer** in `ferritor.toml` (reloaded when it changes, or at
+   SIGHUP):
 
    ```toml
    [identity]
@@ -85,13 +86,18 @@ A token is a JWT (compact form, at most 16 KiB). It's accepted when:
   future and not older than `max_token_age_secs`, each with 30 seconds of
   clock skew allowed.
 
-The issuer's keys (a JWKS) come from a file, read at startup and on
-SIGHUP, or from an `https://` URL, fetched at startup, every 10 minutes,
-and once more (at most once a minute) when a token names a key the set
-doesn't have, which is how an issuer's key rotation is picked up. A fetch
-takes at most 5 seconds and 256 KiB; one that fails keeps the keys already
-loaded, and until the first one succeeds that issuer's tokens are refused
-(`UNAVAILABLE`). A file that doesn't load refuses to start (or to reload).
+The issuer's keys (a JWKS) come from a file, read at startup and again
+when it changes (or at SIGHUP), or from an `https://` URL, fetched at
+startup, every 10 minutes, at every reload, and once more (at most once a
+minute) when a token names a key the set doesn't have, which is how an
+issuer's key rotation is picked up. A fetch takes at most 5 seconds and
+256 KiB; one that fails keeps the keys already loaded (a reload's too, while
+the issuer's settings and its `jwks_ca` file's content are the same: an
+issuer whose mappings, audience or anything else changed is fetched afresh),
+and until the first one succeeds that issuer's tokens are refused
+(`UNAVAILABLE`). A fetch never replaces the keys of one that started after it,
+and one that fails after `jwks_ca`'s content changed drops the keys the old
+CA verified. A file that doesn't load refuses to start (or to reload).
 
 For Kubernetes, the cluster's JWKS is at its service account issuer's
 `/openid/v1/jwks` (`kubectl get --raw /openid/v1/jwks > jwks.json`), and

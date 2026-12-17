@@ -71,7 +71,8 @@ hyper.workspace = true
 hyper-util.workspace = true
 webpki-roots.workspace = true
 
-[target.'cfg(target_os = "linux")'.dependencies]
+# Linux, the server's platform; on other Unix only for other crates' tests.
+[target.'cfg(unix)'.dependencies]
 rustix.workspace = true
 
 [target.'cfg(target_env = "musl")'.dependencies]

@@ -20,8 +20,9 @@ use ferritor_core::proto::v1::identity_service_client::IdentityServiceClient;
 use ferritor_core::proto::v1::secrets_service_client::SecretsServiceClient;
 use ferritor_datastore::Datastore;
 use ferritor_keystore::Keystore;
-use ferritor_server::audit::{AuditLog, Gate};
+use ferritor_server::audit::{AuditLog, Gate, PolicyReload};
 use ferritor_server::authz::{Action, Authorizer, Caller, Denied, Target};
+use ferritor_server::config::WatchedFiles;
 use ferritor_server::identity::exchange::Exchange;
 use ferritor_server::identity::mapping::{Mapping, Template};
 use ferritor_server::identity::{
@@ -525,6 +526,75 @@ async fn a_rotation_keeps_the_retired_cas_certificates_until_revoked() {
     env.destroy().await.unwrap();
 }
 
+/// A reload's `[identity]` is prepared (checked, its files' keys loaded)
+/// without changing anything, so a reload can put what it admits in force
+/// with the `[[policy]]`, in one write, or not at all; one whose JWKS file
+/// doesn't load prepares nothing.
+#[tokio::test]
+async fn a_prepared_identity_changes_nothing_until_applied() {
+    let env = Env::start().await.unwrap();
+    let acme = env.deploy("acme").await.unwrap();
+    env.put(&acme).await.unwrap();
+    let mut acme_open = env.secrets(Some(&acme)).unwrap();
+    Env::get(&mut acme_open).await.unwrap();
+    let issued = OffsetDateTime::now_utc().unix_timestamp();
+
+    let mut config = identity(&env.issuing, env.exchange_addr).unwrap();
+    config.issuers[0].not_before = Some(issued + 5);
+    let prepared = env
+        .exchange
+        .prepare(Some(config.clone()), &mut WatchedFiles::default())
+        .unwrap();
+    Env::get(&mut acme_open).await.unwrap();
+    // Its admission goes in with the [[policy]], as a reload does it; the
+    // exchange's part after.
+    env.gate
+        .reload_policy_with(PolicyReload::Skipped("test"), Some(prepared.admitted()));
+    env.exchange.apply(prepared);
+    let refused = Env::get(&mut acme_open).await.unwrap_err();
+    assert_eq!(refused.code(), Code::Unauthenticated, "{refused:?}");
+
+    config.issuers[0].not_before = None;
+    config.issuers[0].jwks = JwksSource::File(env.issuing.jwks.with_extension("missing"));
+    assert!(
+        env.exchange
+            .prepare(Some(config), &mut WatchedFiles::default())
+            .is_err()
+    );
+    let refused = Env::get(&mut acme_open).await.unwrap_err();
+    assert_eq!(refused.code(), Code::Unauthenticated, "{refused:?}");
+    env.destroy().await.unwrap();
+}
+
+/// A token from an issuer whose keys aren't loaded yet (a URL that hasn't
+/// answered) is `UNAVAILABLE`, to try again, not `UNAUTHENTICATED`.
+#[tokio::test]
+async fn an_issuer_without_keys_is_unavailable() {
+    let env = Env::start().await.unwrap();
+    let mut config = identity(&env.issuing, env.exchange_addr).unwrap();
+    // Nothing listens there: no fetch succeeds.
+    config.issuers[0].jwks = JwksSource::Url {
+        url: "https://127.0.0.1:1/jwks".to_owned(),
+        ca: None,
+    };
+    env.exchange.reload(Some(config)).await.unwrap();
+    let token = env
+        .issuing
+        .token(&json!({"repository_owner": "acme"}))
+        .unwrap();
+    let refused = env.exchange(&token).await.unwrap().err().unwrap();
+    assert_eq!(refused.code(), Code::Unavailable, "{refused:?}");
+    // A token no issuer configured has: refused meanwhile all the same,
+    // its issuer's keys being nobody's to fetch.
+    let stranger = env
+        .issuing
+        .token(&json!({"repository_owner": "acme", "iss": "https://elsewhere.example"}))
+        .unwrap();
+    let refused = env.exchange(&stranger).await.unwrap().err().unwrap();
+    assert_eq!(refused.code(), Code::Unauthenticated, "{refused:?}");
+    env.destroy().await.unwrap();
+}
+
 #[tokio::test]
 async fn removing_an_issuer_or_a_cutoff_refuses_what_it_issued() {
     let env = Env::start().await.unwrap();
@@ -885,7 +955,8 @@ fn lasts(workload: &Workload) -> TestResult<i64> {
 
 /// A workload's certificate never outlives its token; a person's (a
 /// `login` issuer's) lives its lifetime, two hours by default, or its own
-/// `lifetime_secs`: an ID token lives minutes.
+/// `lifetime_secs`: an ID token lives minutes. `[identity]`'s own takes a
+/// restart.
 #[tokio::test]
 async fn a_login_issuers_certificate_outlives_the_token() {
     let env = Env::start().await.unwrap();
@@ -918,6 +989,19 @@ async fn a_login_issuers_certificate_outlives_the_token() {
         .unwrap();
     let refused = env.exchange(&expired).await.unwrap().unwrap_err();
     assert_eq!(refused.code(), Code::Unauthenticated, "{refused:?}");
+
+    // `[identity]`'s own lifetime is read at startup only: a workload's
+    // certificate keeps the hour it started with.
+    let mut config = identity(&env.issuing, env.exchange_addr).unwrap();
+    config.lifetime = Duration::from_secs(86_400);
+    env.exchange.reload(Some(config)).await.unwrap();
+    let token = env
+        .issuing
+        .token(&json!({"repository_owner": "acme", "exp": now + 7200}))
+        .unwrap();
+    let workload = env.exchange(&token).await.unwrap().unwrap();
+    let left = lasts(&workload).unwrap();
+    assert!((3500..=3600).contains(&left), "{left}");
     env.destroy().await.unwrap();
 }
 

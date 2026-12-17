@@ -656,7 +656,8 @@ once it's readable, the next retry mounts it.
   on `ferritor_sealed`, `ferritor_kek_vanished` and the rest of
   [monitoring](/operations/monitoring#what-to-alert-on)'s list.
 - **Certificates**: renew the server's (`ferritor.server_certificate.expiry`)
-  and send SIGHUP, or restart and unseal; keep operators' short-lived.
+  in its Secret: the server picks the new files up in place, with no
+  restart and no unseal. Keep operators' short-lived.
 - **The token exchange**: one issuer per cluster, mappings as narrow as
   the workloads, and `require` for the namespaces that may use ferritor at
   all (`require = [{ claim = "kubernetes.io.namespace", one_of =

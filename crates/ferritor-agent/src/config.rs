@@ -11,7 +11,7 @@ use ferritor_client::exchange::TokenSource;
 use ferritor_core::path::SecretPath;
 use serde::Deserialize;
 
-use crate::metrics::{MetricsConfig, RawMetrics};
+use crate::metrics::{MetricsConfig, MetricsOverrides, RawMetrics};
 use crate::template::Template;
 
 /// The default poll interval (`interval_secs`), and its bounds.
@@ -333,11 +333,16 @@ fn invalid(message: impl Into<String>) -> ConfigError {
 
 impl Config {
     pub fn load(path: &Path) -> Result<Self, ConfigError> {
+        Self::load_overridden(path, &MetricsOverrides::default())
+    }
+
+    /// As [`Config::load`], `metrics` over the file's `[metrics]`.
+    pub fn load_overridden(path: &Path, metrics: &MetricsOverrides) -> Result<Self, ConfigError> {
         let text = std::fs::read_to_string(path).map_err(|source| ConfigError::Read {
             path: path.to_owned(),
             source,
         })?;
-        Self::parse(&text)
+        Self::parse_overridden(&text, &read_source, metrics)
     }
 
     /// Parses `text`, reading its templates' `source` files.
@@ -348,7 +353,26 @@ impl Config {
     /// Parses `text`, its templates' `source` files' bytes from `read`
     /// (a reload: the bytes it compared, so what it loads is what it saw).
     pub fn parse_with(text: &str, read: ReadSource<'_>) -> Result<Self, ConfigError> {
-        let raw: RawConfig = toml::from_str(text).map_err(ConfigError::Parse)?;
+        Self::parse_overridden(text, read, &MetricsOverrides::default())
+    }
+
+    /// As [`Config::parse_with`], `metrics` (the command line's or the
+    /// environment's) over the file's `[metrics]`, setting by setting; one
+    /// the file sets too is logged as ignored.
+    pub fn parse_overridden(
+        text: &str,
+        read: ReadSource<'_>,
+        metrics: &MetricsOverrides,
+    ) -> Result<Self, ConfigError> {
+        let mut raw: RawConfig = toml::from_str(text).map_err(ConfigError::Parse)?;
+        let (overridden, ignored) = metrics.over(raw.metrics.take());
+        raw.metrics = overridden;
+        for key in ignored {
+            tracing::info!(
+                key,
+                "set on the command line or in the environment: the config file's value is ignored"
+            );
+        }
         let server = server(&raw)?;
         let interval = match raw.interval_secs {
             None => DEFAULT_INTERVAL,
@@ -1075,6 +1099,45 @@ mod tests {
     const DIR: &str = "dir = 'C:\\s'\nallow_disk = true";
     #[cfg(windows)]
     const RELATIVE_DIR: &str = "dir = 's'\nallow_disk = true";
+
+    #[test]
+    fn the_command_line_wins_over_the_files_metrics_setting_by_setting() {
+        use crate::metrics::Exporter;
+        let file = format!(
+            "{}[metrics]\nexporter = \"prometheus\"\nlisten_addr = \"127.0.0.1:9000\"\n",
+            with_secret("", "path = \"a/b\"")
+        );
+        let flags = MetricsOverrides {
+            listen_addr: Some("0.0.0.0:9465".parse().unwrap()),
+            tls: Some(false),
+            ..MetricsOverrides::default()
+        };
+        let config = Config::parse_overridden(&file, &read_source, &flags).unwrap();
+        // The exporter isn't on the command line: the file's.
+        assert_eq!(
+            config.metrics.exporter,
+            ferritor_metrics::Chosen::Prometheus
+        );
+        assert_eq!(
+            config.metrics.listen_addr,
+            Some("0.0.0.0:9465".parse().unwrap())
+        );
+
+        // With nothing in the file, and checked as the file is.
+        let plain = with_secret("", "path = \"a/b\"");
+        let off = MetricsOverrides {
+            exporter: Some(Exporter::None),
+            ..MetricsOverrides::default()
+        };
+        let config = Config::parse_overridden(&plain, &read_source, &off).unwrap();
+        assert_eq!(config.metrics.exporter, ferritor_metrics::Chosen::Off);
+        let off_loopback = MetricsOverrides {
+            exporter: Some(Exporter::Prometheus),
+            listen_addr: Some("0.0.0.0:9465".parse().unwrap()),
+            ..MetricsOverrides::default()
+        };
+        assert!(Config::parse_overridden(&plain, &read_source, &off_loopback).is_err());
+    }
 
     /// One output with `secret` (a `[[output.secret]]` body) and output
     /// settings `extra`, against a plain server.

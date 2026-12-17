@@ -16,6 +16,7 @@
 //! too is for operators, not applications.
 
 use std::fmt;
+use std::sync::{Arc, PoisonError, RwLock};
 
 use ferritor_core::path::SecretPath;
 use ferritor_core::policy::SecretAction;
@@ -272,9 +273,97 @@ impl Authorizer for AllowAll {
     }
 }
 
+/// The config's access rules as one: the `[[policy]]` and what
+/// `[identity]` admits (its issuers and cutoffs, see
+/// [`crate::identity::trust`]). A reload replaces them in one write, and a
+/// request decides by the one it read first ([`InForceCell::pinned`]), so
+/// its admission and its authorization never see half a reload.
+pub struct InForce {
+    pub authz: Arc<dyn Authorizer>,
+    pub admitted: Arc<crate::identity::trust::Admitted>,
+}
+
+/// Holds the [`InForce`] rules: one per server, shared by its gate and its
+/// workload trust.
+pub struct InForceCell {
+    rules: RwLock<Arc<InForce>>,
+    /// This cell, for a request's pin: never another's, even at a reused
+    /// address.
+    token: Arc<()>,
+}
+
+impl InForceCell {
+    /// `authz`, admitting nothing `[identity]` issued until it's set.
+    pub fn new(authz: Arc<dyn Authorizer>) -> Self {
+        Self {
+            rules: RwLock::new(Arc::new(InForce {
+                authz,
+                admitted: Arc::default(),
+            })),
+            token: Arc::new(()),
+        }
+    }
+
+    /// The rules in force now. The lock is held only to clone the `Arc`.
+    pub fn current(&self) -> Arc<InForce> {
+        Arc::clone(&self.rules.read().unwrap_or_else(PoisonError::into_inner))
+    }
+
+    /// The rules the request this task serves decides by: those in force
+    /// when it first asked, for the rest of it. Outside a request (a watch
+    /// stream's re-checks, background work), the rules in force now.
+    pub fn pinned(&self) -> Arc<InForce> {
+        match crate::ratelimit::current() {
+            Some(request) => request.pinned(&self.token, || self.current()),
+            None => self.current(),
+        }
+    }
+
+    /// Replaces what's given, both in one write.
+    pub fn replace(
+        &self,
+        authz: Option<Arc<dyn Authorizer>>,
+        admitted: Option<Arc<crate::identity::trust::Admitted>>,
+    ) {
+        let mut held = self.rules.write().unwrap_or_else(PoisonError::into_inner);
+        *held = Arc::new(InForce {
+            authz: authz.unwrap_or_else(|| Arc::clone(&held.authz)),
+            admitted: admitted.unwrap_or_else(|| Arc::clone(&held.admitted)),
+        });
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A request decides by the rules it first read, a reload meanwhile
+    /// notwithstanding, both halves alike; outside one, by the newest. A
+    /// request never takes another cell's.
+    #[tokio::test]
+    async fn a_request_decides_by_the_rules_it_first_read() {
+        let first: Arc<dyn Authorizer> = Arc::new(AllowAll);
+        let cell = InForceCell::new(Arc::clone(&first));
+        let admitted = Arc::new(crate::identity::trust::Admitted::default());
+        cell.replace(None, Some(Arc::clone(&admitted)));
+        let next: Arc<dyn Authorizer> = Arc::new(AllowAll);
+        let other = InForceCell::new(Arc::new(AllowAll));
+
+        crate::ratelimit::in_request(tokio_util::sync::CancellationToken::new(), async {
+            assert!(Arc::ptr_eq(&cell.pinned().authz, &first));
+            cell.replace(Some(Arc::clone(&next)), Some(Arc::default()));
+            let pinned = cell.pinned();
+            assert!(Arc::ptr_eq(&pinned.authz, &first));
+            assert!(Arc::ptr_eq(&pinned.admitted, &admitted));
+            assert!(Arc::ptr_eq(&cell.current().authz, &next));
+            assert!(Arc::ptr_eq(&other.pinned().authz, &other.current().authz));
+        })
+        .await;
+
+        let now = cell.pinned();
+        assert!(Arc::ptr_eq(&now.authz, &next));
+        assert!(!Arc::ptr_eq(&now.admitted, &admitted));
+    }
 
     /// Metrics and the audit log must name an action the way policies do.
     #[test]

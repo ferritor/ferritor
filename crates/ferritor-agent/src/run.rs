@@ -18,6 +18,7 @@ use ferritor_core::proto::v1::watch_secrets_response::Event;
 
 use crate::agent::{Agent, Revoked, error_chain};
 use crate::config::Config;
+use crate::metrics::MetricsOverrides;
 
 /// Why `once` didn't finish.
 #[derive(Debug, thiserror::Error)]
@@ -124,6 +125,9 @@ pub struct Reloading {
     /// Someone else asking (the Windows service's `paramchange`), and what
     /// to log for it.
     requests: Option<(Arc<tokio::sync::Notify>, &'static str)>,
+    /// The command line's or the environment's `[metrics]` settings, over
+    /// the file's at every reload as at the first load.
+    metrics: MetricsOverrides,
 }
 
 impl Reloading {
@@ -139,7 +143,16 @@ impl Reloading {
             #[cfg(unix)]
             hangup: None,
             requests: None,
+            metrics: MetricsOverrides::default(),
         }
+    }
+
+    /// Puts `metrics` over the file's `[metrics]` at every reload (as the
+    /// first load did).
+    #[must_use]
+    pub fn with_metrics(mut self, metrics: MetricsOverrides) -> Self {
+        self.metrics = metrics;
+        self
     }
 
     /// Reloads whenever `requests` is notified too (a notification while
@@ -232,8 +245,11 @@ impl Reloading {
         let loaded = match &snapshot.config {
             Some(text) => std::str::from_utf8(text)
                 .map_err(|_| "not UTF-8".to_owned())
-                .and_then(|text| Config::parse_with(text, &read).map_err(|e| error_chain(&e))),
-            None => Config::load(&self.path).map_err(|e| error_chain(&e)),
+                .and_then(|text| {
+                    Config::parse_overridden(text, &read, &self.metrics)
+                        .map_err(|e| error_chain(&e))
+                }),
+            None => Config::load_overridden(&self.path, &self.metrics).map_err(|e| error_chain(&e)),
         };
         self.snapshot = snapshot;
         let applied = match loaded {

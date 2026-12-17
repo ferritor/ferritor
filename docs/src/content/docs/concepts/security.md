@@ -237,7 +237,7 @@ admin groups small, the provider's own sign-in strong (multi-factor),
 and its keys from `jwks_url` over a CA you trust. Its certificates
 outlive the ID token (two hours by default, `lifetime_secs`): a person
 removed at the provider keeps theirs until it expires, unless cut off
-with `[[identity.revoke]]` (SIGHUP), which applies to open connections at
+with `[[identity.revoke]]` (reloaded with the settings), which applies to open connections at
 once and refuses their ID tokens issued before it, so an unexpired one
 can't sign them in again. Each person signs in as themselves
 (`sso/admins/alice`), so the audit log names who did what, as long as the

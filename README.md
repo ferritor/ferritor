@@ -149,7 +149,7 @@ What changed in each release: [CHANGELOG.md](CHANGELOG.md).
 | Topic | |
 |---|---|
 | [CLI](docs/src/content/docs/reference/cli.md) | `ferritor`: installing it, connecting, conventions and exit codes, every command and option |
-| [Configuration](docs/src/content/docs/reference/configuration.md) | dev and secured mode, every setting, reloading on SIGHUP |
+| [Configuration](docs/src/content/docs/reference/configuration.md) | dev and secured mode, every setting, reloading without a restart |
 | [HTTP API](docs/src/content/docs/reference/http-api.md) | the JSON API reference: mTLS authentication with curl, Python, Node and Go examples, every endpoint and error code; [OpenAPI spec](docs/openapi.json) |
 
 **Contributing**

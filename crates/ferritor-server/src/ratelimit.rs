@@ -25,7 +25,7 @@ use std::future::Future;
 use std::hash::Hash;
 use std::num::NonZeroU32;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use ferritor_core::path::SecretPath;
@@ -386,6 +386,8 @@ pub struct Request {
     cancelled: CancellationToken,
     claimed: AtomicBool,
     admission: Mutex<Option<Admission>>,
+    /// The access rules it decides by, with the cell they came from.
+    in_force: OnceLock<(Arc<()>, Arc<crate::authz::InForce>)>,
 }
 
 impl Request {
@@ -398,6 +400,23 @@ impl Request {
     /// a call has its permit watch it: after that, the call runs to its end.
     pub fn cancelled(&self) -> &CancellationToken {
         &self.cancelled
+    }
+
+    /// The rules `cell` held when this request first asked (see
+    /// [`crate::authz::InForceCell::pinned`], the cell's `token`); `now` if
+    /// it hasn't yet. Kept with the cell it came from: a request never
+    /// decides by another server's (tests run several in one process).
+    pub fn pinned(
+        &self,
+        token: &Arc<()>,
+        now: impl Fn() -> Arc<crate::authz::InForce>,
+    ) -> Arc<crate::authz::InForce> {
+        let (pinned_by, rules) = self.in_force.get_or_init(|| (Arc::clone(token), now()));
+        if Arc::ptr_eq(pinned_by, token) {
+            Arc::clone(rules)
+        } else {
+            now()
+        }
     }
 
     /// Keeps `admission` until the request ends.
@@ -447,6 +466,7 @@ pub fn in_request<F: Future>(
             cancelled,
             claimed: AtomicBool::new(false),
             admission: Mutex::new(None),
+            in_force: OnceLock::new(),
         }),
         call,
     );

@@ -1,4 +1,5 @@
 use std::io::IsTerminal;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
@@ -13,12 +14,15 @@ use ferritor_server::audit::{AuditLog, Drain, Gate, PolicyReload};
 use ferritor_server::authz::StoredPolicies;
 use ferritor_server::config::{
     self, CertificatePem, PrometheusListener, ReloadError, ReloadedPolicy, Settings,
+    SettingsLookup, WatchedFiles,
 };
 use ferritor_server::crl::StaleWatch;
 use ferritor_server::destroy::Destroy;
 use ferritor_server::generate::Profiles;
 use ferritor_server::health::Readiness;
+use ferritor_server::identity::Identity;
 use ferritor_server::identity::exchange::{self, Exchange};
+use ferritor_server::identity::trust::Admitted;
 use ferritor_server::metrics::{Chosen, Exporting};
 use ferritor_server::namespaces::Namespaces;
 use ferritor_server::policies::Policies;
@@ -216,15 +220,31 @@ struct Reloaded {
     profiles: Arc<Profiles>,
 }
 
-/// On every SIGHUP, reopens the audit log's file (logrotate), re-reads the
-/// settings and reloads what can change while serving: the `[[policy]]` (swapped into the gate) and, in secured
-/// mode, the server certificate and key (new handshakes present them), so
-/// renewing a short-lived certificate needs no restart, and the CRLs (for
-/// every request from now on, open connections too). Everything else
-/// takes effect on restart. Whatever fails to reload keeps running as it
-/// was, and says so loudly; every attempt is audited, with fingerprints.
-async fn reload_on_hangup(
+/// How often the settings file and the files it names are looked at.
+const SETTINGS_CHECK: Duration = Duration::from_secs(5);
+
+/// What a reload starts from: the files to watch, and which settings file
+/// is in force (`None`: none, the environment alone).
+struct Watching {
+    files: WatchedFiles,
+    settings_file: Option<PathBuf>,
+}
+
+/// On every SIGHUP, and whenever the settings file or a file it names
+/// changes (looked at every `SETTINGS_CHECK`: a ConfigMap's or a Secret's
+/// update lands in the file without a signal), re-reads the settings and
+/// reloads what can change while serving: the `[[policy]]` (swapped into
+/// the gate) and, in secured mode, the server certificate and key (new
+/// handshakes present them), so renewing a short-lived certificate needs
+/// no restart, and the CRLs (for every request from now on, open
+/// connections too). SIGHUP alone also reopens the audit log's file
+/// (logrotate's signal) and refreshes the keyring and the stored policies.
+/// Everything else takes effect on restart. Whatever fails to reload keeps
+/// running as it was, and says so loudly; every attempt is audited, with
+/// fingerprints.
+async fn keep_reloading(
     mut hangup: Signal,
+    watching: Watching,
     tls: Option<ServerTls>,
     seal: Arc<Seal>,
     gate: Arc<Gate>,
@@ -236,25 +256,126 @@ async fn reload_on_hangup(
         schedule,
         profiles,
     } = reloaded;
-    while hangup.recv().await.is_some() {
-        // First, so everything this reload records lands in the new file.
-        gate.reopen_audit_log();
-        // The keyring too: independent of the settings file. In its own
-        // task, so the policy reload (how access is revoked in a hurry)
-        // doesn't wait behind the admin lock or a slow keys database.
-        tokio::spawn({
-            let (seal, gate) = (Arc::clone(&seal), Arc::clone(&gate));
-            async move {
-                keyring::refresh(&seal, &gate, "sighup", None, true)
-                    .await
-                    .ok();
-                refresh_policies(&seal, &gate, "sighup", true).await;
+    let Watching {
+        files: mut watched,
+        settings_file: mut settings_in_use,
+    } = watching;
+    // SIGHUP's own work in a task of its own, so a reload held up by a
+    // file (a stuck network file system) never holds up the next signal's.
+    let hangups = Arc::new(tokio::sync::Notify::new());
+    tokio::spawn({
+        let (seal, gate, hangups) = (Arc::clone(&seal), Arc::clone(&gate), Arc::clone(&hangups));
+        async move {
+            while hangup.recv().await.is_some() {
+                // First, so everything the reload records lands in the new
+                // file.
+                gate.reopen_audit_log();
+                // The keyring too: independent of the settings file. In its
+                // own task, so the policy reload (how access is revoked in a
+                // hurry) doesn't wait behind the admin lock or a slow keys
+                // database.
+                tokio::spawn({
+                    let (seal, gate) = (Arc::clone(&seal), Arc::clone(&gate));
+                    async move {
+                        keyring::refresh(&seal, &gate, "sighup", None, true)
+                            .await
+                            .ok();
+                        refresh_policies(&seal, &gate, "sighup", true).await;
+                    }
+                });
+                // Then the reload: signals while one runs make one more.
+                hangups.notify_one();
             }
-        });
-        let settings = match Settings::load() {
+        }
+    });
+    let mut ticks =
+        tokio::time::interval_at(tokio::time::Instant::now() + SETTINGS_CHECK, SETTINGS_CHECK);
+    ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // The files looked at aside, with what they were looked at against: a
+    // read that hangs never holds up a SIGHUP. One that hangs on files a
+    // reload has replaced since is left to finish (it can't be cancelled)
+    // while the new ones are looked at, never more than one so left.
+    let mut looking: Option<(WatchedFiles, tokio::task::JoinHandle<WatchedFiles>)> = None;
+    // A SIGHUP's look for the settings file that hasn't loaded yet (a
+    // malformed new file, say): the reloads on a change go on looking, so
+    // fixing that file brings it in, until one loads.
+    let mut finding = false;
+    let mut left: Option<tokio::task::JoinHandle<WatchedFiles>> = None;
+    loop {
+        let may_look = match &looking {
+            None => true,
+            Some((against, _)) => {
+                *against != watched && left.as_ref().is_none_or(|task| task.is_finished())
+            }
+        };
+        // The files as they are now, or `None` for a SIGHUP.
+        let looked = tokio::select! {
+            () = hangups.notified() => None,
+            _ = ticks.tick(), if may_look => {
+                if let Some((_, stale)) = looking.take() {
+                    left = Some(stale);
+                }
+                let before = watched.clone();
+                looking = Some((watched.clone(), tokio::task::spawn_blocking(move || before.again())));
+                continue;
+            }
+            looked = async {
+                match &mut looking {
+                    Some((_, task)) => task.await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                let Some((against, _)) = looking.take() else {
+                    continue;
+                };
+                match looked {
+                    // Looked at against what a reload has replaced since:
+                    // the next tick looks again.
+                    Ok(current) if against == watched => Some(current),
+                    Ok(_) => continue,
+                    Err(error) => {
+                        tracing::error!(%error, "looking at the settings files failed");
+                        continue;
+                    }
+                }
+            }
+        };
+        // On SIGHUP, the audit log was reopened before any file is looked at.
+        let current = match looked {
+            Some(current) if current == watched => continue,
+            Some(current) => {
+                tracing::info!("the settings file, or a file it names, changed: reloading");
+                Some(current)
+            }
+            None => None,
+        };
+        // Every file this reload reads, as a digest of the very bytes it
+        // used: one changed while it's read (even changed and changed back)
+        // is a change at the next check.
+        let mut read = WatchedFiles::default();
+        // A reload on a change reads the settings file in force alone:
+        // which it is changes only at SIGHUP (or a restart), so one being
+        // replaced (removed, then written) never hands the server to the
+        // next name, nor another appearing stops its reloads.
+        finding |= current.is_none();
+        let lookup = if finding {
+            SettingsLookup::Find
+        } else {
+            SettingsLookup::InForce(settings_in_use.as_deref())
+        };
+        let loaded = Settings::load_for_reload(lookup, &mut read)
+            .map_err(|e| error_chain(&ReloadError::Load(e)));
+        if loaded.is_ok() {
+            settings_in_use = read.settings_file_used();
+            finding = false;
+        }
+        let settings = match loaded {
             Ok(settings) => settings,
-            Err(e) => {
-                let error = error_chain(&ReloadError::Load(e));
+            Err(error) => {
+                // Waits for the next change, not the next tick; the files it
+                // didn't read as last looked at (looking again here could
+                // hang on one: the check does it, aside).
+                watched = read.or(current.unwrap_or_else(|| watched.clone()));
                 tracing::error!(%error, "NOTHING RELOADED: still running as before");
                 gate.reload_policy(PolicyReload::Failed(error.clone()));
                 if tls.is_some() {
@@ -323,104 +444,284 @@ async fn reload_on_hangup(
                 );
             }
         }
-        match settings.authz_for_reload(tls.is_some()) {
-            Ok(Some(ReloadedPolicy { authz, info })) => {
+        // The [[policy]] and [identity] together or neither: a rule written
+        // for the new issuers (or their mappings) never in force with the
+        // old ones, nor the reverse. [identity] is checked and its files
+        // read first; what's left to apply can't fail. One exception: a
+        // [[policy]] that only takes grants away goes in at once, before
+        // [identity]'s files are read (one may hang, or not load): nothing
+        // it allows needs the new [identity], and a revocation never waits.
+        let policy = match settings.authz_for_reload(tls.is_some()) {
+            Ok(Some(reloaded)) if narrows(&reloaded, &gate) && !in_force(&reloaded, &gate) => {
                 tracing::info!(
-                    rules = info.rules,
-                    fingerprint = info.fingerprint,
-                    "reloaded the [[policy]] (settings other than it, the server certificate \
-                     and the CRLs take effect on restart)"
+                    "the [[policy]] only takes grants away: in force before [identity] is read"
                 );
-                gate.reload_policy(PolicyReload::Reloaded(authz, info));
+                apply_policy(Some(reloaded), None, &gate);
+                Ok(PolicyStep::InForce)
             }
-            Ok(None) => {
-                tracing::info!("SIGHUP in dev mode: no policy to reload");
-                gate.reload_policy(PolicyReload::Skipped("dev mode: no policy"));
-            }
-            Err(e) => {
-                let error = error_chain(&e);
-                tracing::error!(%error, "POLICY NOT RELOADED: still running the previous one");
-                gate.reload_policy(PolicyReload::Failed(error));
-            }
-        }
-        let Some(tls) = &tls else { continue };
-        let reloaded = match settings.certificate() {
-            Ok(Some(CertificatePem { cert, key })) => tls
-                .reload_certificate(&cert, &key)
-                .map_err(|e| error_chain(&e)),
-            Ok(None) => {
-                Err("the settings no longer have [tls]: changing modes needs a restart".to_owned())
-            }
+            Ok(reloaded) => Ok(PolicyStep::Pending(reloaded)),
             Err(e) => Err(error_chain(&e)),
         };
-        match &reloaded {
-            Ok(fingerprint) => {
-                tracing::info!(fingerprint, "reloaded the server certificate");
+        let identity = match &tls {
+            Some(_) => prepare_identity(&settings, exchange.as_deref(), &mut read),
+            None => Ok(IdentityReload::Nothing),
+        };
+        let fetch = match (policy, identity) {
+            (Ok(policy), Ok(IdentityReload::Added)) => {
+                if let PolicyStep::Pending(policy) = policy {
+                    apply_policy_alone(
+                        policy,
+                        "[identity] was added: it takes effect on restart",
+                        &gate,
+                    );
+                }
+                apply_identity(IdentityReload::Added, &gate)
             }
-            Err(error) => {
-                tracing::error!(%error, "CERTIFICATE NOT RELOADED: still presenting the previous one");
+            (Ok(policy), Ok(identity)) => {
+                // What [identity] admits goes in with the [[policy]], in one
+                // write: no request is admitted by one reload and decided
+                // by the other.
+                let admitted = match &identity {
+                    IdentityReload::Prepared(_, prepared) => Some(prepared.0.admitted()),
+                    IdentityReload::Nothing | IdentityReload::Added => None,
+                };
+                match policy {
+                    PolicyStep::Pending(policy) => apply_policy(policy, admitted, &gate),
+                    // Already in force: what [identity] admits goes in with
+                    // it now, in one write all the same.
+                    PolicyStep::InForce => {
+                        if admitted.is_some() {
+                            gate.reload_policy_with(
+                                PolicyReload::Skipped(
+                                    "in force already, before [identity]: it only takes \
+                                     grants away",
+                                ),
+                                admitted,
+                            );
+                        }
+                    }
+                }
+                apply_identity(identity, &gate)
             }
-        }
-        gate.certificate_reloaded(reloaded);
-        let reloaded = match &settings.tls {
-            Some(tls_settings) => tls_settings
-                .crl_pem()
-                .map_err(|e| error_chain(&e))
-                .and_then(|pem| tls.reload_crl(pem.as_deref()).map_err(|e| error_chain(&e))),
-            None => {
-                Err("the settings no longer have [tls]: changing modes needs a restart".to_owned())
+            (Err(error), identity) => {
+                tracing::error!(%error, "POLICY NOT RELOADED: still running the previous one");
+                gate.reload_policy(PolicyReload::Failed(error.clone()));
+                match identity {
+                    Ok(IdentityReload::Prepared(..)) => {
+                        let error = format!(
+                            "not reloaded without the [[policy]], which didn't load: {error}"
+                        );
+                        tracing::error!(%error, "[identity] NOT RELOADED: still running the previous one");
+                        gate.identity_reloaded(Err(error));
+                    }
+                    Err(error) => {
+                        tracing::error!(%error, "[identity] NOT RELOADED: still running the previous one");
+                        gate.identity_reloaded(Err(error));
+                    }
+                    // Nothing to put in force, or added: it takes a restart.
+                    Ok(identity) => {
+                        apply_identity(identity, &gate);
+                    }
+                }
+                false
+            }
+            (Ok(policy), Err(error)) => {
+                tracing::error!(%error, "[identity] NOT RELOADED: still running the previous one");
+                gate.identity_reloaded(Err(error.clone()));
+                if let PolicyStep::Pending(policy) = policy {
+                    apply_policy_alone(policy, &format!("[identity] didn't load: {error}"), &gate);
+                }
+                false
             }
         };
-        match &reloaded {
-            Ok(Some(crls)) => tracing::info!(
-                crls = crls.len(),
-                revoked = crls.iter().map(|crl| crl.revoked).sum::<usize>(),
-                "reloaded the CRLs"
-            ),
-            Ok(None) => tracing::info!("reloaded: no CRL file, no client certificate revoked"),
-            Err(error) => {
-                tracing::error!(%error, "CRL NOT RELOADED: still checking against the previous one");
-            }
+        if let Some(tls) = &tls {
+            reload_tls(&settings, tls, &gate, &mut read);
         }
-        gate.revocation_reloaded(reloaded);
-        reload_identity(&settings, &gate, exchange.as_deref()).await;
+        // In a task of its own: a slow issuer holds up neither this
+        // reload nor the next.
+        if fetch && let Some(exchange) = &exchange {
+            let exchange = Arc::clone(exchange);
+            tokio::spawn(async move { exchange.fetch_keys().await });
+        }
+        watched = read.for_settings(&settings);
     }
 }
 
-/// The `[identity]` part of a SIGHUP: issuers, mappings, cutoffs and their
-/// keys (see `Exchange::reload`). Its listener needs a restart, as does
-/// adding the section to a server started without it.
-async fn reload_identity(settings: &Settings, gate: &Gate, exchange: Option<&Exchange>) {
-    let identity = match settings.identity() {
-        Ok(identity) => identity,
-        Err(error) => {
-            tracing::error!(%error, "[identity] NOT RELOADED: still running the previous one");
-            gate.identity_reloaded(Err(error));
-            return;
+/// The server certificate and key, and the CRLs, read through `files`.
+fn reload_tls(settings: &Settings, tls: &ServerTls, gate: &Gate, files: &mut WatchedFiles) {
+    let reloaded = match settings.certificate(files) {
+        Ok(Some(CertificatePem { cert, key })) => tls
+            .reload_certificate(&cert, &key)
+            .map_err(|e| error_chain(&e)),
+        Ok(None) => {
+            Err("the settings no longer have [tls]: changing modes needs a restart".to_owned())
         }
+        Err(e) => Err(error_chain(&e)),
     };
-    let Some(exchange) = exchange else {
-        if identity.is_some() {
-            tracing::warn!("[identity] was added: it takes effect on restart");
-            gate.identity_reloaded(Ok(Err("[identity] was added: it takes effect on restart")));
+    match &reloaded {
+        Ok(fingerprint) => {
+            tracing::info!(fingerprint, "reloaded the server certificate");
         }
+        Err(error) => {
+            tracing::error!(%error, "CERTIFICATE NOT RELOADED: still presenting the previous one");
+        }
+    }
+    gate.certificate_reloaded(reloaded);
+    let reloaded = match &settings.tls {
+        Some(tls_settings) => tls_settings
+            .crl_pem(files)
+            .map_err(|e| error_chain(&e))
+            .and_then(|pem| tls.reload_crl(pem.as_deref()).map_err(|e| error_chain(&e))),
+        None => Err("the settings no longer have [tls]: changing modes needs a restart".to_owned()),
+    };
+    match &reloaded {
+        Ok(Some(crls)) => tracing::info!(
+            crls = crls.len(),
+            revoked = crls.iter().map(|crl| crl.revoked).sum::<usize>(),
+            "reloaded the CRLs"
+        ),
+        Ok(None) => tracing::info!("reloaded: no CRL file, no client certificate revoked"),
+        Err(error) => {
+            tracing::error!(%error, "CRL NOT RELOADED: still checking against the previous one");
+        }
+    }
+    gate.revocation_reloaded(reloaded);
+}
+
+/// The `[[policy]]` reloaded, put in force, with what `[identity]` now
+/// admits (`None`: as it is).
+fn apply_policy(policy: Option<ReloadedPolicy>, admitted: Option<Arc<Admitted>>, gate: &Gate) {
+    match policy {
+        Some(ReloadedPolicy { authz, info }) => {
+            tracing::info!(
+                rules = info.rules,
+                fingerprint = info.fingerprint,
+                "reloaded the [[policy]]"
+            );
+            gate.reload_policy_with(PolicyReload::Reloaded(authz, info), admitted);
+        }
+        None => {
+            tracing::info!("dev mode: no policy to reload");
+            gate.reload_policy_with(PolicyReload::Skipped("dev mode: no policy"), admitted);
+        }
+    }
+}
+
+/// Where a reload's `[[policy]]` is: to put in force (with `[identity]`,
+/// or alone), or in force already (it only took grants away).
+enum PolicyStep {
+    Pending(Option<ReloadedPolicy>),
+    InForce,
+}
+
+/// Whether `reloaded` only takes grants away from the `[[policy]]` in force
+/// (`Policy::only_narrows`): it allows nothing new whatever `[identity]`
+/// admits.
+fn narrows(reloaded: &ReloadedPolicy, gate: &Gate) -> bool {
+    reloaded.authz.as_policy().is_some_and(|new| {
+        gate.in_force()
+            .current()
+            .authz
+            .as_policy()
+            .is_some_and(|before| new.only_narrows(before))
+    })
+}
+
+/// Whether `reloaded` is the `[[policy]]` in force, by its fingerprint.
+fn in_force(reloaded: &ReloadedPolicy, gate: &Gate) -> bool {
+    gate.in_force()
+        .current()
+        .authz
+        .as_policy()
+        .and_then(|policy| policy.info().ok())
+        .is_some_and(|info| info.fingerprint == reloaded.info.fingerprint)
+}
+
+/// A reloaded `[[policy]]` whose `[identity]` can't go in with it (`why`):
+/// put in force only if it takes grants away from the one in force
+/// (`Policy::only_narrows`), which allows nothing new whatever `[identity]`
+/// admits, so a revocation never waits for a broken `[identity]`; else not
+/// reloaded.
+fn apply_policy_alone(policy: Option<ReloadedPolicy>, why: &str, gate: &Gate) {
+    let Some(reloaded) = &policy else {
+        // Dev mode: no rules to compare.
+        apply_policy(policy, None, gate);
         return;
     };
-    match exchange.reload(identity.clone()).await {
-        Ok(()) => {
+    if narrows(reloaded, gate) {
+        tracing::warn!(
+            why,
+            "the [[policy]] goes in without [identity]: it only takes grants away"
+        );
+        apply_policy(policy, None, gate);
+    } else {
+        let error = format!(
+            "not reloaded without [identity] ({why}): it allows what the [[policy]] in force \
+             doesn't"
+        );
+        tracing::error!(%error, "POLICY NOT RELOADED: still running the previous one");
+        gate.reload_policy(PolicyReload::Failed(error));
+    }
+}
+
+/// What a reload does with `[identity]`, decided before anything is put in
+/// force.
+enum IdentityReload<'a> {
+    /// No section, before or after.
+    Nothing,
+    /// Added to a server started without it: it takes a restart.
+    Added,
+    /// Checked and its files' keys loaded (`None`: the section removed).
+    Prepared(&'a Exchange, Box<(exchange::Prepared, Option<Identity>)>),
+}
+
+/// The `[identity]` part of a reload, up to what can fail: issuers,
+/// mappings, cutoffs and their files' keys (see `Exchange::prepare`). Its
+/// listener needs a restart, as does adding the section to a server
+/// started without it.
+fn prepare_identity<'a>(
+    settings: &Settings,
+    exchange: Option<&'a Exchange>,
+    files: &mut WatchedFiles,
+) -> Result<IdentityReload<'a>, String> {
+    let identity = settings.identity()?;
+    let Some(exchange) = exchange else {
+        return Ok(if identity.is_some() {
+            IdentityReload::Added
+        } else {
+            IdentityReload::Nothing
+        });
+    };
+    let prepared = exchange.prepare(identity.clone(), files)?;
+    Ok(IdentityReload::Prepared(
+        exchange,
+        Box::new((prepared, identity)),
+    ))
+}
+
+/// Puts a prepared `[identity]` in force; whether its URL issuers' keys
+/// are then to be fetched.
+fn apply_identity(identity: IdentityReload<'_>, gate: &Gate) -> bool {
+    match identity {
+        IdentityReload::Nothing => false,
+        IdentityReload::Added => {
+            tracing::warn!("[identity] was added: it takes effect on restart");
+            gate.identity_reloaded(Ok(Err("[identity] was added: it takes effect on restart")));
+            false
+        }
+        IdentityReload::Prepared(exchange, prepared) => {
+            let (prepared, identity) = *prepared;
+            exchange.apply(prepared);
             if identity.is_none() {
                 tracing::warn!(
                     "[identity] was removed: nothing is exchanged, and no certificate it issued \
                      is accepted any more (its listener stays open until restart)"
                 );
             } else {
-                tracing::info!("reloaded [identity] and its issuers' keys");
+                tracing::info!("reloaded [identity]");
             }
             gate.identity_reloaded(Ok(Ok(identity.as_ref())));
-        }
-        Err(error) => {
-            tracing::error!(%error, "[identity] NOT RELOADED: still running the previous one");
-            gate.identity_reloaded(Err(error));
+            true
         }
     }
 }
@@ -456,7 +757,7 @@ async fn warn_when_crls_go_stale(tls: ServerTls) {
                 issuer = stale.issuer,
                 next_update = stale.next_update,
                 "a CRL in force went past its nextUpdate: still used, but it may be missing \
-                 revocations (renew it and send SIGHUP)"
+                 revocations (renew it: the server picks the new file up)"
             );
         }
     }
@@ -704,9 +1005,11 @@ async fn main() -> anyhow::Result<()> {
     let first_signal = watch_signals(Arc::clone(&serving), Arc::clone(&audit_for_signals))?;
     // Installed now: SIGHUP's default action would end the process.
     let hangup = signal(SignalKind::hangup()).context("installing the SIGHUP handler")?;
-    let settings = Settings::load().context("loading settings")?;
+    // Every file a reload reads again, as a digest of the bytes read now.
+    let mut read = WatchedFiles::default();
+    let settings = Settings::load(&mut read).context("loading settings")?;
     let security = settings
-        .security()
+        .security(&mut read)
         .context("setting up TLS and the policy")?;
     // Before anything records (nothing above does): instruments bind to the
     // provider in place when they're created.
@@ -840,10 +1143,11 @@ async fn main() -> anyhow::Result<()> {
     let exchange = match identity {
         Some(identity) => {
             let addr = identity.listen_addr;
-            let exchange = Exchange::new(Arc::clone(&seal), Arc::clone(&gate), identity)
-                .await
-                .map_err(anyhow::Error::msg)
-                .context("loading [identity]")?;
+            let exchange =
+                Exchange::new_watched(Arc::clone(&seal), Arc::clone(&gate), identity, &mut read)
+                    .await
+                    .map_err(anyhow::Error::msg)
+                    .context("loading [identity]")?;
             Some((addr, Arc::new(exchange)))
         }
         None => None,
@@ -858,7 +1162,7 @@ async fn main() -> anyhow::Result<()> {
         root_key_days = policy.root_key_max_age_days,
         warn_days = policy.warn_days,
         classes = ?policy.classes(),
-        "rotation reminders (reloaded on SIGHUP; a reminder, never a refusal)"
+        "rotation reminders (reloaded with the settings; a reminder, never a refusal)"
     );
     let rotation = Arc::new(Rotation::new(policy));
     // The scheduled tasks' intervals, swapped on SIGHUP.
@@ -866,19 +1170,19 @@ async fn main() -> anyhow::Result<()> {
     tracing::info!(
         purge_minutes = intervals.purge_minutes,
         rewrap_minutes = intervals.rewrap_minutes,
-        "scheduled tasks (reloaded on SIGHUP; one schedule shared by every server)"
+        "scheduled tasks (reloaded with the settings; one schedule shared by every server)"
     );
     let schedule = Arc::new(Schedule::new(intervals));
     // The generate profiles, swapped on SIGHUP.
     let loaded = settings.generate_profiles().map_err(anyhow::Error::msg)?;
     tracing::info!(
         profiles = ?loaded.keys().collect::<Vec<_>>(),
-        "generate profiles (reloaded on SIGHUP)"
+        "generate profiles (reloaded with the settings)"
     );
     let profiles = Arc::new(Profiles::new(loaded));
     tracing::info!(
         server_max_in_flight = limits.server_max_in_flight.get(),
-        "rate limits in force (reloaded on SIGHUP; the server-wide cap at restart)"
+        "rate limits in force (reloaded with the settings; the server-wide cap at restart)"
     );
     gate.use_limits(limits, database_timeout);
     tokio::spawn(end_quiet_limits(Arc::clone(&gate)));
@@ -890,7 +1194,7 @@ async fn main() -> anyhow::Result<()> {
             Some(crls) => tracing::info!(
                 crls = crls.len(),
                 revoked = crls.iter().map(|crl| crl.revoked).sum::<usize>(),
-                "client certificates checked against CRLs (reloaded on SIGHUP)"
+                "client certificates checked against CRLs (reloaded when their files change)"
             ),
             None => tracing::info!(
                 "no [tls] crl: client certificates can't be revoked, only expire (keep them short-lived)"
@@ -968,8 +1272,13 @@ async fn main() -> anyhow::Result<()> {
         }
         _ => None,
     };
-    tokio::spawn(reload_on_hangup(
+    let settings_file = read.settings_file_used();
+    tokio::spawn(keep_reloading(
         hangup,
+        Watching {
+            settings_file,
+            files: read.for_settings(&settings),
+        },
         security.tls.clone(),
         Arc::clone(&seal),
         Arc::clone(&gate),
