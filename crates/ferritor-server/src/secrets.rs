@@ -1028,6 +1028,8 @@ impl Secrets {
             && let Some(max) = self.quotas.max_paths(&path.namespace())
         {
             let claimed = pending.claim_slot(max).await?;
+            // After the quota lock's wait, a seal wins over the limit.
+            self.unsealed_since(epoch)?;
             Self::within_quota(path, max, claimed)?;
         }
         // The version is bound into both ciphertexts, so it's fixed first.
@@ -1136,8 +1138,9 @@ impl Secrets {
             && let Some(max) = self.quotas.max_paths(&path.namespace())
         {
             let claimed = pending.claim_slot(max).await?;
-            Self::within_quota(path, max, claimed)?;
+            // After the quota lock's wait, a seal wins over the limit.
             self.unsealed_since(epoch)?;
+            Self::within_quota(path, max, claimed)?;
         }
         pending.commit().await.map_err(Failure::at_commit)?;
         Ok(restored)

@@ -627,6 +627,7 @@ impl Settings {
             .generate_profiles()
             .map_err(config::ConfigError::Message)?;
         settings.metrics().map_err(config::ConfigError::Message)?;
+        settings.quotas().map_err(config::ConfigError::Message)?;
         if let Some(otlp) = &settings.audit_otlp {
             audit_otlp_endpoint(otlp).map_err(config::ConfigError::Message)?;
         }
@@ -2700,7 +2701,8 @@ mod tests {
 
     /// A misspelled key inside `[quota]` or `[[quota.namespace]]` refuses
     /// to load, as one at the top: dropped, it would leave the namespace
-    /// without a limit. The environment sets it too.
+    /// without a limit; so does a bad name or limit. The environment sets
+    /// it too.
     #[test]
     fn a_misspelled_quota_setting_refuses_to_load() {
         let base = "keys_database_url = \"postgres://k\"\ndata_database_url = \"postgres://d\"\n";
@@ -2719,13 +2721,22 @@ mod tests {
         let namespace = |name| ferritor_core::path::Namespace::parse(name).unwrap();
         assert_eq!(limits.max_paths(&namespace("app")), None);
         assert_eq!(limits.max_paths(&namespace("b")), Some(5));
+        // A bad name or limit refuses at load, before any database is
+        // reached, never later at startup.
         let error = from_toml(&format!(
             "{base}[[quota.namespace]]\nname = \"a/b\"\nmax_paths = 1\n"
         ))
-        .unwrap()
-        .quotas()
         .unwrap_err();
         assert!(error.contains("a/b"), "{error}");
+        let error =
+            from_toml(&format!("{base}[quota]\nmax_paths_per_namespace = 50001\n")).unwrap_err();
+        assert!(error.contains("at most 50000"), "{error}");
+        let error = from_toml(&format!(
+            "{base}[[quota.namespace]]\nname = \"app\"\nmax_paths = 1\n\
+             [[quota.namespace]]\nname = \"app\"\nmax_paths = 2\n"
+        ))
+        .unwrap_err();
+        assert!(error.contains("twice"), "{error}");
 
         let from_env = from_env(&[
             ("FERRITOR_KEYS_DATABASE_URL", "postgres://k"),
