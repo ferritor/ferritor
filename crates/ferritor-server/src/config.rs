@@ -14,8 +14,8 @@
 //! start.
 //!
 //! Misspelled settings: an unknown top-level key in `ferritor.toml` refuses to
-//! start ([`KNOWN_KEYS`]), as do unknown keys inside `[tls]` and
-//! `[[policy]]`. Environment variables get no such check: the CLI's
+//! start ([`KNOWN_KEYS`]), as do unknown keys inside `[tls]`,
+//! `[[policy]]` and `[quota]`. Environment variables get no such check: the CLI's
 //! `FERRITOR_ADDR`, `FERRITOR_CA`, `FERRITOR_CERT` and `FERRITOR_KEY` share the prefix
 //! and may well be set in the same shell or `.env`, so a misspelled
 //! `FERRITOR_…` variable is silently ignored.
@@ -179,6 +179,9 @@ pub struct Settings {
     /// Rate limits (see [`RateLimitSettings`]); absent, the defaults.
     #[serde(default)]
     pub rate_limit: RateLimitSettings,
+    /// Quotas per namespace (see `quota`); absent, none. Reloaded.
+    #[serde(default)]
+    pub quota: crate::quota::QuotaSettings,
     /// Workload identity (see [`IdentitySettings`]); absent, off.
     pub identity: Option<IdentitySettings>,
     /// How the root key is opened at start ([`SealSettings`]); absent, the
@@ -750,6 +753,11 @@ impl Settings {
         crate::schedule::Intervals::new(self.purge_interval_minutes, self.rewrap_interval_minutes)
     }
 
+    /// The path limits per namespace, checked (see [`crate::quota`]).
+    pub fn quotas(&self) -> Result<crate::quota::PathLimits, String> {
+        crate::quota::PathLimits::new(&self.quota)
+    }
+
     /// The generated secrets' profiles, checked, `default` included (see
     /// [`crate::generate`]).
     pub fn generate_profiles(
@@ -1297,6 +1305,7 @@ pub const KNOWN_KEYS: &[&str] = &[
     "tls",
     "policy",
     "rate_limit",
+    "quota",
     "identity",
     "seal",
     "metrics",
@@ -2689,6 +2698,47 @@ mod tests {
         assert!(error.contains("no [[policy]]"), "{error}");
     }
 
+    /// A misspelled key inside `[quota]` or `[[quota.namespace]]` refuses
+    /// to load, as one at the top: dropped, it would leave the namespace
+    /// without a limit. The environment sets it too.
+    #[test]
+    fn a_misspelled_quota_setting_refuses_to_load() {
+        let base = "keys_database_url = \"postgres://k\"\ndata_database_url = \"postgres://d\"\n";
+        let error = from_toml(&format!("{base}[quota]\nmax_path = 100\n")).unwrap_err();
+        assert!(error.contains("max_path"), "{error}");
+        let error = from_toml(&format!(
+            "{base}[[quota.namespace]]\nname = \"app\"\nmax_path = 100\n"
+        ))
+        .unwrap_err();
+        assert!(error.contains("max_path"), "{error}");
+        let loaded = from_toml(&format!(
+            "{base}[quota]\nmax_paths_per_namespace = 5\n[[quota.namespace]]\nname = \"app\"\nmax_paths = 0\n"
+        ))
+        .unwrap();
+        let limits = loaded.quotas().unwrap();
+        let namespace = |name| ferritor_core::path::Namespace::parse(name).unwrap();
+        assert_eq!(limits.max_paths(&namespace("app")), None);
+        assert_eq!(limits.max_paths(&namespace("b")), Some(5));
+        let error = from_toml(&format!(
+            "{base}[[quota.namespace]]\nname = \"a/b\"\nmax_paths = 1\n"
+        ))
+        .unwrap()
+        .quotas()
+        .unwrap_err();
+        assert!(error.contains("a/b"), "{error}");
+
+        let from_env = from_env(&[
+            ("FERRITOR_KEYS_DATABASE_URL", "postgres://k"),
+            ("FERRITOR_DATA_DATABASE_URL", "postgres://d"),
+            ("FERRITOR_QUOTA__MAX_PATHS_PER_NAMESPACE", "7"),
+        ])
+        .unwrap();
+        assert_eq!(
+            from_env.quotas().unwrap().max_paths(&namespace("app")),
+            Some(7)
+        );
+    }
+
     #[test]
     fn a_misspelled_setting_refuses_to_start() {
         let typo = parse("listen_adress = \"0.0.0.0:7070\"").unwrap_err();
@@ -2820,6 +2870,7 @@ mod tests {
                 "generate_profile",
                 "rotation_class",
                 "rate_limit",
+                "quota",
                 "identity",
                 "seal",
                 "metrics",
@@ -2839,6 +2890,15 @@ mod tests {
         assert!(secured.audit_otlp.is_some());
         assert!(EXAMPLE.contains("#[audit_syslog]"));
         assert!(secured.audit_syslog.is_some());
+        assert!(EXAMPLE.contains("#[quota]") && EXAMPLE.contains("max_paths_per_namespace = "));
+        let quotas = secured.quotas().unwrap();
+        let namespace = |name| ferritor_core::path::Namespace::parse(name).unwrap();
+        assert_eq!(quotas.max_paths(&namespace("billing")), Some(10_000));
+        assert_eq!(quotas.max_paths(&namespace("other")), None);
+        assert_eq!(
+            defaults.quotas().unwrap(),
+            crate::quota::PathLimits::default()
+        );
         assert!(EXAMPLE.contains("#[seal.awskms]") && EXAMPLE.contains("#[seal.gcpkms]"));
         // An array of tables, commented out as a whole.
         assert!(EXAMPLE.contains("#[[generate_profile]]"));
@@ -2872,6 +2932,8 @@ mod tests {
              {TLS}\n{POLICY}\n\
              [rate_limit]\nserver_max_in_flight = 40\nmax_in_flight = 8\nrequests_per_second = 50\nburst = 60\n\
              [[rate_limit.identity]]\nidentity = \"apps/a\"\nmax_in_flight = 4\nrequests_per_second = 5\nburst = 6\n\
+             [quota]\nmax_paths_per_namespace = 100\n\
+             [[quota.namespace]]\nname = \"app\"\nmax_paths = 10\n\
              {IDENTITY}\n\
              [seal]\nprovider = \"shamir\"\n\
              [metrics]\nexporter = \"prometheus\"\nlisten_addr = \"0.0.0.0:9464\"\ntls = true\nclient_ca = \"ca.pem\"\n\
@@ -2888,7 +2950,8 @@ mod tests {
         assert_eq!(parse("").unwrap().policy_refresh_secs, 5);
         assert_eq!(all.shutdown_delay_secs, 5);
         assert_eq!(parse("").unwrap().shutdown_delay_secs, 0);
-        assert_eq!(KNOWN_KEYS.len(), 33);
+        assert_eq!(KNOWN_KEYS.len(), 34);
+        assert_eq!(all.quota.namespace.len(), 1);
         assert!(all.audit_syslog.is_some());
         assert_eq!(all.schedule(), crate::schedule::Intervals::new(720, 30));
         let profiles = all.generate_profiles().unwrap();

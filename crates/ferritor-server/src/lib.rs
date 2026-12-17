@@ -28,6 +28,7 @@ pub mod policy_store;
 /// The Prometheus text format and its reader, shared with the agent.
 pub use ferritor_metrics::prometheus;
 pub mod purge;
+pub mod quota;
 pub mod ratelimit;
 pub mod rewrap;
 pub mod root_ledger;

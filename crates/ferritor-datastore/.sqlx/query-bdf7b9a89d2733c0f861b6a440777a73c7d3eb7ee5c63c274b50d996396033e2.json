@@ -1,0 +1,26 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT\n               (SELECT count(*) FROM (\n                    SELECT 1 FROM paths\n                    WHERE path >= $2 AND path < $3 AND current_version IS NOT NULL\n                    LIMIT $4\n                ) below)\n             + (SELECT count(*) FROM paths WHERE path = $1 AND current_version IS NOT NULL)\n             AS \"live!\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "live!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "bdf7b9a89d2733c0f861b6a440777a73c7d3eb7ee5c63c274b50d996396033e2"
+}

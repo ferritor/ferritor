@@ -240,6 +240,32 @@ old ones (one probe each, as a listing makes), so a page may take longer
 than an unfiltered one. Server-wide counts, without names, are the
 [rotation gauges](/operations/monitoring#the-server).
 
+## Quotas
+
+A namespace may hold at most so many live paths, if its operator set a
+limit ([`[quota]`](/reference/configuration#quotas)): a path counts while
+it has a version not deleted. A put or generate to a new path (or to one
+with nothing live left), or a restore into a path with nothing live, is
+refused at the limit with `QUOTA_EXCEEDED` (HTTP 409 `quota_exceeded`; the
+`ErrorInfo` metadata `limit: paths` and `max`), and stores nothing. A
+write to a path already live goes on, even over a limit lowered since, so
+rotating a secret never fails for the quota. Delete paths the namespace no
+longer needs (each delete of a path's last live version frees a slot), or
+ask its operator to raise the limit.
+
+The limit holds under concurrent writes: those making new paths live in
+one namespace take turns, each counting the namespace's paths after the
+last one's commit. Two things follow:
+
+- **A bulk import** into a namespace with a limit stores its new paths one
+  at a time, each waiting for the ones before it (their encryption and
+  commit). A write that waits longer than `lock_timeout_ms` is refused as
+  `BUSY` ("too many new paths at once in namespace …"): retry it, import
+  with fewer writers at once, or import before setting the limit.
+- **A refusal right at the limit can be momentary:** a delete still
+  committing counts as live until it has, so a write racing it may be
+  refused and then pass when retried. The count never errs the other way.
+
 ## The CLI
 
 ```sh

@@ -114,6 +114,7 @@ async fn prometheus_scrapes_every_documented_metric_and_no_path() {
     recorded.rewrapped(1);
     recorded.handshake_failure("metrics", "failed");
     recorded.rate_limited("rate");
+    recorded.quota_refused("paths");
     recorded.rate_limit_waited(Duration::from_millis(3));
     recorded.exchange("k8s", "issued");
     recorded.watch_resync("lagged");
@@ -136,7 +137,7 @@ async fn prometheus_scrapes_every_documented_metric_and_no_path() {
     // Exactly the documented families, under their Prometheus names.
     let documented = documented_families().unwrap();
     assert_eq!(families(&unsealed), documented);
-    assert_eq!(documented.len(), 40);
+    assert_eq!(documented.len(), 41);
     let line = |body: &str, prefix: &str| {
         body.lines()
             .find(|l| l.starts_with(prefix))

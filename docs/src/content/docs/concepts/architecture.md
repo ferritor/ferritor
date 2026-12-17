@@ -149,7 +149,7 @@ attaches a `google.rpc.ErrorInfo` with domain `ferritor` and a reason from
 | `SEALED` | the server is sealed: unseal it, then retry |
 | `UNAUDITED` | the decision couldn't be written to the audit log; nothing was done |
 | `RATE_LIMITED` | refused by one of the caller's rate limits, named in the `ErrorInfo` metadata `limit` (`rate`, `in_flight`, `denied`), with a `RetryInfo`: nothing was done, retry then. HTTP 429 `rate_limited` with `Retry-After` |
-| `BUSY` | too many concurrent writes to one path, or a KEK floor raise waited too long: retry as is |
+| `BUSY` | too many concurrent writes to one path, new paths at once in a namespace with a quota, or a KEK floor raise waited too long: retry as is |
 | `VERSION_MISMATCH` | a check-and-set found another latest version: read again, then decide |
 | `UNKNOWN_KEK` | the secret's KEK isn't loaded even after a refresh (a rekey elsewhere?) |
 | `LIVE_VERSION` | a restore without a version while one is live |
@@ -165,6 +165,7 @@ attaches a `google.rpc.ErrorInfo` with domain `ferritor` and a reason from
 | `WATCH_FULL` | a watch stream refused: the identity has as many open as it may (`max_watch_streams`; `ErrorInfo` metadata `limit: identity`), or the server serves as many as it can (4,096, `limit: server`). Not a rate limit: no retry time. Close a stream, watch through another server, or poll meanwhile |
 | `UNKNOWN_PROFILE` | a generate refused: the server reached has no `[[generate_profile]]` of that name (profiles are each server's config, `default` built in); `ErrorInfo` metadata `profile`. Keep the profiles alike on every server |
 | `UNKNOWN_ROTATION_CLASS` | a write (put, generate, label change) refused: its `ferritor.rotation` names a rotation class the server reached doesn't have (`[rotation_class]`, each server's config); `ErrorInfo` metadata `class`. Nothing was written. HTTP 409 `unknown_rotation_class` |
+| `QUOTA_EXCEEDED` | a write (put, generate, restore) refused: it would make one more path live in a namespace at its limit (`[quota]`, each server's config); `ErrorInfo` metadata `limit` (`paths`) and `max`. Nothing was stored; writes to paths already live go on. HTTP 409 `quota_exceeded` |
 | `POLICY_UNVERIFIED` | the stored policies don't verify (changed in the keys database, rolled back, their key cleared): a request only they would allow, a policy put or delete, or a rekey is refused; re-apply them with `ferritor policy apply --prune`. HTTP 503 `policy_unverified` |
 
 Programs match on the reason, never the message. The JSON API's error

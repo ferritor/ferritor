@@ -2519,3 +2519,281 @@ async fn concurrent_version_deletes_leave_nothing_current() {
     }
     db.destroy().await.unwrap();
 }
+
+/// Puts `path` if it's within `max` live paths of its namespace (a slot
+/// claimed only for a put that makes the path live, as `Secrets` does):
+/// whether it was stored.
+async fn put_within(store: &Datastore, path: &str, max: u32) -> TestResult<bool> {
+    let mut pending = store.begin_put(&p(path)?).await?;
+    if pending.latest().is_none() && !pending.claim_slot(max).await? {
+        return Ok(false);
+    }
+    pending.insert(b"ct", b"dek", 1).await?.commit().await?;
+    Ok(true)
+}
+
+/// Restores like [`restore`], claiming a slot when it makes the path live:
+/// whether it was restored.
+async fn restore_within(
+    store: &Datastore,
+    path: &str,
+    version: Option<u32>,
+    max: u32,
+) -> TestResult<bool> {
+    let mut pending = store.begin_restore(&p(path)?, version).await?;
+    if pending.restored().is_none() {
+        return Ok(false);
+    }
+    if pending.makes_live() && !pending.claim_slot(max).await? {
+        return Ok(false);
+    }
+    pending.commit().await?;
+    Ok(true)
+}
+
+async fn live_paths(db: &TestDb, below: &str) -> TestResult<i64> {
+    Ok(sqlx::query_scalar(
+        "SELECT count(*) FROM paths WHERE current_version IS NOT NULL AND path LIKE $1",
+    )
+    .bind(format!("{below}/%"))
+    .fetch_one(db.db.pool())
+    .await?)
+}
+
+/// Concurrent first puts to twice as many new paths as the limit: exactly
+/// the limit stored, the rest refused, never more (the count runs under the
+/// namespace's quota lock, after each put's own `paths` row).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_first_puts_never_pass_the_namespaces_limit() {
+    let db = TestDb::new().await.unwrap();
+    db.put("app/seed").await.unwrap();
+    let puts: Vec<_> = (0..10)
+        .map(|i| {
+            let store = db.store.clone();
+            tokio::spawn(async move {
+                put_within(&store, &format!("app/new-{i}"), 5)
+                    .await
+                    .map_err(|e| e.to_string())
+            })
+        })
+        .collect();
+    let mut stored = 0;
+    for put in puts {
+        if put.await.unwrap().unwrap() {
+            stored += 1;
+        }
+    }
+    assert_eq!(stored, 4, "the seed holds one of the five");
+    assert_eq!(live_paths(&db, "app").await.unwrap(), 5);
+    // A path already live needs no slot: the next version goes in.
+    assert!(put_within(&db.store, "app/seed", 5).await.unwrap());
+    // Another namespace has its own count.
+    assert!(put_within(&db.store, "other/a", 5).await.unwrap());
+    db.destroy().await.unwrap();
+}
+
+/// A path named as the namespace itself counts in it; another namespace
+/// whose name starts the same (`app-x`, `app.y`, sorting between `app` and
+/// `app/`) doesn't.
+#[tokio::test]
+async fn the_count_is_the_namespaces_own_paths_alone() {
+    let db = TestDb::new().await.unwrap();
+    for path in ["app-x/a", "app.y/b", "app-x/c"] {
+        db.put(path).await.unwrap();
+    }
+    assert!(put_within(&db.store, "app", 2).await.unwrap());
+    assert!(put_within(&db.store, "app/a", 2).await.unwrap());
+    assert!(!put_within(&db.store, "app/b", 2).await.unwrap());
+    db.destroy().await.unwrap();
+}
+
+/// A restore that makes its path live takes a slot, by either way of
+/// restoring (the newest deleted version, or one named); one into a path
+/// still live doesn't; a delete frees one.
+#[tokio::test]
+async fn a_restore_making_a_path_live_takes_a_slot_either_way() {
+    let db = TestDb::new().await.unwrap();
+    db.put("app/a").await.unwrap();
+    db.delete("app/a").await.unwrap();
+    db.put("app/b").await.unwrap();
+
+    let pending = db
+        .store
+        .begin_restore(&p("app/a").unwrap(), None)
+        .await
+        .unwrap();
+    assert!(pending.makes_live());
+    drop(pending);
+    let pending = db
+        .store
+        .begin_restore(&p("app/a").unwrap(), Some(1))
+        .await
+        .unwrap();
+    assert!(
+        pending.makes_live(),
+        "a named version into a path with none live"
+    );
+    drop(pending);
+    assert!(!restore_within(&db.store, "app/a", None, 1).await.unwrap());
+    assert!(
+        !restore_within(&db.store, "app/a", Some(1), 1)
+            .await
+            .unwrap()
+    );
+
+    // A named older version beside a live one: no slot.
+    db.put("app/b").await.unwrap();
+    let pending = db
+        .store
+        .begin_delete_version(&p("app/b").unwrap(), 1)
+        .await
+        .unwrap();
+    pending.commit().await.unwrap();
+    let pending = db
+        .store
+        .begin_restore(&p("app/b").unwrap(), Some(1))
+        .await
+        .unwrap();
+    assert!(!pending.makes_live());
+    drop(pending);
+    assert!(
+        restore_within(&db.store, "app/b", Some(1), 1)
+            .await
+            .unwrap()
+    );
+
+    // Nothing to restore: no slot asked for.
+    let pending = db
+        .store
+        .begin_restore(&p("app/none").unwrap(), Some(1))
+        .await
+        .unwrap();
+    assert!(!pending.makes_live());
+    drop(pending);
+
+    db.delete("app/b").await.unwrap();
+    assert!(
+        restore_within(&db.store, "app/a", Some(1), 1)
+            .await
+            .unwrap()
+    );
+    db.destroy().await.unwrap();
+}
+
+/// A restore and a put making paths live race for the namespace's last
+/// slot: exactly one wins, whichever claims first, the other's count
+/// taken after its commit.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restore_and_a_put_race_for_the_last_slot() {
+    let db = TestDb::new().await.unwrap();
+    db.put("app/a").await.unwrap();
+    db.delete("app/a").await.unwrap();
+
+    let mut restoring = db
+        .store
+        .begin_restore(&p("app/a").unwrap(), None)
+        .await
+        .unwrap();
+    assert!(restoring.claim_slot(1).await.unwrap());
+    let put = tokio::spawn({
+        let store = db.store.clone();
+        async move {
+            put_within(&store, "app/b", 1)
+                .await
+                .map_err(|e| e.to_string())
+        }
+    });
+    db.db.wait_for_lock_waiters(1).await.unwrap();
+    restoring.commit().await.unwrap();
+    assert!(
+        !put.await.unwrap().unwrap(),
+        "the restore took the last slot"
+    );
+
+    // And at once: one of the two.
+    db.delete("app/a").await.unwrap();
+    let restore = tokio::spawn({
+        let store = db.store.clone();
+        async move {
+            restore_within(&store, "app/a", None, 1)
+                .await
+                .map_err(|e| e.to_string())
+        }
+    });
+    let put = tokio::spawn({
+        let store = db.store.clone();
+        async move {
+            put_within(&store, "app/c", 1)
+                .await
+                .map_err(|e| e.to_string())
+        }
+    });
+    let won = [restore.await.unwrap().unwrap(), put.await.unwrap().unwrap()];
+    assert_eq!(won.iter().filter(|won| **won).count(), 1, "{won:?}");
+    assert_eq!(live_paths(&db, "app").await.unwrap(), 1);
+    db.destroy().await.unwrap();
+}
+
+/// A put holding the quota lock and the floor lock (shared, from its
+/// insert), a floor raise waiting for it, and another new path waiting for
+/// the quota lock: all three finish, none deadlocks (the quota lock is
+/// taken before the floor's, and a raise never takes it).
+#[tokio::test(flavor = "multi_thread")]
+async fn claims_and_a_kek_floor_raise_never_deadlock() {
+    let db = TestDb::new().await.unwrap();
+    db.put("app/seed").await.unwrap();
+    let mut first = db.store.begin_put(&p("app/a").unwrap()).await.unwrap();
+    assert!(first.claim_slot(10).await.unwrap());
+    let first = first.insert(b"a", b"dek", 2).await.unwrap();
+
+    let raise = tokio::spawn({
+        let store = db.store.clone();
+        async move {
+            store
+                .raise_kek_floor(&ns("app")?, 2)
+                .await
+                .map_err(TestError::from)
+        }
+    });
+    db.db.wait_for_lock_waiters(1).await.unwrap();
+    let second = tokio::spawn({
+        let store = db.store.clone();
+        async move {
+            let mut pending = store.begin_put(&p("app/b")?).await?;
+            assert!(pending.claim_slot(10).await?);
+            pending.insert(b"b", b"dek", 2).await?.commit().await?;
+            Ok::<_, TestError>(())
+        }
+    });
+    db.db.wait_for_lock_waiters(2).await.unwrap();
+    first.commit().await.unwrap();
+    let finished = tokio::time::timeout(Duration::from_secs(20), async {
+        raise.await.unwrap().unwrap();
+        second.await.unwrap().unwrap();
+    })
+    .await;
+    assert!(finished.is_ok(), "deadlocked");
+    assert_eq!(live_paths(&db, "app").await.unwrap(), 3);
+    db.destroy().await.unwrap();
+}
+
+/// A claim waiting too long for the quota lock is `QuotaBusy`, naming the
+/// namespace: not `Busy`, which is a writer on the same path.
+#[tokio::test]
+async fn a_claim_waiting_too_long_for_the_quota_lock_is_quota_busy() {
+    let db = TestDb::new().await.unwrap();
+    let mut holder = db.store.begin_put(&p("app/a").unwrap()).await.unwrap();
+    assert!(holder.claim_slot(10).await.unwrap());
+
+    let impatient = db
+        .store
+        .clone()
+        .with_lock_timeout(Duration::from_millis(100));
+    let mut waiting = impatient.begin_put(&p("app/b").unwrap()).await.unwrap();
+    assert!(matches!(
+        waiting.claim_slot(10).await,
+        Err(DatastoreError::QuotaBusy(namespace)) if namespace.as_str() == "app"
+    ));
+    drop((holder, waiting));
+    db.destroy().await.unwrap();
+}

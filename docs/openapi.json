@@ -1248,6 +1248,7 @@
           "no_namespace",
           "unknown_profile",
           "unknown_rotation_class",
+          "quota_exceeded",
           "busy",
           "aborted",
           "misdirected_request",

@@ -30,6 +30,7 @@
 //! | `ferritor.deks.rewrapped` | counter | |
 //! | `ferritor.tls.handshake.failures` | counter | `listener` (api, exchange, metrics), `reason` (failed, timed_out) |
 //! | `ferritor.rate_limit.refused` | counter | `limit` (rate, in_flight, denied, unauthenticated; server: no slot under the server-wide cap in time) |
+//! | `ferritor.quota.refused` | counter | `limit` (paths: a write that would make one more path live in a namespace at its limit) |
 //! | `ferritor.identity.exchanges` | counter | `issuer` (a configured issuer's name, or unknown), `result` (issued, refused, unavailable, rate_limited) |
 //! | `ferritor.rate_limit.waited` | histogram (s) | (the wait for a slot under the server-wide cap) |
 //! | `ferritor.reloads` | counter | `kind` (policy, certificate, crl, keyring), `result` (succeeded, failed, skipped; keyring: changed, unchanged, failed) |
@@ -112,6 +113,7 @@ pub struct Metrics {
     handshake_failures: Counter<u64>,
     reloads: Counter<u64>,
     rate_limited: Counter<u64>,
+    quota_refused: Counter<u64>,
     rate_limit_waited: Histogram<f64>,
     exchanges: Counter<u64>,
     watch_resyncs: Counter<u64>,
@@ -186,6 +188,12 @@ impl Metrics {
                 .u64_counter("ferritor.rate_limit.refused")
                 .with_description("Requests refused by a rate limit, by limit (never the caller)")
                 .build(),
+            quota_refused: meter
+                .u64_counter("ferritor.quota.refused")
+                .with_description(
+                    "Writes refused by a namespace's quota, by limit (never the namespace)",
+                )
+                .build(),
             exchanges: meter
                 .u64_counter("ferritor.identity.exchanges")
                 .with_description(
@@ -233,6 +241,11 @@ impl Metrics {
     /// under the server-wide cap in time).
     pub fn rate_limited(&self, limit: &'static str) {
         self.rate_limited.add(1, &[KeyValue::new("limit", limit)]);
+    }
+
+    /// A write refused by a namespace's quota: `limit` is which (`paths`).
+    pub fn quota_refused(&self, limit: &'static str) {
+        self.quota_refused.add(1, &[KeyValue::new("limit", limit)]);
     }
 
     /// `issuer`: a configured issuer's name, or `unknown`; `result`:
