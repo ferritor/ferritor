@@ -240,6 +240,48 @@ reminders), as `class="unknown"` in the gauges, with
 the server's log; flag them again (`ferritor list --flagged`) or put the
 class back.
 
+<a id="quotas"></a>`[quota]`: at most so many live paths in a namespace
+(a path counts while it has a version not deleted, as a listing shows it).
+None by default; reloaded on SIGHUP and when the file changes.
+
+| Key | Default | |
+|---|---|---|
+| `max_paths_per_namespace` | 0 | Live paths each namespace may hold; 0: no limit. At most 50,000. |
+
+`[[quota.namespace]]`: one namespace's own limit, over the default: `name`
+and `max_paths` (0: none for it, whatever the default; at most 50,000).
+Each name once.
+
+```toml
+[quota]
+max_paths_per_namespace = 1000
+
+[[quota.namespace]]
+name = "billing"
+max_paths = 10000
+```
+
+A write that would make one more path live in a namespace at its limit (a
+put or generate to a new path, or to one with nothing live left; a
+restore into a path with nothing live) is refused, `QUOTA_EXCEEDED`, and
+stores nothing. A write to a path already live never is, even over a limit
+lowered since: a rotation never fails for the quota. Deleting a path's
+last live version frees a slot. Checked after the write's own checks (a
+check-and-set is still `VERSION_MISMATCH`), and only for a caller allowed
+the write. Writes making new paths live in a namespace with a limit take
+turns, which a bulk import notices ([secrets](/guides/secrets#quotas)).
+Why 50,000: each such write counts the namespace's live paths up to its
+limit, and past that the count takes longer than a write should wait
+([performance](/operations/performance#quotas)).
+
+A quota is the fleet's, not one server's: a server with a higher limit
+lets writes through. Keep `[quota]` alike on every server, and add it only
+once every server runs a release that knows it. An older server refuses
+`[quota]` in its file (an unknown key): its startup fails, and so does
+every reload, a `[[policy]]` revocation's included, until it's upgraded.
+Set through the environment instead (`FERRITOR_QUOTA__MAX_PATHS_PER_NAMESPACE`),
+an older server loads fine and simply doesn't enforce it.
+
 <a id="generated-secrets"></a>`[[generate_profile]]`: how `ferritor generate`
 makes a value ([generated secrets](/guides/secrets#generated-secrets)). Any
 number; reloaded on SIGHUP. Without one named `default`, a built-in
@@ -318,7 +360,7 @@ position from 1): each name once, and none an unnamed rule's number, or the
 server refuses to start.
 
 A misspelled key in `ferritor.toml` refuses to start (unknown top-level keys,
-and unknown keys inside `[tls]`, `[rate_limit]`, `[identity]`, `[seal]`, `[metrics]`, `[[policy]]` and `[[generate_profile]]`). Environment variables get
+and unknown keys inside `[tls]`, `[rate_limit]`, `[quota]`, `[identity]`, `[seal]`, `[metrics]`, `[[policy]]` and `[[generate_profile]]`). Environment variables get
 no such check: the CLI's `FERRITOR_ADDR`, `FERRITOR_CA`, `FERRITOR_CERT`,
 `FERRITOR_KEY`, `FERRITOR_TOKEN_FILE`, `FERRITOR_EXCHANGE` and
 `FERRITOR_OIDC_*` share the prefix and may be set in the same shell, so a
@@ -402,6 +444,9 @@ or refresh the keyring and the stored policies at once. Either reloads, while se
 - the rate limits but `server_max_in_flight` (a change to it warns, and
   waits for a restart). Counters carry over: a reload doesn't refill
   anyone's burst;
+- the quotas (`[quota]`), for every write from then on; a `[quota]` that
+  doesn't check (a bad name, a limit too high) keeps the previous quotas,
+  and the rest of the reload goes in;
 - `[identity]` but `listen_addr` and `lifetime_secs`: issuers, their keys,
   mappings and cutoffs, applied to open connections too. Removing the
   section refuses every certificate it issued; adding it needs a restart.

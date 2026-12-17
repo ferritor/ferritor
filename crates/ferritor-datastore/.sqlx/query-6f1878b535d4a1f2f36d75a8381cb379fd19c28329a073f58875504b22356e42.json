@@ -1,0 +1,29 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE paths p SET current_version = GREATEST(p.current_version, $2)\n                       FROM (SELECT current_version FROM paths WHERE path = $1) before\n                       WHERE p.path = $1\n                       RETURNING before.current_version AS \"before?\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "before?",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "paths",
+            "name": "current_version"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Int4"
+      ]
+    },
+    "nullable": [
+      true
+    ]
+  },
+  "hash": "6f1878b535d4a1f2f36d75a8381cb379fd19c28329a073f58875504b22356e42"
+}

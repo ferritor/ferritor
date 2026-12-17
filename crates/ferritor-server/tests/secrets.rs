@@ -20,6 +20,7 @@ use ferritor_server::authz::{Action, AllowAll, Authorizer, Caller, Denied, Targe
 use ferritor_server::grpc;
 use ferritor_server::namespaces::{NamespaceError, Namespaces};
 use ferritor_server::policy::{Policy, Rule};
+use ferritor_server::quota::{NamespaceQuota, PathLimits, QuotaSettings, Quotas};
 use ferritor_server::seal::Seal;
 use ferritor_server::secrets::{AgeFilter, Secrets, SecretsError, VersionPage};
 use ferritor_testkit::data::insert_version;
@@ -63,6 +64,8 @@ struct Env {
     /// What the audit log wrote.
     audit: Captured,
     secrets: Arc<Secrets>,
+    /// The quotas `secrets` enforces (none until reloaded).
+    quotas: Arc<Quotas>,
     shares: Vec<Vec<u8>>,
 }
 
@@ -92,11 +95,15 @@ impl Env {
             authz,
             AuditLog::new(audit.clone(), Duration::from_secs(5))?,
         ));
-        let secrets = Arc::new(Secrets::new(
-            Arc::clone(&seal),
-            Datastore::new(data.pool().clone()),
-            Arc::clone(&gate),
-        ));
+        let quotas = Arc::new(Quotas::default());
+        let secrets = Arc::new(
+            Secrets::new(
+                Arc::clone(&seal),
+                Datastore::new(data.pool().clone()),
+                Arc::clone(&gate),
+            )
+            .with_quotas(Arc::clone(&quotas)),
+        );
         Ok(Self {
             keys,
             data,
@@ -104,6 +111,7 @@ impl Env {
             gate,
             audit,
             secrets,
+            quotas,
             shares,
         })
     }
@@ -2662,6 +2670,133 @@ async fn one_version_can_be_deleted() {
         [u32::MAX, 1, 3, 9]
             .map(|version| json!({"version": version}))
             .to_vec()
+    );
+    env.destroy().await.unwrap();
+}
+
+/// Puts `max` in force as `app`'s path limit (the others: none).
+fn limit_app(env: &Env, max: u32) -> TestResult<()> {
+    env.quotas.reload(PathLimits::new(&QuotaSettings {
+        max_paths_per_namespace: 0,
+        namespace: vec![NamespaceQuota {
+            name: "app".to_owned(),
+            max_paths: max,
+        }],
+    })?);
+    Ok(())
+}
+
+fn quota_exceeded<T: std::fmt::Debug>(result: Result<T, SecretsError>) -> Option<u32> {
+    match result {
+        Err(SecretsError::QuotaExceeded { namespace, max }) if namespace.as_str() == "app" => {
+            Some(max)
+        }
+        other => {
+            assert!(other.is_ok(), "{other:?}");
+            None
+        }
+    }
+}
+
+/// A namespace at its path limit refuses a write making one more path live
+/// (a put, a generate, a restore), audited as failed, and nothing stored;
+/// writes to paths already live go on, over a lowered limit too; a delete
+/// frees a slot; another namespace and no limit are untouched; a reload
+/// swaps the limit.
+#[tokio::test]
+async fn a_namespace_at_its_limit_refuses_only_new_live_paths() {
+    let env = Env::unsealed().await.unwrap();
+    env.secrets.put(&ANON, "app/a", b"1").await.unwrap();
+    env.secrets.put(&ANON, "app/b", b"1").await.unwrap();
+    env.secrets.put(&ANON, "app/gone", b"1").await.unwrap();
+    env.secrets.delete(&ANON, "app/gone").await.unwrap();
+    limit_app(&env, 2).unwrap();
+
+    assert_eq!(
+        quota_exceeded(env.secrets.put(&ANON, "app/c", b"1").await),
+        Some(2)
+    );
+    assert!(env.secrets.get(&ANON, "app/c", None).await.is_err());
+    assert_eq!(
+        quota_exceeded(
+            env.secrets
+                .generate(&ANON, "app/g", None, None, &Labels::new())
+                .await
+        ),
+        Some(2)
+    );
+    assert_eq!(
+        quota_exceeded(env.secrets.restore(&ANON, "app/gone", None).await),
+        Some(2)
+    );
+    assert_eq!(
+        quota_exceeded(env.secrets.restore(&ANON, "app/gone", Some(1)).await),
+        Some(2)
+    );
+    // Paths already live, and other namespaces, go on.
+    env.secrets.put(&ANON, "app/a", b"2").await.unwrap();
+    env.secrets.put(&ANON, "other/x", b"1").await.unwrap();
+    // Over a lowered limit too.
+    limit_app(&env, 1).unwrap();
+    env.secrets.put(&ANON, "app/b", b"2").await.unwrap();
+    // A delete frees a slot; a reload raises the limit.
+    limit_app(&env, 2).unwrap();
+    env.secrets.delete(&ANON, "app/b").await.unwrap();
+    env.secrets.restore(&ANON, "app/gone", None).await.unwrap();
+    limit_app(&env, 0).unwrap();
+    env.secrets.put(&ANON, "app/c", b"1").await.unwrap();
+
+    let refused = || {
+        env.audit
+            .lines()
+            .iter()
+            .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
+            .filter(|e| e["event"] == "outcome" && e["result"] == "failed")
+            .filter(|e| {
+                e["error"]
+                    .as_str()
+                    .is_some_and(|error| error.contains("limit of 2 live paths"))
+            })
+            .count()
+    };
+    for _ in 0..100 {
+        if refused() >= 4 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(refused(), 4, "each refusal audited as a failed outcome");
+    env.destroy().await.unwrap();
+}
+
+/// A write's own refusal is the answer at the limit: a check-and-set put
+/// to a new path with the wrong version is a mismatch, and a restore of a
+/// version that isn't there is not found, never the quota.
+#[tokio::test]
+async fn at_the_limit_a_writes_own_refusal_comes_first() {
+    let env = Env::unsealed().await.unwrap();
+    env.secrets.put(&ANON, "app/a", b"1").await.unwrap();
+    limit_app(&env, 1).unwrap();
+    assert!(matches!(
+        env.secrets.put_if(&ANON, "app/new", b"1", 3).await,
+        Err(SecretsError::VersionMismatch {
+            expected: 3,
+            latest: None,
+            ..
+        })
+    ));
+    assert!(matches!(
+        env.secrets.restore(&ANON, "app/new", Some(1)).await,
+        Err(SecretsError::NothingToRestore { .. })
+    ));
+    assert!(matches!(
+        env.secrets.restore(&ANON, "app/new", None).await,
+        Err(SecretsError::NothingToRestore { .. })
+    ));
+    // Create-only over nothing: the quota's refusal.
+    assert_eq!(
+        quota_exceeded(env.secrets.put_if(&ANON, "app/new", b"1", 0).await),
+        Some(1)
     );
     env.destroy().await.unwrap();
 }

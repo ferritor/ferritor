@@ -50,6 +50,11 @@ pub enum DatastoreError {
     /// path to finish.
     #[error("too many concurrent writes to `{0}`; retry")]
     Busy(SecretPath),
+    /// Waited [`Datastore::with_lock_timeout`] for the namespace's quota
+    /// lock ([`PendingPut::claim_slot`]): other writes making new paths
+    /// live in it, not a writer on this path.
+    #[error("too many new paths at once in namespace `{0}`; retry")]
+    QuotaBusy(Namespace),
     /// The write used a KEK version below the KEK floor
     /// ([`Datastore::raise_kek_floor`]): the writer's keyring is stale, its
     /// active KEK is one being destroyed. Nothing was written.
@@ -207,6 +212,64 @@ pub struct Rewrapped {
 /// users.
 const WRITE_LOCK_CLASS: i32 = 1;
 
+/// First key of the advisory lock a write takes to make a path live in a
+/// namespace with a path limit ([`PendingPut::claim_slot`]), with
+/// `hashtext(namespace)`. Two namespaces whose names hash alike share it:
+/// harmless, their new paths only take turns together.
+const QUOTA_LOCK_CLASS: i32 = 3;
+
+/// Takes the namespace's quota lock (exclusive, this transaction's, under
+/// its `lock_timeout`) and counts the namespace's live paths, at most
+/// `max + 1`: whether they're within `max`. Called after the write's own
+/// `paths` update, so the path being made live counts itself; the count's
+/// snapshot is taken after the lock (READ COMMITTED), so it sees every
+/// write that held the lock before. Lock order: the path's lock, its
+/// `paths` row (and a restore's version rows before it), then this, then
+/// the KEK floor (a put's insert): nothing takes this one before those,
+/// and a floor raise, a namespace delete or a purge never takes it.
+async fn claim_slot(
+    tx: &mut Transaction<'static, Postgres>,
+    namespace: &Namespace,
+    max: u32,
+) -> Result<bool> {
+    sqlx::query_scalar!(
+        r#"SELECT 1 AS "locked!" FROM pg_advisory_xact_lock($1, hashtext($2))"#,
+        QUOTA_LOCK_CLASS,
+        namespace.as_str(),
+    )
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(|e| {
+        if is_lock_timeout(&e) {
+            DatastoreError::QuotaBusy(namespace.clone())
+        } else {
+            e.into()
+        }
+    })?;
+    // The paths below the namespace (a walk of `paths_live`, at most
+    // `max + 1` entries), and the one named as the namespace itself,
+    // apart: a single range from the name would take in other
+    // namespaces' (`ns-x`, `ns.x` sort between `ns` and `ns/`).
+    let (lo, hi) = namespace.as_path().descendant_range();
+    let live = sqlx::query_scalar!(
+        r#"SELECT
+               (SELECT count(*) FROM (
+                    SELECT 1 FROM paths
+                    WHERE path >= $2 AND path < $3 AND current_version IS NOT NULL
+                    LIMIT $4
+                ) below)
+             + (SELECT count(*) FROM paths WHERE path = $1 AND current_version IS NOT NULL)
+             AS "live!""#,
+        namespace.as_str(),
+        lo,
+        hi,
+        i64::from(max) + 1,
+    )
+    .fetch_one(&mut **tx)
+    .await?;
+    Ok(live <= i64::from(max))
+}
+
 /// A put in progress: a transaction holding the path's write lock, the
 /// version it will store, and the latest live version it found (for a
 /// check-and-set, compare before encrypting; see [`PendingPut::latest`]).
@@ -235,9 +298,23 @@ impl PendingPut {
 
     /// The latest live (not deleted) version, `None` if there is none: read
     /// under the path's write lock, so it can't change before this put
-    /// commits or is dropped (deletes take the lock too).
+    /// commits or is dropped (deletes take the lock too). `None` also means
+    /// this put makes the path live ([`PendingPut::claim_slot`]).
     pub fn latest(&self) -> Option<u32> {
         self.latest
+    }
+
+    /// For a put that makes its path live ([`PendingPut::latest`] `None`)
+    /// in a namespace with a path limit: whether it's within `max`, the
+    /// namespace's quota lock then held until this put ends (see
+    /// `claim_slot`). After the caller's own checks (a check-and-set's
+    /// compare), so a refusal never hides the true answer; before the
+    /// crypto, the one await allowed between the path's lock and
+    /// [`PendingPut::insert`]. [`DatastoreError::QuotaBusy`] past the
+    /// `lock_timeout`.
+    pub async fn claim_slot(&mut self, max: u32) -> Result<bool> {
+        let namespace = self.path.namespace();
+        bounded(self.timeout, claim_slot(&mut self.tx, &namespace, max)).await
     }
 
     /// Writes the version, uncommitted: the caller gets a last chance to
@@ -499,8 +576,12 @@ impl PendingDelete {
 /// [`PendingRestore::commit`] to keep it; dropping it rolls back.
 pub struct PendingRestore {
     tx: Transaction<'static, Postgres>,
+    path: SecretPath,
     restored: Option<SecretMetadata>,
     live: Option<u32>,
+    /// Whether the path had a live version before this restore, read under
+    /// its lock (both ways of restoring).
+    was_live: bool,
     timeout: Duration,
 }
 
@@ -516,6 +597,21 @@ impl PendingRestore {
     /// one, in which case nothing was restored.
     pub fn live(&self) -> Option<u32> {
         self.live
+    }
+
+    /// Whether this restore makes its path live: it restored a version,
+    /// and the path had none live before (read under its lock, by either
+    /// way of restoring).
+    pub fn makes_live(&self) -> bool {
+        self.restored.is_some() && !self.was_live
+    }
+
+    /// As [`PendingPut::claim_slot`], for a restore that
+    /// [makes its path live](Self::makes_live): after the restore's own
+    /// checks, so a version that isn't there is still `NOT_FOUND`.
+    pub async fn claim_slot(&mut self, max: u32) -> Result<bool> {
+        let namespace = self.path.namespace();
+        bounded(self.timeout, claim_slot(&mut self.tx, &namespace, max)).await
     }
 
     pub async fn commit(self) -> Result<()> {
@@ -1063,18 +1159,29 @@ impl Datastore {
             // waits for their paths' rows, so a restore holding the `paths`
             // row while it waits for one of those versions would deadlock
             // with it.
+            //
+            // It returns the path's `current_version` from before (the
+            // subquery's snapshot predates the update): whether the path was
+            // live, for a quota. Sound because every write that changes
+            // `current_version` holds the path's lock, as this one does.
+            let mut was_live = live.is_some();
             if let Some((version, _)) = row {
-                sqlx::query!(
-                    "UPDATE paths SET current_version = GREATEST(current_version, $2)
-                     WHERE path = $1",
+                let before = sqlx::query_scalar!(
+                    r#"UPDATE paths p SET current_version = GREATEST(p.current_version, $2)
+                       FROM (SELECT current_version FROM paths WHERE path = $1) before
+                       WHERE p.path = $1
+                       RETURNING before.current_version AS "before?""#,
                     path.as_str(),
                     version,
                 )
-                .execute(&mut *tx)
+                .fetch_optional(&mut *tx)
                 .await?;
+                was_live = before.flatten().is_some();
             }
             Ok(PendingRestore {
                 tx,
+                path: path.clone(),
+                was_live,
                 restored: row
                     .map(|(version, created_at)| {
                         Ok::<_, DatastoreError>(SecretMetadata {

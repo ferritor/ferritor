@@ -222,6 +222,21 @@ data_database_url = "postgres://ferritor:ferritor@localhost:5434/ferritor_data"
 #requests_per_second = 500
 #burst = 1000
 
+# Quotas per namespace: at most so many live paths (paths with a version
+# not deleted) in a namespace (https://ferritor.dev/reference/configuration#quotas).
+# A write that would make one more path live there is refused
+# (QUOTA_EXCEEDED); writes to paths already live go on, even over a limit
+# lowered since. Without this section: no limit. Reloaded on SIGHUP and
+# when this file changes. Keep it alike on every server, and add it only
+# once every server runs a release that knows it (older ones refuse it).
+#[quota]
+#max_paths_per_namespace = 0   # 0: no limit
+#
+# A namespace's own limit, over the default (0: none for it).
+#[[quota.namespace]]
+#name = "billing"
+#max_paths = 10000
+
 # Metrics (https://ferritor.dev/operations/monitoring#the-server). Without this
 # section: OpenTelemetry pushed over OTLP when OTEL_EXPORTER_OTLP_ENDPOINT is
 # set, off otherwise. One exporter at a time. Read at startup only.

@@ -27,6 +27,7 @@ use ferritor_server::metrics::{Chosen, Exporting};
 use ferritor_server::namespaces::Namespaces;
 use ferritor_server::policies::Policies;
 use ferritor_server::purge::Purge;
+use ferritor_server::quota::{PathLimits, Quotas};
 use ferritor_server::rewrap::Rewrap;
 use ferritor_server::rotation::{Kind, Rotation, RotationCounts, SecretTallies, Tally};
 use ferritor_server::schedule::{Schedule, Scheduler};
@@ -218,6 +219,7 @@ struct Reloaded {
     rotation: Arc<Rotation>,
     schedule: Arc<Schedule>,
     profiles: Arc<Profiles>,
+    quotas: Arc<Quotas>,
 }
 
 /// How often the settings file and the files it names are looked at.
@@ -255,6 +257,7 @@ async fn keep_reloading(
         rotation,
         schedule,
         profiles,
+        quotas,
     } = reloaded;
     let Watching {
         files: mut watched,
@@ -429,6 +432,15 @@ async fn keep_reloading(
                 );
             }
         }
+        match settings.quotas() {
+            Ok(limits) => {
+                log_quotas(&settings, "reloaded the quotas");
+                quotas.reload(limits);
+            }
+            Err(error) => {
+                tracing::error!(%error, "QUOTAS NOT RELOADED: still running the previous ones");
+            }
+        }
         match settings.generate_profiles() {
             Ok(loaded) => {
                 tracing::info!(
@@ -586,6 +598,16 @@ fn reload_tls(settings: &Settings, tls: &ServerTls, gate: &Gate, files: &mut Wat
         }
     }
     gate.revocation_reloaded(reloaded);
+}
+
+/// Logs the quotas in force: the default, and how many namespaces have
+/// their own (never which).
+fn log_quotas(settings: &Settings, message: &'static str) {
+    tracing::info!(
+        max_paths_per_namespace = settings.quota.max_paths_per_namespace,
+        namespaces_with_their_own = settings.quota.namespace.len(),
+        "{message}"
+    );
 }
 
 /// The `[[policy]]` reloaded, put in force, with what `[identity]` now
@@ -1180,6 +1202,10 @@ async fn main() -> anyhow::Result<()> {
         "generate profiles (reloaded with the settings)"
     );
     let profiles = Arc::new(Profiles::new(loaded));
+    // The quotas per namespace, swapped on SIGHUP.
+    let limits_per_namespace: PathLimits = settings.quotas().map_err(anyhow::Error::msg)?;
+    log_quotas(&settings, "quotas (reloaded with the settings)");
+    let quotas = Arc::new(Quotas::new(limits_per_namespace));
     tracing::info!(
         server_max_in_flight = limits.server_max_in_flight.get(),
         "rate limits in force (reloaded with the settings; the server-wide cap at restart)"
@@ -1287,6 +1313,7 @@ async fn main() -> anyhow::Result<()> {
             rotation: Arc::clone(&rotation),
             schedule: Arc::clone(&schedule),
             profiles: Arc::clone(&profiles),
+            quotas: Arc::clone(&quotas),
         },
     ));
     if settings.keyring_refresh_secs > 0 {
@@ -1351,7 +1378,8 @@ async fn main() -> anyhow::Result<()> {
         Secrets::new(Arc::clone(&seal), datastore.clone(), Arc::clone(&gate))
             .with_watch(Arc::clone(&watch))
             .with_rotation(Arc::clone(&rotation))
-            .with_profiles(profiles),
+            .with_profiles(profiles)
+            .with_quotas(quotas),
     );
     // The stored policies decide what the config rules don't (secret
     // actions only), once unsealed and verified.

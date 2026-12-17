@@ -188,7 +188,8 @@ may be added; treat an unknown one by its HTTP status.
 | 409 | `no_namespace` | the path's namespace doesn't exist | an operator creates it |
 | 409 | `unknown_profile` | a generate naming a profile the server's config doesn't have | another profile, or an operator adds it to every server |
 | 409 | `unknown_rotation_class` | a write (put, generate, label change) setting `ferritor.rotation` to a class the server's config (`[rotation_class]`) doesn't have; nothing was written | `true`, another class, or an operator adds it to every server |
-| 409 | `busy` | too many concurrent writes to one path | retry as is |
+| 409 | `quota_exceeded` | a write (put, generate, restore) that would make one more path live in a namespace at its limit (`[quota]`); nothing was written | delete paths there, or an operator raises the limit |
+| 409 | `busy` | too many concurrent writes to one path, or new paths at once in a namespace with a quota | retry as is |
 | 409 | `aborted` | a conflict that a retry resolves | retry |
 | 413 | `invalid_argument` | the body is over the limit | |
 | 415 | `invalid_argument` | the body isn't `application/json` | |

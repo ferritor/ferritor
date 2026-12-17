@@ -988,6 +988,9 @@ pub(crate) enum ErrorCode {
     NoNamespace,
     UnknownProfile,
     UnknownRotationClass,
+    /// A write that would make one more path live in a namespace at its
+    /// limit (`[quota]`): delete paths there, or raise the limit.
+    QuotaExceeded,
     Busy,
     Aborted,
     MisdirectedRequest,
@@ -1086,6 +1089,9 @@ impl From<Status> for ApiError {
             (Some(reason::UNKNOWN_ROTATION_CLASS), _) => {
                 (StatusCode::CONFLICT, ErrorCode::UnknownRotationClass)
             }
+            // Free a path, or raise the limit; retrying as is fails the
+            // same way (never 429: that's the rate limits').
+            (Some(reason::QUOTA_EXCEEDED), _) => (StatusCode::CONFLICT, ErrorCode::QuotaExceeded),
             // Repair the stored policies; retrying as is fails the same way.
             (Some(reason::POLICY_UNVERIFIED), _) => {
                 (StatusCode::SERVICE_UNAVAILABLE, ErrorCode::PolicyUnverified)
@@ -1864,6 +1870,19 @@ mod tests {
                 SecretsError::NoNamespace(ferritor_core::path::Namespace::parse("app").unwrap()),
                 StatusCode::CONFLICT,
                 ErrorCode::NoNamespace,
+            ),
+            (
+                SecretsError::QuotaExceeded {
+                    namespace: ferritor_core::path::Namespace::parse("app").unwrap(),
+                    max: 10,
+                },
+                StatusCode::CONFLICT,
+                ErrorCode::QuotaExceeded,
+            ),
+            (
+                SecretsError::QuotaBusy(ferritor_core::path::Namespace::parse("app").unwrap()),
+                StatusCode::CONFLICT,
+                ErrorCode::Busy,
             ),
         ];
         for (error, status, code) in cases {

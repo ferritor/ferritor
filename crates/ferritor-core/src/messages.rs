@@ -22,8 +22,8 @@ pub mod reason {
     /// Allowed, but refused because the decision couldn't be recorded in
     /// the audit log (`UNAVAILABLE`). Nothing was done.
     pub const UNAUDITED: &str = "UNAUDITED";
-    /// Too many concurrent writes to one path (`ABORTED`): retry the call
-    /// as is.
+    /// Too many concurrent writes to one path, or new paths in one
+    /// namespace with a path limit (`ABORTED`): retry the call as is.
     pub const BUSY: &str = "BUSY";
     /// A check-and-set found another latest version (`FAILED_PRECONDITION`):
     /// someone else wrote or deleted the secret since it was read. Read it
@@ -116,6 +116,12 @@ pub mod reason {
     /// names a rotation class the server reached doesn't have (classes are
     /// each server's config). The `ErrorInfo` metadata carries `class`.
     pub const UNKNOWN_ROTATION_CLASS: &str = "UNKNOWN_ROTATION_CLASS";
+    /// A write refused (`FAILED_PRECONDITION`): it would make one more path
+    /// live in a namespace already holding its limit (`[quota]`, the
+    /// server's config). Nothing was stored; writes to paths already live
+    /// go on. Delete paths, or raise the limit (on every server). The
+    /// `ErrorInfo` metadata carries `limit` (`paths`) and `max`.
+    pub const QUOTA_EXCEEDED: &str = "QUOTA_EXCEEDED";
 }
 
 /// The message for [`reason::SEALED`].

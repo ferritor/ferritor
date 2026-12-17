@@ -105,6 +105,17 @@ pub enum SecretsError {
     DataTimeout,
     #[error("too many concurrent writes to `{0}`; retry")]
     Busy(SecretPath),
+    /// Waited too long for the namespace's quota lock: other writes making
+    /// new paths live in it at once, not a writer on this path. Retryable.
+    #[error("too many new paths at once in namespace `{0}`; retry")]
+    QuotaBusy(Namespace),
+    /// The write would make one more path live in a namespace already
+    /// holding its limit (`[quota]`). Nothing was stored.
+    #[error(
+        "namespace `{namespace}` holds its limit of {max} live paths: nothing was stored; \
+         delete paths there, or raise its limit ([quota], alike on every server)"
+    )]
+    QuotaExceeded { namespace: Namespace, max: u32 },
     /// A put to a path whose first segment isn't a namespace (or one whose
     /// KEKs this server can't use). Asked only after authorization.
     #[error("there is no namespace `{0}`: create it first (`ferritor namespace create`)")]
@@ -180,6 +191,7 @@ impl From<DatastoreError> for SecretsError {
         match e {
             DatastoreError::Timeout => Self::DataTimeout,
             DatastoreError::Busy(path) => Self::Busy(path),
+            DatastoreError::QuotaBusy(namespace) => Self::QuotaBusy(namespace),
             DatastoreError::BelowKekFloor(version) => Self::StaleKeyring(version),
             DatastoreError::NothingStored(path) => Self::NotFound { path },
             DatastoreError::TooManyLabels { count } => Self::TooManyLabels { count },
@@ -231,7 +243,8 @@ impl SecretsError {
             | Self::NothingToRestore { .. } => "not_found",
             Self::UnknownKek(_) => "unknown_kek",
             Self::DataTimeout => "unavailable",
-            Self::Busy(_) => "busy",
+            Self::Busy(_) | Self::QuotaBusy(_) => "busy",
+            Self::QuotaExceeded { .. } => "quota_exceeded",
             Self::NoNamespace(_) => "no_namespace",
             Self::StaleKeyring(_) => "stale_keyring",
             Self::VersionMismatch { .. } => "version_mismatch",
@@ -428,6 +441,8 @@ pub struct Secrets {
     rotation: Arc<crate::rotation::Rotation>,
     /// The generate profiles in force (see `generate`).
     profiles: Arc<crate::generate::Profiles>,
+    /// The path limits per namespace in force (see `quota`).
+    quotas: Arc<crate::quota::Quotas>,
 }
 
 impl Secrets {
@@ -440,7 +455,29 @@ impl Secrets {
             refreshed_at: Mutex::new(None),
             rotation: Arc::default(),
             profiles: Arc::default(),
+            quotas: Arc::default(),
         }
+    }
+
+    /// Limits the live paths per namespace by `quotas` (the config's,
+    /// reloaded with it); without it, no limit.
+    #[must_use]
+    pub fn with_quotas(mut self, quotas: Arc<crate::quota::Quotas>) -> Self {
+        self.quotas = quotas;
+        self
+    }
+
+    /// For a write that makes its path live: refused if `claimed` (its
+    /// namespace's live paths, this one counted, within `max`) says no.
+    fn within_quota(path: &SecretPath, max: u32, claimed: bool) -> Result<()> {
+        if claimed {
+            return Ok(());
+        }
+        metrics().quota_refused("paths");
+        Err(SecretsError::QuotaExceeded {
+            namespace: path.namespace(),
+            max,
+        })
     }
 
     /// Generates values from `profiles` (the config's, reloaded on
@@ -970,7 +1007,7 @@ impl Secrets {
         let epoch = self.unsealed_epoch()?;
         // Holds the path's write lock; dropped (rolled back) on any error
         // below.
-        let pending = self.store.begin_put(path).await?;
+        let mut pending = self.store.begin_put(path).await?;
         if let Some(expected) = write.expected {
             // After the lock wait, a seal wins over anything else.
             self.unsealed_since(epoch)?;
@@ -983,6 +1020,18 @@ impl Secrets {
                 }
                 .into());
             }
+        }
+        // A new live path in a namespace with a limit: after the compare (a
+        // mismatch is the true answer at the limit too), before the crypto;
+        // the one await allowed under the lock before the insert.
+        if pending.latest().is_none()
+            && let Some(max) = self.quotas.max_paths(&path.namespace())
+        {
+            let claimed = pending.claim_slot(max).await;
+            // After the quota lock's wait, a seal wins over the limit and
+            // over the wait's timeout.
+            self.unsealed_since(epoch)?;
+            Self::within_quota(path, max, claimed?)?;
         }
         // The version is bound into both ciphertexts, so it's fixed first.
         // Then synchronous crypto only: no await while the lock is held.
@@ -1067,7 +1116,7 @@ impl Secrets {
         version: Option<u32>,
     ) -> Result<SecretMetadata, Failure> {
         let epoch = self.unsealed_epoch()?;
-        let pending = self.store.begin_restore(path, version).await?;
+        let mut pending = self.store.begin_restore(path, version).await?;
         // Before "nothing to restore", like delete: a seal meanwhile wins.
         self.unsealed_since(epoch)?;
         if let Some(latest) = pending.live() {
@@ -1084,6 +1133,17 @@ impl Secrets {
             }
             .into());
         };
+        // After the restore's own checks: a version that isn't there is
+        // `NOT_FOUND` at the limit too.
+        if pending.makes_live()
+            && let Some(max) = self.quotas.max_paths(&path.namespace())
+        {
+            let claimed = pending.claim_slot(max).await;
+            // After the quota lock's wait, a seal wins over the limit and
+            // over the wait's timeout.
+            self.unsealed_since(epoch)?;
+            Self::within_quota(path, max, claimed?)?;
+        }
         pending.commit().await.map_err(Failure::at_commit)?;
         Ok(restored)
     }

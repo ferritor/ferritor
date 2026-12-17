@@ -219,6 +219,34 @@ many short-lived paths grow it; it's reclaimed when its namespace is
 deleted ([key management](/operations/key-management)), so short-lived paths belong
 in a namespace of their own.
 
+## Quotas
+
+A write that makes a path live in a namespace with a path limit
+([`[quota]`](/reference/configuration#quotas)) counts the namespace's live
+paths under the namespace's lock, up to the limit plus one: a walk of
+`paths_live` over the namespace's range. Writes to live paths, and
+namespaces without a limit, pay nothing. The count fetches heap pages
+(`current_version` is in `paths_live`'s predicate, so puts aren't HOT and
+the visibility map rarely has the pages all-visible), and it's serialized
+per namespace: its time is the floor under each new path's write there.
+Measured on the setup above (one namespace of 1,000,000 live paths, a
+neighbour `big-x` of 100,000 left out; the count alone, `EXPLAIN ANALYZE`,
+median of 7):
+
+| Limit | Vacuumed | Every path just updated, not vacuumed |
+|---|---|---|
+| 1,000 | 0.22 ms | 0.29 ms |
+| 10,000 | | 0.96 ms |
+| 50,000 | | 4.5 ms |
+| 100,000 | 8.6 ms | 17 ms |
+| 1,000,000 | 89 ms | 86 ms |
+
+So the limit is at most 50,000, where the count stays under about 5 ms
+even on a churned table: the count alone still lets a namespace at it
+take about 200 new paths a second. A higher limit would need a count kept by the database (a
+trigger on `current_version`, a table of its own), which costs a
+migration and makes deletes take turns too.
+
 ## The change feed
 
 [Watch streams](/guides/secrets#watching) cost the writes nothing measurable.

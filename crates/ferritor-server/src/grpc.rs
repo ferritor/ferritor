@@ -1930,7 +1930,23 @@ impl From<SecretsError> for Status {
                 ),
             ),
             E::DataTimeout | E::StaleKeyring(_) => Status::unavailable(error_chain(&e)),
-            E::Busy(_) => with_reason(Code::Aborted, error_chain(&e), reason::BUSY),
+            E::Busy(_) | E::QuotaBusy(_) => {
+                with_reason(Code::Aborted, error_chain(&e), reason::BUSY)
+            }
+            // Never RESOURCE_EXHAUSTED: that's the rate limits', which the
+            // clients wait out and retry.
+            E::QuotaExceeded { max, .. } => Status::with_error_details(
+                Code::FailedPrecondition,
+                error_chain(&e),
+                ErrorDetails::with_error_info(
+                    reason::QUOTA_EXCEEDED,
+                    messages::DOMAIN,
+                    HashMap::from([
+                        ("limit".to_owned(), "paths".to_owned()),
+                        ("max".to_owned(), max.to_string()),
+                    ]),
+                ),
+            ),
             // Not retryable as is: the caller must read again first.
             E::VersionMismatch {
                 expected, latest, ..
@@ -2596,6 +2612,20 @@ mod tests {
                 SecretsError::Busy(path.clone()).into(),
                 Code::Aborted,
                 Some(reason::BUSY),
+            ),
+            (
+                SecretsError::QuotaBusy(path.namespace()).into(),
+                Code::Aborted,
+                Some(reason::BUSY),
+            ),
+            (
+                SecretsError::QuotaExceeded {
+                    namespace: path.namespace(),
+                    max: 10,
+                }
+                .into(),
+                Code::FailedPrecondition,
+                Some(reason::QUOTA_EXCEEDED),
             ),
             (
                 Refused::Unaudited(crate::audit::AuditError::Timeout).into(),

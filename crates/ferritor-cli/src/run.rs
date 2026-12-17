@@ -1982,6 +1982,13 @@ pub fn hint(command: &Command, error: &anyhow::Error) -> Option<&'static str> {
              server's config ([[generate_profile]] in ferritor.toml; `default` is built in). Name \
              another, or add it to every server's config and reload them (SIGHUP).",
         ),
+        _ if reason == Some(reason::QUOTA_EXCEEDED) => Some(
+            "nothing was written: the namespace holds as many live paths as its quota allows \
+             ([quota] in ferritor.toml), and this would have made one more. Writes to paths \
+             already there go on. Delete paths it no longer needs (`ferritor list`, `ferritor \
+             delete`), or have its operator raise the limit on every server and reload them \
+             (SIGHUP).",
+        ),
         _ if reason == Some(reason::NAMESPACE_NOT_EMPTY) => Some(
             "nothing was deleted: a namespace goes only once it has no secret at all, deleted \
              ones included. Delete its secrets, wait out the server's retention \
@@ -2186,6 +2193,13 @@ mod tests {
         )
         .unwrap_or_default();
         assert!(mismatch.contains("ferritor get"), "{mismatch}");
+
+        let quota = hint(
+            &put,
+            &refused_for(Code::FailedPrecondition, reason::QUOTA_EXCEEDED),
+        )
+        .unwrap_or_default();
+        assert!(quota.contains("[quota]"), "{quota}");
     }
 
     /// A rate-limited request was refused outright, and the hint names what
