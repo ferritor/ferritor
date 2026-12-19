@@ -444,9 +444,13 @@ or refresh the keyring and the stored policies at once. Either reloads, while se
 - the rate limits but `server_max_in_flight` (a change to it warns, and
   waits for a restart). Counters carry over: a reload doesn't refill
   anyone's burst;
-- the quotas (`[quota]`), for every write from then on; a `[quota]` that
-  doesn't check (a bad name, a limit too high) keeps the previous quotas,
-  and the rest of the reload goes in;
+- the quotas (`[quota]`), for every write that starts after it: one in
+  flight finishes under the limit it read, so a namespace can end a few
+  paths over a limit just added or lowered (as over any limit lowered below
+  its use). A `[quota]` that doesn't load, in its values (a bad name, a
+  limit too high) or its shape (a value of the wrong type, a misspelled
+  key), keeps the previous quotas, and the rest of the reload goes in, a
+  `[[policy]]` included;
 - `[identity]` but `listen_addr` and `lifetime_secs`: issuers, their keys,
   mappings and cutoffs, applied to open connections too. Removing the
   section refuses every certificate it issued; adding it needs a restart.

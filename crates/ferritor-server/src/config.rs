@@ -179,9 +179,14 @@ pub struct Settings {
     /// Rate limits (see [`RateLimitSettings`]); absent, the defaults.
     #[serde(default)]
     pub rate_limit: RateLimitSettings,
-    /// Quotas per namespace (see `quota`); absent, none. Reloaded.
+    /// Quotas per namespace (see `quota`); absent, none. Reloaded. Kept
+    /// as it was given and typed only by [`Settings::quotas`]: a `[quota]`
+    /// that won't decode is that check's failure, so a reload keeps the
+    /// quotas in force and applies the rest (a `[[policy]]` taking grants
+    /// away never waits for it), where a typed field would fail the whole
+    /// load.
     #[serde(default)]
-    pub quota: crate::quota::QuotaSettings,
+    pub quota: Option<config::Value>,
     /// Workload identity (see [`IdentitySettings`]); absent, off.
     pub identity: Option<IdentitySettings>,
     /// How the root key is opened at start ([`SealSettings`]); absent, the
@@ -764,9 +769,21 @@ impl Settings {
         crate::schedule::Intervals::new(self.purge_interval_minutes, self.rewrap_interval_minutes)
     }
 
-    /// The path limits per namespace, checked (see [`crate::quota`]).
+    /// `[quota]` decoded (absent: no limits).
+    pub fn quota_settings(&self) -> Result<crate::quota::QuotaSettings, String> {
+        self.quota.clone().map_or_else(
+            || Ok(crate::quota::QuotaSettings::default()),
+            |raw| {
+                raw.try_deserialize()
+                    .map_err(|e| format!("[quota]: {}", crate::error_chain(&e)))
+            },
+        )
+    }
+
+    /// The path limits per namespace, decoded and checked (see
+    /// [`crate::quota`]).
     pub fn quotas(&self) -> Result<crate::quota::PathLimits, String> {
-        crate::quota::PathLimits::new(&self.quota)
+        crate::quota::PathLimits::new(&self.quota_settings()?)
     }
 
     /// The generated secrets' profiles, checked, `default` included (see
@@ -2761,20 +2778,42 @@ mod tests {
     }
 
     /// A bad `[quota]` refuses a startup, but a reload loads past it and
-    /// keeps the quotas in force itself: a `[[policy]]` taking grants away
-    /// must never wait for it.
+    /// keeps the quotas in force itself while the rest goes in: a
+    /// `[[policy]]` taking grants away must never wait for it. Bad in its
+    /// values (a limit too high) or in
+    /// its very shape (a wrong type, a misspelled key, a table that isn't
+    /// one), each refused by the quota's own check alone.
     #[test]
     fn a_bad_quota_never_holds_a_reloads_policy() {
-        let toml = "keys_database_url = \"postgres://k\"\ndata_database_url = \"postgres://d\"\n\
-                    [quota]\nmax_paths_per_namespace = 50001\n";
-        let source = || {
-            config::Config::builder()
-                .add_source(config::File::from_str(toml, config::FileFormat::Toml))
-        };
-        let error = Settings::from_builder(source()).unwrap_err().to_string();
-        assert!(error.contains("at most 50000"), "{error}");
-        let reloaded = Settings::from_builder_but_reload_checks(source()).unwrap();
-        assert!(reloaded.quotas().is_err());
+        // The rest of the file, which a reload must still take in.
+        let urls = "keys_database_url = \"postgres://k\"\ndata_database_url = \"postgres://d\"\n\
+                    max_versions = 3\n";
+        for (quota, says) in [
+            (
+                "[quota]\nmax_paths_per_namespace = 50001\n",
+                "at most 50000",
+            ),
+            ("[quota]\nmax_paths_per_namespace = \"many\"\n", "[quota]"),
+            ("[quota]\nmax_path = 100\n", "max_path"),
+            (
+                "[[quota.namespace]]\nname = \"app\"\nmax_paths = -1\n",
+                "[quota]",
+            ),
+            ("quota = 5\n", "[quota]"),
+        ] {
+            let toml = format!("{urls}{quota}");
+            let source = || {
+                config::Config::builder()
+                    .add_source(config::File::from_str(&toml, config::FileFormat::Toml))
+            };
+            let error = Settings::from_builder(source()).unwrap_err().to_string();
+            assert!(error.contains(says), "{quota}: {error}");
+            let reloaded = Settings::from_builder_but_reload_checks(source())
+                .unwrap_or_else(|e| panic!("{quota}: the reload's load failed: {e}"));
+            assert_eq!(reloaded.max_versions, 3, "{quota}");
+            let error = reloaded.quotas().unwrap_err();
+            assert!(error.contains(says), "{quota}: {error}");
+        }
     }
 
     #[test]
@@ -2989,7 +3028,7 @@ mod tests {
         assert_eq!(all.shutdown_delay_secs, 5);
         assert_eq!(parse("").unwrap().shutdown_delay_secs, 0);
         assert_eq!(KNOWN_KEYS.len(), 34);
-        assert_eq!(all.quota.namespace.len(), 1);
+        assert_eq!(all.quota_settings().unwrap().namespace.len(), 1);
         assert!(all.audit_syslog.is_some());
         assert_eq!(all.schedule(), crate::schedule::Intervals::new(720, 30));
         let profiles = all.generate_profiles().unwrap();

@@ -90,6 +90,16 @@ impl PathLimits {
         })
     }
 
+    /// The default limit (0: none).
+    pub fn default_max_paths(&self) -> u32 {
+        self.default
+    }
+
+    /// How many namespaces have a limit of their own.
+    pub fn namespaces_with_their_own(&self) -> usize {
+        self.namespaces.len()
+    }
+
     /// The live paths `namespace` may hold; `None`: no limit.
     pub fn max_paths(&self, namespace: &Namespace) -> Option<u32> {
         let max = self

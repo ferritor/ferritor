@@ -434,7 +434,7 @@ async fn keep_reloading(
         }
         match settings.quotas() {
             Ok(limits) => {
-                log_quotas(&settings, "reloaded the quotas");
+                log_quotas(&limits, "reloaded the quotas");
                 quotas.reload(limits);
             }
             Err(error) => {
@@ -602,10 +602,10 @@ fn reload_tls(settings: &Settings, tls: &ServerTls, gate: &Gate, files: &mut Wat
 
 /// Logs the quotas in force: the default, and how many namespaces have
 /// their own (never which).
-fn log_quotas(settings: &Settings, message: &'static str) {
+fn log_quotas(limits: &PathLimits, message: &'static str) {
     tracing::info!(
-        max_paths_per_namespace = settings.quota.max_paths_per_namespace,
-        namespaces_with_their_own = settings.quota.namespace.len(),
+        max_paths_per_namespace = limits.default_max_paths(),
+        namespaces_with_their_own = limits.namespaces_with_their_own(),
         "{message}"
     );
 }
@@ -1204,7 +1204,7 @@ async fn main() -> anyhow::Result<()> {
     let profiles = Arc::new(Profiles::new(loaded));
     // The quotas per namespace, swapped on SIGHUP.
     let limits_per_namespace: PathLimits = settings.quotas().map_err(anyhow::Error::msg)?;
-    log_quotas(&settings, "quotas (reloaded with the settings)");
+    log_quotas(&limits_per_namespace, "quotas (reloaded with the settings)");
     let quotas = Arc::new(Quotas::new(limits_per_namespace));
     tracing::info!(
         server_max_in_flight = limits.server_max_in_flight.get(),
