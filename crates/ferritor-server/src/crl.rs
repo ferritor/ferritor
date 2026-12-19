@@ -200,6 +200,22 @@ fn rfc3339(at: ASN1Time) -> String {
 }
 
 impl Crls {
+    /// Whether these refuse every client certificate `other` refuses:
+    /// each revoked there is revoked here too (by issuer name and serial
+    /// number, as a handshake matches them), and no issuer has a CRL here
+    /// that hasn't one there (a certificate whose issuer has none is
+    /// refused: its status is unknown).
+    pub fn refuse_all_of(&self, other: &Crls) -> bool {
+        self.revoked
+            .keys()
+            .all(|issuer| other.revoked.contains_key(issuer))
+            && other.revoked.iter().all(|(issuer, serials)| {
+                self.revoked
+                    .get(issuer)
+                    .is_none_or(|ours| serials.is_subset(ours))
+            })
+    }
+
     /// The CRLs in `pem`, checked against the client CA certificates `cas`
     /// as described in the module docs.
     pub fn parse(pem: &[u8], cas: &[CertificateDer<'_>]) -> Result<Self, CrlError> {

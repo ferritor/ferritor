@@ -539,6 +539,13 @@ impl Exchange {
         Ok(Prepared(Some((identity, keys))))
     }
 
+    /// The `[identity]` in force (its issuers emptied if the section was
+    /// removed): a reload whose own `[identity]` didn't go in prepares it
+    /// again, so its JWKS files are read where they are.
+    pub fn identity_in_force(&self) -> Identity {
+        self.state().identity.clone()
+    }
+
     /// Puts a prepared `[identity]` in force for the exchange: issuers,
     /// mappings, keys. What it admits of certificates already issued goes
     /// in with the `[[policy]]`, before this ([`Prepared::admitted`]).

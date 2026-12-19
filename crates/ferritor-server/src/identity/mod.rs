@@ -98,3 +98,16 @@ pub struct Identity {
     /// before are refused.
     pub revoked: Vec<(ferritor_core::path::SecretPath, i64)>,
 }
+
+impl Identity {
+    /// Its issuers' JWKS files, which loading it reads.
+    pub fn jwks_files(&self) -> Vec<PathBuf> {
+        self.issuers
+            .iter()
+            .filter_map(|issuer| match &issuer.jwks {
+                JwksSource::File(path) => Some(path.clone()),
+                JwksSource::Url { .. } => None,
+            })
+            .collect()
+    }
+}

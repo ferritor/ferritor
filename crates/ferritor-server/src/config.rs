@@ -479,6 +479,13 @@ pub struct TlsSettings {
 }
 
 impl TlsSettings {
+    /// The files a reload reads: certificate, key and the CRL file.
+    pub fn files(&self) -> Vec<PathBuf> {
+        let mut files = vec![self.cert.clone(), self.key.clone()];
+        files.extend(self.crl.clone());
+        files
+    }
+
     /// The server certificate chain and key (PEM), read again for a
     /// reload (through `files`).
     pub fn certificate(&self, files: &mut WatchedFiles) -> Result<CertificatePem, SecurityError> {
@@ -555,6 +562,26 @@ pub enum SecurityError {
 /// without a settings file.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct FileSettings(config::Map<String, config::Value>);
+
+impl FileSettings {
+    /// Whether these settings load (the environment over them), every
+    /// check made but those a reload makes itself.
+    pub fn loads(&self) -> bool {
+        Settings::from_file_settings(self).is_ok()
+    }
+
+    /// `key` (a top-level setting, any case) as `from` has it, set or
+    /// taken out: a reload puts back, in the settings it counts as in
+    /// force, what the server didn't put in force.
+    pub fn keep(&mut self, key: &str, from: &FileSettings) {
+        self.0.retain(|k, _| !k.eq_ignore_ascii_case(key));
+        for (k, value) in &from.0 {
+            if k.eq_ignore_ascii_case(key) {
+                self.0.insert(k.clone(), value.clone());
+            }
+        }
+    }
+}
 
 impl config::Source for FileSettings {
     fn clone_into_box(&self) -> Box<dyn config::Source + Send + Sync> {
@@ -1617,25 +1644,25 @@ impl WatchedFiles {
     }
 
     /// What to watch after a load of `settings` that read these files: the
-    /// files `settings` makes a reload read, and those of `tls_in_force`
-    /// (the `[tls]` the server runs with, if `settings`' didn't go in),
-    /// these as they were read, any it didn't read looked at now; a file
-    /// neither names is dropped.
+    /// files `settings` makes a reload read, as they were read, any it
+    /// didn't read looked at now, and `also`'s; a file none names is
+    /// dropped.
     #[must_use]
-    pub fn for_settings(mut self, settings: &Settings, tls_in_force: Option<&TlsSettings>) -> Self {
-        let mut named = Vec::new();
-        for tls in settings.tls.iter().chain(tls_in_force) {
-            named.extend([tls.cert.clone(), tls.key.clone()]);
-            named.extend(tls.crl.clone());
-        }
-        if let Some(identity) = &settings.identity {
-            named.extend(identity.issuer.iter().filter_map(|i| i.jwks_file.clone()));
-        }
+    pub fn for_settings(mut self, settings: &Settings, also: &AlsoWatch<'_>) -> Self {
+        let mut named: Vec<PathBuf> = settings.tls.iter().flat_map(TlsSettings::files).collect();
+        named.extend(settings.jwks_files());
+        named.extend(also.in_force.iter().cloned());
         // Of the settings file's names, the one in force alone: a reload on
         // a change reads no other (only SIGHUP looks them up again).
-        let in_force = self.settings_file_used();
+        let settings_file = self.settings_file_used();
+        let looking = also.every_settings_file;
         self.0.retain(|(path, _)| {
-            in_force.as_deref() == Some(path.as_path()) || named.contains(path)
+            settings_file.as_deref() == Some(path.as_path())
+                || named.contains(path)
+                || (looking
+                    && SETTINGS_FILES
+                        .iter()
+                        .any(|(name, _)| path.as_path() == Path::new(name)))
         });
         for path in named {
             if !self.0.iter().any(|(held, _)| *held == path) {
@@ -1645,6 +1672,19 @@ impl WatchedFiles {
         }
         self
     }
+}
+
+/// What [`WatchedFiles::for_settings`] watches besides the settings' own
+/// files.
+#[derive(Default)]
+pub struct AlsoWatch<'a> {
+    /// The files of the `[tls]` and `[identity]` the server runs with,
+    /// which the settings may no longer name (a new one waiting).
+    pub in_force: &'a [PathBuf],
+    /// Every settings file name the load looked at, not only the one used:
+    /// while a `SIGHUP`'s look goes on, a file that disappeared, or one
+    /// appearing under an earlier name, is a change.
+    pub every_settings_file: bool,
 }
 
 fn look_at(path: &Path) -> Seen {
@@ -1909,9 +1949,14 @@ fn ensure_known_keys(file: &impl config::Source) -> Result<(), config::ConfigErr
 /// the nesting separator, which would make every plain variable like
 /// `FERRITOR_KEYS_DATABASE_URL` silently ignored.
 fn environment() -> config::Environment {
-    config::Environment::with_prefix("FERRITOR")
+    let environment = config::Environment::with_prefix("FERRITOR")
         .prefix_separator("_")
-        .separator("__")
+        .separator("__");
+    // The tests' own: a variable set where they run never changes what
+    // they load (a test giving variables gives them with `source`).
+    #[cfg(test)]
+    let environment = environment.source(Some(config::Map::new()));
+    environment
 }
 
 fn read_watched(files: &mut WatchedFiles, path: &Path) -> Result<Vec<u8>, SecurityError> {
@@ -2008,8 +2053,14 @@ impl Settings {
         }))
     }
 
-    /// The rate limits as configured, the defaults filled in (see
-    /// [`RateLimitSettings`]), or why they're invalid.
+    /// The `[identity]` issuers' JWKS files, which a reload reads.
+    pub fn jwks_files(&self) -> Vec<PathBuf> {
+        self.identity
+            .iter()
+            .flat_map(|identity| identity.issuer.iter().filter_map(|i| i.jwks_file.clone()))
+            .collect()
+    }
+
     /// `[identity]`, checked: `None` if it's absent. Secured mode only. Each
     /// issuer's name is the first segment of every identity it maps to, so
     /// names are unique and none may be the first segment of a config
@@ -2128,6 +2179,8 @@ impl Settings {
         }
     }
 
+    /// The rate limits as configured, the defaults filled in (see
+    /// [`RateLimitSettings`]), or why they're invalid.
     pub fn limits(&self) -> Result<ratelimit::Limits, String> {
         let r = &self.rate_limit;
         let cap = r.server_max_in_flight.unwrap_or_else(|| {
@@ -2682,7 +2735,7 @@ mod tests {
         );
         // Renewed right after the read, before the reload is done.
         std::fs::write(&key, "k2").unwrap();
-        let watched = read.for_settings(&settings, None);
+        let watched = read.for_settings(&settings, &AlsoWatch::default());
         assert_ne!(
             watched.again(),
             watched,
@@ -2695,8 +2748,8 @@ mod tests {
 
         // A CRL named but not read: looked at then; the key no longer
         // named, dropped.
-        let watched =
-            WatchedFiles::default().for_settings(&secured(&cert, &cert, Some(&crl)), None);
+        let watched = WatchedFiles::default()
+            .for_settings(&secured(&cert, &cert, Some(&crl)), &AlsoWatch::default());
         assert!(matches!(
             seen(&watched, Path::new(&crl)),
             Some(Seen::Content(_))
@@ -2704,6 +2757,38 @@ mod tests {
         assert_eq!(seen(&watched, Path::new(&key)), None);
         std::fs::write(&crl, "r2").unwrap();
         assert_ne!(watched.again(), watched);
+        // While a SIGHUP's look goes on, every settings file name it looked
+        // at stays watched, a missing one too.
+        let looked = WatchedFiles(vec![(PathBuf::from("ferritor.toml"), Seen::Missing)]);
+        let held = |every_settings_file| {
+            looked
+                .clone()
+                .for_settings(
+                    &secured(&cert, &cert, None),
+                    &AlsoWatch {
+                        every_settings_file,
+                        ..AlsoWatch::default()
+                    },
+                )
+                .0
+                .iter()
+                .any(|(path, _)| path == Path::new("ferritor.toml"))
+        };
+        assert!(held(true));
+        assert!(!held(false));
+        // A file the server runs with that the settings no longer name (a
+        // [tls] or [identity] held back): watched all the same.
+        let watched = WatchedFiles::default().for_settings(
+            &secured(&cert, &cert, None),
+            &AlsoWatch {
+                in_force: &[PathBuf::from(&crl)],
+                ..AlsoWatch::default()
+            },
+        );
+        assert!(matches!(
+            seen(&watched, Path::new(&crl)),
+            Some(Seen::Content(_))
+        ));
 
         // Read twice by one load, different each time: a change whatever
         // the file holds next.
@@ -2724,7 +2809,8 @@ mod tests {
         assert_ne!(read.again(), read);
 
         // A load that stopped early: what it read, the rest as given.
-        let others = WatchedFiles::default().for_settings(&secured(&cert, &key, None), None);
+        let others = WatchedFiles::default()
+            .for_settings(&secured(&cert, &key, None), &AlsoWatch::default());
         let mut partial = WatchedFiles::default();
         partial.read(Path::new(&cert)).unwrap();
         std::fs::write(&cert, "c4").unwrap();
@@ -3158,6 +3244,39 @@ mod tests {
         assert_eq!(reload.settings.tls.as_ref().unwrap().crl, None);
         assert_eq!(reload.settings.policy[0].actions, [Action::Status]);
         assert!(reload.kept("max_versions").is_some());
+        Ok(())
+    }
+
+    /// What the server didn't put in force goes back into the settings in
+    /// force (`keep`: set or taken out as it was, any case), so a later
+    /// reload falling back to them holds it back again: a CRL's removal the
+    /// server refused never comes in with the next edit.
+    #[test]
+    fn keep_puts_back_what_the_server_refused() -> TestResult<()> {
+        let with_crl = TLS.replace("[tls]", "[tls]\ncrl = \"crl.pem\"");
+        let before = file_of(&format!("{DATABASES}max_versions = 10\n{with_crl}{POLICY}"))?;
+        let wider = "[[policy]]\nidentity = \"ops/bob\"\nactions = [\"status\"]\n";
+        let loaded = file_of(&format!(
+            "{DATABASES}max_versions = 10\n{TLS}{wider}[quota]\nmax_paths_per_namespace = 5\n"
+        ))?;
+        let mut running = loaded.clone();
+        running.keep("policy", &before);
+        running.keep("TLS", &before);
+        running.keep("quota", &before);
+        assert_eq!(running.0.get("policy"), before.0.get("policy"));
+        assert_eq!(running.0.get("tls"), before.0.get("tls"));
+        assert!(!running.0.contains_key("quota"), "taken out, as it was");
+        let broken_policy = "[[policy]]\nidentity = \"ops/bob\"\nactions = [\"fly\"]\n";
+        let edited = file_of(&format!(
+            "{DATABASES}max_versions = 4\n{TLS}{broken_policy}"
+        ))?;
+        let reload = Settings::reload_from(edited, &running).unwrap();
+        assert!(reload.kept("tls").is_some(), "{:?}", reload.kept);
+        assert_eq!(
+            reload.settings.tls.as_ref().unwrap().crl,
+            Some(PathBuf::from("crl.pem")),
+            "the CRL stays"
+        );
         Ok(())
     }
 
@@ -3878,6 +3997,25 @@ mod tests {
         ])
         .unwrap_err();
         assert!(error.contains("must be at most 300"), "{error}");
+    }
+
+    /// A misspelled top-level variable is no setting (the CLI's share the
+    /// prefix); one naming a key inside a table is that table's unknown
+    /// key, refused as in the file.
+    #[test]
+    fn a_misspelled_key_inside_a_table_is_refused_from_the_environment_too() {
+        let databases = [
+            ("FERRITOR_KEYS_DATABASE_URL", "postgres://k"),
+            ("FERRITOR_DATA_DATABASE_URL", "postgres://d"),
+        ];
+        let with = |var: (&'static str, &'static str)| {
+            let mut vars = databases.to_vec();
+            vars.push(var);
+            from_env(&vars)
+        };
+        with(("FERRITOR_MAX_VERSION", "3")).unwrap();
+        let error = with(("FERRITOR_RATE_LIMIT__SPEED", "1")).unwrap_err();
+        assert!(error.contains("speed"), "{error}");
     }
 
     /// `[seal]`: the shares by default; AWS KMS with the region from the key's

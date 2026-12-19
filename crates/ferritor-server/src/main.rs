@@ -13,8 +13,8 @@ use ferritor_keystore::Keystore;
 use ferritor_server::audit::{AuditLog, Drain, Gate, PolicyReload};
 use ferritor_server::authz::StoredPolicies;
 use ferritor_server::config::{
-    self, CertificatePem, FileSettings, PrometheusListener, ReloadError, ReloadedPolicy, Settings,
-    SettingsLookup, TlsSettings, WatchedFiles,
+    self, AlsoWatch, CertificatePem, FileSettings, PrometheusListener, ReloadError, ReloadedPolicy,
+    Settings, SettingsLookup, TlsSettings, WatchedFiles,
 };
 use ferritor_server::crl::StaleWatch;
 use ferritor_server::destroy::Destroy;
@@ -34,7 +34,7 @@ use ferritor_server::schedule::{Schedule, Scheduler};
 use ferritor_server::seal::{Seal, SealError};
 use ferritor_server::secrets::Secrets;
 use ferritor_server::tls;
-use ferritor_server::tls::ServerTls;
+use ferritor_server::tls::{CrlChange, PreparedCertificate, PreparedCrls, ServerTls};
 use ferritor_server::watch::Watch;
 use ferritor_server::{error_chain, grpc, http, keyring, metrics};
 use secrecy::{ExposeSecret, SecretString};
@@ -228,7 +228,8 @@ const SETTINGS_CHECK: Duration = Duration::from_secs(5);
 /// What a reload starts from: the files to watch, which settings file is
 /// in force (`None`: none, the environment alone), and its settings in
 /// force, which a reload whose file doesn't load whole falls back to,
-/// setting by setting, and the `[tls]` table the server runs with.
+/// setting by setting (what the server runs with, never a setting it
+/// refused), and the `[tls]` table it runs with.
 struct Watching {
     files: WatchedFiles,
     settings_file: Option<PathBuf>,
@@ -404,7 +405,6 @@ async fn keep_reloading(
             tracing::error!(%error, "`{key}` NOT RELOADED: still running the previous one");
         }
         let settings = &reload.settings;
-        file_in_force = reload.file.clone();
         match settings.limits() {
             Ok(limits) => {
                 tracing::info!("reloaded the rate limits");
@@ -449,15 +449,17 @@ async fn keep_reloading(
                 );
             }
         }
-        match settings.quotas() {
+        let quotas_in = match settings.quotas() {
             Ok(limits) => {
                 log_quotas(settings, "reloaded the quotas");
                 quotas.reload(limits);
+                true
             }
             Err(error) => {
                 tracing::error!(%error, "QUOTAS NOT RELOADED: still running the previous ones");
+                false
             }
-        }
+        };
         match settings.generate_profiles() {
             Ok(loaded) => {
                 tracing::info!(
@@ -502,9 +504,128 @@ async fn keep_reloading(
             (Some(_), None) => prepare_identity(settings, exchange.as_deref(), &mut read),
             (None, _) => Ok(IdentityReload::Nothing),
         };
-        // Whether the [[policy]] went in (or was in already): a [tls]
-        // change waits for it.
-        let (fetch, policy_in) = match (policy, identity) {
+        // Whether the [[policy]] is to go in (or is in already), decided
+        // before anything is put in force: a [tls] change waits for it.
+        let policy_goes_in = match &policy {
+            Err(_) => false,
+            Ok(PolicyStep::InForce | PolicyStep::Pending(None)) => true,
+            Ok(PolicyStep::Pending(Some(reloaded))) => {
+                in_force(reloaded, &gate)
+                    || matches!(
+                        identity,
+                        Ok(IdentityReload::Nothing | IdentityReload::Prepared(..))
+                    )
+                    || narrows(reloaded, &gate)
+            }
+        };
+        // The [tls] files read and checked, nothing in force yet.
+        let mut tls_plan = tls.as_ref().map(|tls| {
+            stage_reload_tls(
+                settings.tls.as_ref(),
+                tls_in_force.as_ref(),
+                policy_goes_in,
+                tls,
+                &gate,
+                &mut read,
+            )
+        });
+        // A [[policy]] giving grants waits for this reload's CRLs: the
+        // [tls] it asked for (not one the load kept back), its CRLs loaded;
+        // and its [identity] with it. One taking grants away, or the one in
+        // force, never waits.
+        let tls_table_in =
+            reload.kept("tls").is_none() && tls_plan.as_ref().is_none_or(|plan| plan.asked_in);
+        let mut policy = match policy {
+            Ok(PolicyStep::Pending(Some(reloaded)))
+                if policy_goes_in && !tls_table_in && !in_force(&reloaded, &gate) =>
+            {
+                Err(
+                    "not reloaded: this reload's [tls] didn't go in whole, and it allows what \
+                     the [[policy]] in force doesn't"
+                        .to_owned(),
+                )
+            }
+            policy => policy,
+        };
+        // The CRLs and the grants in the order that never, even for a
+        // moment, lets in what neither the old pair nor the new allows:
+        // refusals added before grants, grants taken away before refusals
+        // dropped. A [[policy]] both giving and taking grants away with
+        // CRLs both adding and dropping refusals has no such order: it
+        // waits, and so does a new [tls] table it came with.
+        let mut policy_first = false;
+        if policy_goes_in
+            && let Ok(PolicyStep::Pending(Some(reloaded))) = &policy
+            && !in_force(reloaded, &gate)
+            && let (Some(tls), Some(plan)) = (&tls, &mut tls_plan)
+            && let Some(crls) = &plan.crls
+        {
+            match crls.change_from(tls) {
+                CrlChange::Tightens => {}
+                _ if widens(reloaded, &gate) => {}
+                CrlChange::Relaxes => policy_first = true,
+                CrlChange::Both => {
+                    policy = Err(
+                        "not reloaded: it gives some grants and takes others away, and \
+                         this reload's CRLs refuse some certificates and let others in, so \
+                         neither can go in first; change them in reloads of their own"
+                            .to_owned(),
+                    );
+                    if plan.table.as_ref() != tls_in_force.as_ref() {
+                        tracing::error!(
+                            "[tls] NOT RELOADED: it waits for the [[policy]] it came with; the \
+                             files of the [tls] in force read again"
+                        );
+                        *plan = stage_in_force(tls_in_force.as_ref(), tls, &gate, &mut read);
+                    }
+                }
+            }
+        }
+        // While this reload's [[policy]] doesn't go in, its CRLs never let
+        // in a certificate refused now: the grants it took away may be what
+        // made that safe. Refusing more goes in whatever the policy does.
+        if (!policy_goes_in || policy.is_err())
+            && let (Some(tls), Some(plan)) = (&tls, &mut tls_plan)
+            && plan
+                .crls
+                .take_if(|crls| crls.change_from(tls) != CrlChange::Tightens)
+                .is_some()
+        {
+            let error = "not reloaded: it would let in client certificates refused now, and \
+                         the [[policy]] it came with didn't go in"
+                .to_owned();
+            tracing::error!(%error, "CRL NOT RELOADED: still checking against the previous one");
+            gate.revocation_reloaded(Err(error));
+        }
+        // Whether the table the plan asked for went in (or none was asked).
+        let mut commit_staged = |plan: &mut Option<TlsPlan>| {
+            let (Some(tls), Some(plan)) = (&tls, plan) else {
+                return true;
+            };
+            let whole = plan.table != tls_in_force;
+            let committed = commit_tls(plan, whole, tls, &gate);
+            if committed {
+                tls_in_force = plan.table.clone();
+            }
+            committed
+        };
+        // A new table that didn't go in after all (its certificate expired
+        // as it went in) took its CRLs with it: a [[policy]] giving grants
+        // waits for them, as above. (One going in first only gave its CRLs
+        // the chance to refuse less: they still refuse as they did.)
+        if !policy_first
+            && !commit_staged(&mut tls_plan)
+            && let Ok(PolicyStep::Pending(Some(reloaded))) = &policy
+            && !in_force(reloaded, &gate)
+        {
+            policy = Err(
+                "not reloaded: this reload's [tls] didn't go in whole, and it allows what the \
+                 [[policy]] in force doesn't"
+                    .to_owned(),
+            );
+        }
+        // What went in: the [[policy]] (or was in already), and [identity].
+        let (fetch, policy_in, identity_in) = match (policy, identity) {
             (Ok(policy), Ok(IdentityReload::Added)) => {
                 let policy_in = match policy {
                     PolicyStep::Pending(policy) => apply_policy_alone(
@@ -514,7 +635,11 @@ async fn keep_reloading(
                     ),
                     PolicyStep::InForce => true,
                 };
-                (apply_identity(IdentityReload::Added, &gate), policy_in)
+                (
+                    apply_identity(IdentityReload::Added, &gate),
+                    policy_in,
+                    false,
+                )
             }
             (Ok(policy), Ok(identity)) => {
                 // What [identity] admits goes in with the [[policy]], in one
@@ -540,29 +665,33 @@ async fn keep_reloading(
                         }
                     }
                 }
-                (apply_identity(identity, &gate), true)
+                (apply_identity(identity, &gate), true, true)
             }
             (Err(error), identity) => {
                 tracing::error!(%error, "POLICY NOT RELOADED: still running the previous one");
                 gate.reload_policy(PolicyReload::Failed(error.clone()));
-                match identity {
+                let identity_in = match identity {
                     Ok(IdentityReload::Prepared(..)) => {
                         let error = format!(
-                            "not reloaded without the [[policy]], which didn't load: {error}"
+                            "not reloaded without the [[policy]], which didn't go in: {error}"
                         );
                         tracing::error!(%error, "[identity] NOT RELOADED: still running the previous one");
                         gate.identity_reloaded(Err(error));
+                        false
                     }
                     Err(error) => {
                         tracing::error!(%error, "[identity] NOT RELOADED: still running the previous one");
                         gate.identity_reloaded(Err(error));
+                        false
                     }
                     // Nothing to put in force, or added: it takes a restart.
                     Ok(identity) => {
+                        let nothing = matches!(identity, IdentityReload::Nothing);
                         apply_identity(identity, &gate);
+                        nothing
                     }
-                }
-                (false, false)
+                };
+                (false, false, identity_in)
             }
             (Ok(policy), Err(error)) => {
                 tracing::error!(%error, "[identity] NOT RELOADED: still running the previous one");
@@ -575,18 +704,11 @@ async fn keep_reloading(
                     ),
                     PolicyStep::InForce => true,
                 };
-                (false, policy_in)
+                (false, policy_in, false)
             }
         };
-        if let Some(tls) = &tls {
-            tls_in_force = reload_tls(
-                settings.tls.as_ref(),
-                tls_in_force,
-                policy_in,
-                tls,
-                &gate,
-                &mut read,
-            );
+        if policy_first {
+            commit_staged(&mut tls_plan);
         }
         // In a task of its own: a slow issuer holds up neither this
         // reload nor the next.
@@ -594,87 +716,259 @@ async fn keep_reloading(
             let exchange = Arc::clone(exchange);
             tokio::spawn(async move { exchange.fetch_keys().await });
         }
-        watched = read.for_settings(settings, tls_in_force.as_ref());
+        // An [identity] that didn't go in leaves the one in force, its JWKS
+        // files read again where they are (a rotation there still lands).
+        if !identity_in && let Some(exchange) = &exchange {
+            match exchange.prepare(Some(exchange.identity_in_force()), &mut read) {
+                Ok(prepared) => {
+                    exchange.apply(prepared);
+                    tracing::info!("the [identity] in force: its JWKS files read again");
+                }
+                Err(error) => {
+                    tracing::error!(
+                        %error,
+                        "the [identity] in force: its JWKS files didn't load, its keys as they were"
+                    );
+                }
+            }
+        }
+        // The settings in force are what the server runs with: a setting
+        // it refused stays as it was there, so a later reload falling back
+        // to them never takes it for in force (a CRL's removal held back,
+        // say, never comes in with another edit).
+        let mut running = reload.file.clone();
+        if !policy_in {
+            running.keep("policy", &file_in_force);
+        }
+        if !identity_in {
+            running.keep("identity", &file_in_force);
+        }
+        if tls.is_some() && tls_in_force.as_ref() != settings.tls.as_ref() {
+            running.keep("tls", &file_in_force);
+        }
+        if !quotas_in {
+            running.keep("quota", &file_in_force);
+        }
+        // Unless that doesn't load (a mode change refused, say, its other
+        // settings in with the old [tls] and [[policy]]): then the previous
+        // ones stay, which hold nothing the server doesn't run with.
+        if running.loads() {
+            file_in_force = running;
+        }
+        // The files of the [tls] and [identity] in force too, read again
+        // above while a new one waits.
+        let mut in_force_files: Vec<PathBuf> =
+            tls_in_force.iter().flat_map(TlsSettings::files).collect();
+        if let Some(exchange) = &exchange {
+            in_force_files.extend(exchange.identity_in_force().jwks_files());
+        }
+        watched = read.for_settings(
+            settings,
+            &AlsoWatch {
+                in_force: &in_force_files,
+                every_settings_file: finding,
+            },
+        );
     }
 }
 
-/// The `[tls]` table to run with after a reload, its files reloaded:
-/// `new` (the settings') only if this reload's `[[policy]]` went in
-/// (`policy_in`: dropping a CRL may lean on rules taking the revoked
-/// identities' grants away, which mustn't be left out while the CRL goes)
-/// and its files load; else the table in force, its files read again where
-/// they are, so a certificate renewed or a revocation published there still
-/// lands, and the next reload tries the new table again.
-fn reload_tls(
+/// A reload's `[tls]`: the table to run with, its certificate and CRLs
+/// staged (`None`: that part didn't load, and the one in force stays), and
+/// whether it's the table this reload asked for, its CRLs loaded.
+struct TlsPlan {
+    table: Option<TlsSettings>,
+    certificate: Option<PreparedCertificate>,
+    crls: Option<PreparedCrls>,
+    asked_in: bool,
+}
+
+/// The `[tls]` table to run with after a reload, its files staged. `new`
+/// (the settings') only if this reload's `[[policy]]` goes in (`policy_in`:
+/// dropping a CRL may lean on rules taking the revoked identities' grants
+/// away, which mustn't be left out while the CRL goes) and its files all
+/// load: a new table goes in whole or not at all. Else the table in force,
+/// its files read again where they are, each part on its own (a renewed
+/// certificate never waits for a broken CRL file, nor a revocation for a
+/// broken certificate file), and the next reload tries the new table again.
+/// Every failure is logged and audited here.
+fn stage_reload_tls(
     new: Option<&TlsSettings>,
-    in_force: Option<TlsSettings>,
+    in_force: Option<&TlsSettings>,
     policy_in: bool,
     tls: &ServerTls,
     gate: &Gate,
     files: &mut WatchedFiles,
-) -> Option<TlsSettings> {
-    let Some(new) = new else {
-        let error = "the settings no longer have [tls]: changing modes needs a restart".to_owned();
-        tracing::error!(%error, "CERTIFICATE NOT RELOADED: still presenting the previous one");
-        gate.certificate_reloaded(Err(error.clone()));
-        tracing::error!(%error, "CRL NOT RELOADED: still checking against the previous one");
-        gate.revocation_reloaded(Err(error));
-        return in_force;
-    };
-    match in_force {
-        Some(old) if *new != old => {
-            if !policy_in {
-                tracing::error!(
-                    "[tls] NOT RELOADED: it waits for the [[policy]] it came with, which didn't \
-                     go in; the files of the [tls] in force read again"
-                );
-            } else if reload_tls_files(new, tls, gate, files) {
-                return Some(new.clone());
-            } else {
-                tracing::error!(
-                    "[tls] NOT RELOADED: its files didn't load; the files of the [tls] in force \
-                     read again"
-                );
-            }
-            reload_tls_files(&old, tls, gate, files);
-            Some(old)
+) -> TlsPlan {
+    let asked = match (new, in_force) {
+        (None, _) => {
+            tracing::error!(
+                "[tls] NOT RELOADED: the settings no longer have it, and changing modes needs a \
+                 restart; the files of the [tls] in force read again"
+            );
+            None
         }
-        _ => {
-            reload_tls_files(new, tls, gate, files);
-            Some(new.clone())
+        (Some(new), Some(old)) if new != old && !policy_in => {
+            tracing::error!(
+                "[tls] NOT RELOADED: it waits for the [[policy]] it came with, which didn't go \
+                 in; the files of the [tls] in force read again"
+            );
+            None
+        }
+        (Some(new), _) => Some(new),
+    };
+    let Some(new) = asked else {
+        return stage_in_force(in_force, tls, gate, files);
+    };
+    let staged = stage_tls(new, tls, files);
+    if in_force.is_none_or(|old| old == new) {
+        return plan_from(staged, Some(new.clone()), true, gate);
+    }
+    match staged {
+        StagedTls {
+            certificate: Ok(certificate),
+            crls: Ok(crls),
+        } => TlsPlan {
+            table: Some(new.clone()),
+            certificate: Some(certificate),
+            crls: Some(crls),
+            asked_in: true,
+        },
+        StagedTls { certificate, crls } => {
+            tracing::error!(
+                "[tls] NOT RELOADED: its files didn't load; the files of the [tls] in force read \
+                 again"
+            );
+            let certificate = certificate.err().unwrap_or_else(|| {
+                "not reloaded: the new [tls] table's CRL file didn't load".to_owned()
+            });
+            let crl = crls.err().unwrap_or_else(|| {
+                "not reloaded: the new [tls] table's certificate didn't load".to_owned()
+            });
+            report_certificate(Err(certificate), gate);
+            report_crls(Err(crl), gate);
+            stage_in_force(in_force, tls, gate, files)
         }
     }
 }
 
-/// The server certificate and key, and the CRLs, of `table`, read through
-/// `files`: whether both went in.
-fn reload_tls_files(
-    table: &TlsSettings,
+/// The `[tls]` table in force, its files read again where they are and
+/// staged, each part on its own.
+fn stage_in_force(
+    in_force: Option<&TlsSettings>,
     tls: &ServerTls,
     gate: &Gate,
     files: &mut WatchedFiles,
-) -> bool {
-    let reloaded = table
-        .certificate(files)
-        .map_err(|e| error_chain(&e))
-        .and_then(|CertificatePem { cert, key }| {
-            tls.reload_certificate(&cert, &key)
-                .map_err(|e| error_chain(&e))
-        });
-    match &reloaded {
-        Ok(fingerprint) => {
-            tracing::info!(fingerprint, "reloaded the server certificate");
+) -> TlsPlan {
+    match in_force {
+        Some(table) => plan_from(
+            stage_tls(table, tls, files),
+            Some(table.clone()),
+            false,
+            gate,
+        ),
+        None => TlsPlan {
+            table: None,
+            certificate: None,
+            crls: None,
+            asked_in: false,
+        },
+    }
+}
+
+/// A plan of `table`'s staged parts, each failure logged and audited.
+fn plan_from(staged: StagedTls, table: Option<TlsSettings>, asked: bool, gate: &Gate) -> TlsPlan {
+    let certificate = staged
+        .certificate
+        .map_err(|error| report_certificate(Err(error), gate))
+        .ok();
+    let crls = staged
+        .crls
+        .map_err(|error| report_crls(Err(error), gate))
+        .ok();
+    TlsPlan {
+        table,
+        certificate,
+        asked_in: asked && crls.is_some(),
+        crls,
+    }
+}
+
+/// A `[tls]` table's certificate and CRLs, read and checked, not yet in
+/// force: each, or why it didn't load.
+struct StagedTls {
+    certificate: Result<PreparedCertificate, String>,
+    crls: Result<PreparedCrls, String>,
+}
+
+/// The server certificate and key, and the CRLs, of `table`, read through
+/// `files` and checked, nothing put in force. Every file is read before
+/// anything is checked, the certificate's validity last (and again when it
+/// goes in).
+fn stage_tls(table: &TlsSettings, tls: &ServerTls, files: &mut WatchedFiles) -> StagedTls {
+    let pem = table.certificate(files).map_err(|e| error_chain(&e));
+    let crl_pem = table.crl_pem(files).map_err(|e| error_chain(&e));
+    let crls = crl_pem.and_then(|pem| {
+        tls.prepare_crls(pem.as_deref())
+            .map_err(|e| error_chain(&e))
+    });
+    let certificate = pem.and_then(|CertificatePem { cert, key }| {
+        tls.prepare_certificate(&cert, &key)
+            .map_err(|e| error_chain(&e))
+    });
+    StagedTls { certificate, crls }
+}
+
+/// Puts a plan's staged parts in force, and logs and audits each; whether
+/// its table is the one in force now. A new table (`whole`) goes in whole:
+/// its certificate first, and if that expired since it was read, nothing
+/// (the table in force stays, its files as they were). The table in force,
+/// each part on its own, the CRLs first.
+fn commit_tls(plan: &mut TlsPlan, whole: bool, tls: &ServerTls, gate: &Gate) -> bool {
+    let expired = |e: tls::TlsSetupError| format!("expired since it was read: {}", error_chain(&e));
+    if whole {
+        let (Some(certificate), Some(crls)) = (plan.certificate.take(), plan.crls.take()) else {
+            return false;
+        };
+        match tls.commit_certificate(certificate).map_err(expired) {
+            Ok(fingerprint) => {
+                report_crls(Ok(tls.commit_crls(crls)), gate);
+                report_certificate(Ok(fingerprint), gate);
+                true
+            }
+            Err(error) => {
+                tracing::error!("[tls] NOT RELOADED: its certificate expired as it went in");
+                report_certificate(Err(error), gate);
+                report_crls(
+                    Err("not reloaded: the new [tls] table's certificate expired".to_owned()),
+                    gate,
+                );
+                false
+            }
         }
+    } else {
+        if let Some(crls) = plan.crls.take() {
+            report_crls(Ok(tls.commit_crls(crls)), gate);
+        }
+        if let Some(certificate) = plan.certificate.take() {
+            report_certificate(tls.commit_certificate(certificate).map_err(expired), gate);
+        }
+        true
+    }
+}
+
+/// Logs and audits a certificate reload.
+fn report_certificate(reloaded: Result<String, String>, gate: &Gate) {
+    match &reloaded {
+        Ok(fingerprint) => tracing::info!(fingerprint, "reloaded the server certificate"),
         Err(error) => {
             tracing::error!(%error, "CERTIFICATE NOT RELOADED: still presenting the previous one");
         }
     }
-    let certificate = reloaded.is_ok();
     gate.certificate_reloaded(reloaded);
-    let reloaded = table
-        .crl_pem(files)
-        .map_err(|e| error_chain(&e))
-        .and_then(|pem| tls.reload_crl(pem.as_deref()).map_err(|e| error_chain(&e)));
+}
+
+/// Logs and audits a CRL reload.
+fn report_crls(reloaded: Result<Option<Vec<ferritor_server::crl::CrlInfo>>, String>, gate: &Gate) {
     match &reloaded {
         Ok(Some(crls)) => tracing::info!(
             crls = crls.len(),
@@ -686,9 +980,7 @@ fn reload_tls_files(
             tracing::error!(%error, "CRL NOT RELOADED: still checking against the previous one");
         }
     }
-    let revocation = reloaded.is_ok();
     gate.revocation_reloaded(reloaded);
-    certificate && revocation
 }
 
 /// Logs the quotas in force: the default, and how many namespaces have
@@ -737,6 +1029,18 @@ fn narrows(reloaded: &ReloadedPolicy, gate: &Gate) -> bool {
             .authz
             .as_policy()
             .is_some_and(|before| new.only_narrows(before))
+    })
+}
+
+/// Whether `reloaded` only gives grants: the `[[policy]]` in force takes
+/// none away from it (`Policy::only_narrows`, the other way round).
+fn widens(reloaded: &ReloadedPolicy, gate: &Gate) -> bool {
+    reloaded.authz.as_policy().is_some_and(|new| {
+        gate.in_force()
+            .current()
+            .authz
+            .as_policy()
+            .is_some_and(|before| before.only_narrows(new))
     })
 }
 
@@ -1396,7 +1700,7 @@ async fn main() -> anyhow::Result<()> {
         hangup,
         Watching {
             settings_file,
-            files: read.for_settings(&settings, None),
+            files: read.for_settings(&settings, &AlsoWatch::default()),
             in_force: file_settings,
             tls: settings.tls.clone(),
         },

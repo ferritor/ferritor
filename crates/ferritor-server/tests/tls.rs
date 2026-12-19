@@ -526,6 +526,60 @@ async fn a_bad_crl_is_refused_and_the_current_one_stays() {
     env.destroy().await.unwrap();
 }
 
+/// A reload prepares the certificate and the CRLs, then commits them:
+/// until the commit nothing changes. Prepared CRLs say how they'd change
+/// what's refused.
+#[tokio::test]
+async fn prepared_certificates_and_crls_go_in_only_when_committed() {
+    let env = Env::start(AGE).await.unwrap();
+    let (alice, bob) = (
+        env.ca.client("ops/alice").unwrap(),
+        env.ca.client("ops/bob").unwrap(),
+    );
+    let before = presented(&env, &bob).await.unwrap();
+    let renewed = env.ca.server().unwrap();
+    let certificate = env
+        .tls
+        .prepare_certificate(renewed.cert.as_bytes(), renewed.key.as_bytes())
+        .unwrap();
+    let crl = env.ca.crl(&[&alice], tomorrow()).unwrap();
+    let crls = env.tls.prepare_crls(Some(crl.as_bytes())).unwrap();
+    assert!(
+        env.tls
+            .prepare_crls(Some(b"not a CRL"))
+            .is_err_and(|e| matches!(e, tls::TlsSetupError::Crl(_)))
+    );
+    assert_eq!(presented(&env, &bob).await.unwrap(), before, "not yet");
+    assert_eq!(env.tls.crls(), None, "not yet");
+    env.status(Some(&alice)).await.unwrap().unwrap();
+
+    let crls = env.tls.commit_crls(crls);
+    let fingerprint = env.tls.commit_certificate(certificate).unwrap();
+    assert_ne!(fingerprint, before);
+    assert_eq!(presented(&env, &bob).await.unwrap(), fingerprint);
+    assert_eq!(env.tls.crls(), crls);
+    assert!(env.status(Some(&alice)).await.unwrap().is_err());
+
+    // How the next CRLs would change revocation, from Alice's alone.
+    let change = |revoked: &[&ferritor_testkit::pki::Pem]| {
+        let crl = env.ca.crl(revoked, tomorrow()).unwrap();
+        env.tls
+            .prepare_crls(Some(crl.as_bytes()))
+            .unwrap()
+            .change_from(&env.tls)
+    };
+    assert_eq!(change(&[&alice]), tls::CrlChange::Tightens);
+    assert_eq!(change(&[&alice, &bob]), tls::CrlChange::Tightens);
+    assert_eq!(change(&[]), tls::CrlChange::Relaxes);
+    // No CRL at all lets in what an empty one refuses: an unknown status.
+    assert_eq!(change(&[&bob]), tls::CrlChange::Both);
+    assert_eq!(
+        env.tls.prepare_crls(None).unwrap().change_from(&env.tls),
+        tls::CrlChange::Relaxes
+    );
+    env.destroy().await.unwrap();
+}
+
 /// At startup a CRL is checked the same way: one from elsewhere is a clear
 /// error, not a server whose handshakes all fail.
 #[tokio::test]
