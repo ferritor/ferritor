@@ -82,21 +82,22 @@ wait_for() {
   done
 }
 
-# retried <pod> <volumes> <times>: the kubelet has tried to mount each of
-# the pod's <volumes> volumes, and failed, at least <times> times (its
-# FailedMount events, counted per volume: one event per volume and message).
+# retried <pod> <times> <volume>…: the kubelet has tried to mount each named
+# volume of the pod, and failed, at least <times> times (its FailedMount
+# events, one per volume and message, counted per volume; other volumes'
+# events, the service account token's say, aren't counted).
 retried() {
-  local events
+  local pod=$1 times=$2 events
+  shift 2
   events=$(kubectl -n billing get events \
-    --field-selector "involvedObject.name=$1,reason=FailedMount" \
+    --field-selector "involvedObject.name=$pod,reason=FailedMount" \
     -o jsonpath='{range .items[*]}{.count}{" "}{.message}{"\n"}{end}') || return 1
-  awk -v volumes="$2" -v times="$3" '
-    match($0, /volume "[^"]+"/) { tries[substr($0, RSTART, RLENGTH)] += ($1 + 0 > 0 ? $1 : 1) }
-    END {
-      n = 0
-      for (v in tries) { if (tries[v] < times) exit 1; n++ }
-      exit n < volumes
-    }' <<<"$events"
+  awk -v times="$times" -v names="$*" '
+    BEGIN { n = split(names, wanted, " ") }
+    match($0, /volume "[^"]+"/) {
+      tries[substr($0, RSTART + 8, RLENGTH - 9)] += ($1 + 0 > 0 ? $1 : 1)
+    }
+    END { for (i = 1; i <= n; i++) if (tries[wanted[i]] < times) exit 1 }' <<<"$events"
 }
 
 for tool in k3d kubectl helm openssl docker; do
@@ -587,7 +588,7 @@ log "check: a denied path (an object's, a template's input) keeps its pod waitin
 pod denied denied denied-template
 # Through the kubelet's retries (0.5 s doubling): each answered by the
 # provider from memory, the server asked once.
-wait_for 120 "the kubelet retrying pod denied's mounts" retried denied 2 4
+wait_for 120 "the kubelet retrying pod denied's mounts" retried denied 4 denied denied-template
 [ "$(phase denied)" = Pending ] || fail "pod denied is $(phase denied), not waiting"
 kubectl -n billing get events --field-selector involvedObject.name=denied |
   grep -q PermissionDenied || fail "pod denied: no PermissionDenied mount event"
@@ -601,7 +602,7 @@ ferritor seal >/dev/null
 pod sealed prefix objects
 # Refused, and tried again (a refusal taken for a remount would have let it
 # start empty); waiting no longer keeps the kubelet's backoff short.
-wait_for 120 "the kubelet retrying pod sealed's mounts" retried sealed 2 4
+wait_for 120 "the kubelet retrying pod sealed's mounts" retried sealed 4 prefix objects
 [ "$(phase sealed)" = Pending ] || fail "pod sealed is $(phase sealed) while the server is sealed"
 is api /var/prefix/db-password foo-v2 || fail "pod api lost its files while sealed"
 unseal
