@@ -431,16 +431,30 @@ as they were, each logged (`` `max_versions` NOT RELOADED ``): a value of
 the wrong type, a misspelled key, a value a check refuses, an unknown
 setting. A setting taken out of such a file stays too, until the file
 loads whole: it may be there misspelled (`[qouta]` for `[quota]`), and
-taking it away would put back its default (no quotas). Settings checked
-against each other go in whatever their order: a `[rotation_class]` age
-refused next to the old `rotation_warn_days` is tried again next to the new
-one. So a revocation, a renewed certificate or new CRLs go in beside a typo
-elsewhere. A `[[policy]]` that didn't load is audited as a failed policy
-reload, and `[identity]` waits for it, as ever, and so does a change to the
-`[tls]` table that came with it: dropping `crl` may lean on rules taking
-the revoked identities' grants away, so the CRLs in force stay until the
-policy loads. A certificate or CRL file rewritten in place isn't a
-change to `[tls]`: it's reloaded whatever the policy does. A file that doesn't parse at all (a
+taking it away would put back its default (no quotas). A setting refused
+next to another's old value is tried again once that one's new value is
+in: a `[rotation_class]` age refused next to the old `rotation_warn_days`
+goes in after the new one. Settings valid only together, each refused
+alone (two listeners swapping addresses), aren't tried together: they
+wait for the file to load whole. So a revocation, a renewed certificate
+or new CRLs go in beside a typo elsewhere. A `[[policy]]` that didn't load
+is audited as a failed policy reload, and `[identity]` waits for it, as
+ever.
+
+A change to the `[tls]` table waits for the `[[policy]]` it came with to
+go in, not just to load: one that didn't load, was taken out of the file,
+or was held back (it allows something new and `[identity]` couldn't go in
+with it) keeps the `[tls]` in force too (`` [tls] NOT RELOADED ``).
+Dropping `crl` may lean on rules taking the revoked identities' grants
+away, so the CRLs in force stay until those rules are. A new `[tls]` whose
+files don't load (a `crl` naming a file not there yet) leaves the one in
+force too. Either way the files of the `[tls]` in force are read again
+where they are and stay watched, so a renewed certificate or a revocation
+published there still goes in, and each reload tries the new table again.
+A certificate or CRL file rewritten in place isn't a change to `[tls]`:
+it's reloaded whatever the policy does.
+
+A file that doesn't parse at all (a
 TOML syntax error) reloads nothing; one that can't be read counts as no
 settings file, as above, and a load from the environment alone takes
 nothing out either unless it loads whole. Only a file that loads whole

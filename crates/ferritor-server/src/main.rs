@@ -14,7 +14,7 @@ use ferritor_server::audit::{AuditLog, Drain, Gate, PolicyReload};
 use ferritor_server::authz::StoredPolicies;
 use ferritor_server::config::{
     self, CertificatePem, FileSettings, PrometheusListener, ReloadError, ReloadedPolicy, Settings,
-    SettingsLookup, WatchedFiles,
+    SettingsLookup, TlsSettings, WatchedFiles,
 };
 use ferritor_server::crl::StaleWatch;
 use ferritor_server::destroy::Destroy;
@@ -228,11 +228,12 @@ const SETTINGS_CHECK: Duration = Duration::from_secs(5);
 /// What a reload starts from: the files to watch, which settings file is
 /// in force (`None`: none, the environment alone), and its settings in
 /// force, which a reload whose file doesn't load whole falls back to,
-/// setting by setting.
+/// setting by setting, and the `[tls]` table the server runs with.
 struct Watching {
     files: WatchedFiles,
     settings_file: Option<PathBuf>,
     in_force: FileSettings,
+    tls: Option<TlsSettings>,
 }
 
 /// On every SIGHUP, and whenever the settings file or a file it names
@@ -266,6 +267,7 @@ async fn keep_reloading(
         files: mut watched,
         settings_file: mut settings_in_use,
         in_force: mut file_in_force,
+        tls: mut tls_in_force,
     } = watching;
     // SIGHUP's own work in a task of its own, so a reload held up by a
     // file (a stuck network file system) never holds up the next signal's.
@@ -500,16 +502,19 @@ async fn keep_reloading(
             (Some(_), None) => prepare_identity(settings, exchange.as_deref(), &mut read),
             (None, _) => Ok(IdentityReload::Nothing),
         };
-        let fetch = match (policy, identity) {
+        // Whether the [[policy]] went in (or was in already): a [tls]
+        // change waits for it.
+        let (fetch, policy_in) = match (policy, identity) {
             (Ok(policy), Ok(IdentityReload::Added)) => {
-                if let PolicyStep::Pending(policy) = policy {
-                    apply_policy_alone(
+                let policy_in = match policy {
+                    PolicyStep::Pending(policy) => apply_policy_alone(
                         policy,
                         "[identity] was added: it takes effect on restart",
                         &gate,
-                    );
-                }
-                apply_identity(IdentityReload::Added, &gate)
+                    ),
+                    PolicyStep::InForce => true,
+                };
+                (apply_identity(IdentityReload::Added, &gate), policy_in)
             }
             (Ok(policy), Ok(identity)) => {
                 // What [identity] admits goes in with the [[policy]], in one
@@ -535,7 +540,7 @@ async fn keep_reloading(
                         }
                     }
                 }
-                apply_identity(identity, &gate)
+                (apply_identity(identity, &gate), true)
             }
             (Err(error), identity) => {
                 tracing::error!(%error, "POLICY NOT RELOADED: still running the previous one");
@@ -557,19 +562,31 @@ async fn keep_reloading(
                         apply_identity(identity, &gate);
                     }
                 }
-                false
+                (false, false)
             }
             (Ok(policy), Err(error)) => {
                 tracing::error!(%error, "[identity] NOT RELOADED: still running the previous one");
                 gate.identity_reloaded(Err(error.clone()));
-                if let PolicyStep::Pending(policy) = policy {
-                    apply_policy_alone(policy, &format!("[identity] didn't load: {error}"), &gate);
-                }
-                false
+                let policy_in = match policy {
+                    PolicyStep::Pending(policy) => apply_policy_alone(
+                        policy,
+                        &format!("[identity] didn't load: {error}"),
+                        &gate,
+                    ),
+                    PolicyStep::InForce => true,
+                };
+                (false, policy_in)
             }
         };
         if let Some(tls) = &tls {
-            reload_tls(settings, tls, &gate, &mut read);
+            tls_in_force = reload_tls(
+                settings.tls.as_ref(),
+                tls_in_force,
+                policy_in,
+                tls,
+                &gate,
+                &mut read,
+            );
         }
         // In a task of its own: a slow issuer holds up neither this
         // reload nor the next.
@@ -577,21 +594,73 @@ async fn keep_reloading(
             let exchange = Arc::clone(exchange);
             tokio::spawn(async move { exchange.fetch_keys().await });
         }
-        watched = read.for_settings(settings);
+        watched = read.for_settings(settings, tls_in_force.as_ref());
     }
 }
 
-/// The server certificate and key, and the CRLs, read through `files`.
-fn reload_tls(settings: &Settings, tls: &ServerTls, gate: &Gate, files: &mut WatchedFiles) {
-    let reloaded = match settings.certificate(files) {
-        Ok(Some(CertificatePem { cert, key })) => tls
-            .reload_certificate(&cert, &key)
-            .map_err(|e| error_chain(&e)),
-        Ok(None) => {
-            Err("the settings no longer have [tls]: changing modes needs a restart".to_owned())
-        }
-        Err(e) => Err(error_chain(&e)),
+/// The `[tls]` table to run with after a reload, its files reloaded:
+/// `new` (the settings') only if this reload's `[[policy]]` went in
+/// (`policy_in`: dropping a CRL may lean on rules taking the revoked
+/// identities' grants away, which mustn't be left out while the CRL goes)
+/// and its files load; else the table in force, its files read again where
+/// they are, so a certificate renewed or a revocation published there still
+/// lands, and the next reload tries the new table again.
+fn reload_tls(
+    new: Option<&TlsSettings>,
+    in_force: Option<TlsSettings>,
+    policy_in: bool,
+    tls: &ServerTls,
+    gate: &Gate,
+    files: &mut WatchedFiles,
+) -> Option<TlsSettings> {
+    let Some(new) = new else {
+        let error = "the settings no longer have [tls]: changing modes needs a restart".to_owned();
+        tracing::error!(%error, "CERTIFICATE NOT RELOADED: still presenting the previous one");
+        gate.certificate_reloaded(Err(error.clone()));
+        tracing::error!(%error, "CRL NOT RELOADED: still checking against the previous one");
+        gate.revocation_reloaded(Err(error));
+        return in_force;
     };
+    match in_force {
+        Some(old) if *new != old => {
+            if !policy_in {
+                tracing::error!(
+                    "[tls] NOT RELOADED: it waits for the [[policy]] it came with, which didn't \
+                     go in; the files of the [tls] in force read again"
+                );
+            } else if reload_tls_files(new, tls, gate, files) {
+                return Some(new.clone());
+            } else {
+                tracing::error!(
+                    "[tls] NOT RELOADED: its files didn't load; the files of the [tls] in force \
+                     read again"
+                );
+            }
+            reload_tls_files(&old, tls, gate, files);
+            Some(old)
+        }
+        _ => {
+            reload_tls_files(new, tls, gate, files);
+            Some(new.clone())
+        }
+    }
+}
+
+/// The server certificate and key, and the CRLs, of `table`, read through
+/// `files`: whether both went in.
+fn reload_tls_files(
+    table: &TlsSettings,
+    tls: &ServerTls,
+    gate: &Gate,
+    files: &mut WatchedFiles,
+) -> bool {
+    let reloaded = table
+        .certificate(files)
+        .map_err(|e| error_chain(&e))
+        .and_then(|CertificatePem { cert, key }| {
+            tls.reload_certificate(&cert, &key)
+                .map_err(|e| error_chain(&e))
+        });
     match &reloaded {
         Ok(fingerprint) => {
             tracing::info!(fingerprint, "reloaded the server certificate");
@@ -600,14 +669,12 @@ fn reload_tls(settings: &Settings, tls: &ServerTls, gate: &Gate, files: &mut Wat
             tracing::error!(%error, "CERTIFICATE NOT RELOADED: still presenting the previous one");
         }
     }
+    let certificate = reloaded.is_ok();
     gate.certificate_reloaded(reloaded);
-    let reloaded = match &settings.tls {
-        Some(tls_settings) => tls_settings
-            .crl_pem(files)
-            .map_err(|e| error_chain(&e))
-            .and_then(|pem| tls.reload_crl(pem.as_deref()).map_err(|e| error_chain(&e))),
-        None => Err("the settings no longer have [tls]: changing modes needs a restart".to_owned()),
-    };
+    let reloaded = table
+        .crl_pem(files)
+        .map_err(|e| error_chain(&e))
+        .and_then(|pem| tls.reload_crl(pem.as_deref()).map_err(|e| error_chain(&e)));
     match &reloaded {
         Ok(Some(crls)) => tracing::info!(
             crls = crls.len(),
@@ -619,7 +686,9 @@ fn reload_tls(settings: &Settings, tls: &ServerTls, gate: &Gate, files: &mut Wat
             tracing::error!(%error, "CRL NOT RELOADED: still checking against the previous one");
         }
     }
+    let revocation = reloaded.is_ok();
     gate.revocation_reloaded(reloaded);
+    certificate && revocation
 }
 
 /// Logs the quotas in force: the default, and how many namespaces have
@@ -685,12 +754,12 @@ fn in_force(reloaded: &ReloadedPolicy, gate: &Gate) -> bool {
 /// put in force only if it takes grants away from the one in force
 /// (`Policy::only_narrows`), which allows nothing new whatever `[identity]`
 /// admits, so a revocation never waits for a broken `[identity]`; else not
-/// reloaded.
-fn apply_policy_alone(policy: Option<ReloadedPolicy>, why: &str, gate: &Gate) {
+/// reloaded. Whether it went in.
+fn apply_policy_alone(policy: Option<ReloadedPolicy>, why: &str, gate: &Gate) -> bool {
     let Some(reloaded) = &policy else {
         // Dev mode: no rules to compare.
         apply_policy(policy, None, gate);
-        return;
+        return true;
     };
     if narrows(reloaded, gate) {
         tracing::warn!(
@@ -698,6 +767,7 @@ fn apply_policy_alone(policy: Option<ReloadedPolicy>, why: &str, gate: &Gate) {
             "the [[policy]] goes in without [identity]: it only takes grants away"
         );
         apply_policy(policy, None, gate);
+        true
     } else {
         let error = format!(
             "not reloaded without [identity] ({why}): it allows what the [[policy]] in force \
@@ -705,6 +775,7 @@ fn apply_policy_alone(policy: Option<ReloadedPolicy>, why: &str, gate: &Gate) {
         );
         tracing::error!(%error, "POLICY NOT RELOADED: still running the previous one");
         gate.reload_policy(PolicyReload::Failed(error));
+        false
     }
 }
 
@@ -1325,8 +1396,9 @@ async fn main() -> anyhow::Result<()> {
         hangup,
         Watching {
             settings_file,
-            files: read.for_settings(&settings),
+            files: read.for_settings(&settings, None),
             in_force: file_settings,
+            tls: settings.tls.clone(),
         },
         security.tls.clone(),
         Arc::clone(&seal),

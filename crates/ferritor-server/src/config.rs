@@ -455,7 +455,7 @@ pub struct IdentityLimitSettings {
     pub max_watch_streams: Option<u32>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct TlsSettings {
     /// The server's certificate and key (PEM).
@@ -479,6 +479,18 @@ pub struct TlsSettings {
 }
 
 impl TlsSettings {
+    /// The server certificate chain and key (PEM), read again for a
+    /// reload (through `files`).
+    pub fn certificate(&self, files: &mut WatchedFiles) -> Result<CertificatePem, SecurityError> {
+        // Both read whatever happens, so both are watched as read.
+        let cert = read_watched(files, &self.cert);
+        let key = read_watched(files, &self.key).map(Zeroizing::new);
+        Ok(CertificatePem {
+            cert: cert?,
+            key: key?,
+        })
+    }
+
     /// The CRL file's contents, if one is set (read through `files`); read
     /// again for a reload.
     pub fn crl_pem(&self, files: &mut WatchedFiles) -> Result<Option<Vec<u8>>, SecurityError> {
@@ -640,12 +652,16 @@ impl Settings {
     /// `None` if `in_force` itself doesn't load any more. Passes until one
     /// takes nothing new, so a setting refused next to another's old value
     /// (a rotation class's age, longer than the old warning) is tried again
-    /// next to its new one: the order never decides. A `[tls]` change goes
-    /// in only with the `[[policy]]` change it came with (or after it):
-    /// dropping a CRL may lean on rules that take the revoked identities'
-    /// grants away, which mustn't be left out while the CRL goes. A CRL or
-    /// certificate file changed in place isn't a setting change: it
-    /// reloads whatever the policy does.
+    /// next to its new one. Settings valid only together, each refused
+    /// alone (two listeners swapping addresses), aren't tried together
+    /// (but for the `[[policy]]` and `[tls]`): they wait for a file that
+    /// loads whole. A `[tls]` change goes in only with the `[[policy]]`
+    /// change it came with (or after it), the policy taken out of the file
+    /// included: dropping a CRL may lean on rules that take the revoked
+    /// identities' grants away, which mustn't be left out while the CRL
+    /// goes. `main` holds it too until that policy is in force, not just
+    /// loaded. A CRL or certificate file changed in place isn't a setting
+    /// change: it reloads whatever the policy does.
     fn setting_by_setting(file: &FileSettings, in_force: &FileSettings) -> Option<Reload> {
         let mut merged = in_force.clone();
         let mut settings = Self::from_file_settings(&merged).ok()?;
@@ -682,13 +698,14 @@ impl Settings {
             }
         }
         let is = |key: &str, name: &str| key.eq_ignore_ascii_case(name);
+        let policy_taken_out = kept.iter().any(|(k, _): &(String, String)| is(k, "policy"));
         let mut why: Vec<(String, String)> = Vec::new();
         loop {
             let mut took = false;
             let mut index = 0;
             while let Some(&(key, value)) = pending.get(index) {
                 let pending_has = |name: &str| pending.iter().any(|(k, _)| is(k, name));
-                if is(key, "tls") && pending_has("policy") {
+                if is(key, "tls") && (policy_taken_out || pending_has("policy")) {
                     index += 1;
                     continue;
                 }
@@ -1136,16 +1153,10 @@ impl Settings {
         &self,
         files: &mut WatchedFiles,
     ) -> Result<Option<CertificatePem>, SecurityError> {
-        let Some(tls) = &self.tls else {
-            return Ok(None);
-        };
-        // Both read whatever happens, so both are watched as read.
-        let cert = read_watched(files, &tls.cert);
-        let key = read_watched(files, &tls.key).map(Zeroizing::new);
-        Ok(Some(CertificatePem {
-            cert: cert?,
-            key: key?,
-        }))
+        self.tls
+            .as_ref()
+            .map(|tls| tls.certificate(files))
+            .transpose()
     }
 }
 
@@ -1606,12 +1617,14 @@ impl WatchedFiles {
     }
 
     /// What to watch after a load of `settings` that read these files: the
-    /// files `settings` makes a reload read, these as they were read, any
-    /// it didn't read looked at now; a file it doesn't name is dropped.
+    /// files `settings` makes a reload read, and those of `tls_in_force`
+    /// (the `[tls]` the server runs with, if `settings`' didn't go in),
+    /// these as they were read, any it didn't read looked at now; a file
+    /// neither names is dropped.
     #[must_use]
-    pub fn for_settings(mut self, settings: &Settings) -> Self {
+    pub fn for_settings(mut self, settings: &Settings, tls_in_force: Option<&TlsSettings>) -> Self {
         let mut named = Vec::new();
-        if let Some(tls) = &settings.tls {
+        for tls in settings.tls.iter().chain(tls_in_force) {
             named.extend([tls.cert.clone(), tls.key.clone()]);
             named.extend(tls.crl.clone());
         }
@@ -2669,7 +2682,7 @@ mod tests {
         );
         // Renewed right after the read, before the reload is done.
         std::fs::write(&key, "k2").unwrap();
-        let watched = read.for_settings(&settings);
+        let watched = read.for_settings(&settings, None);
         assert_ne!(
             watched.again(),
             watched,
@@ -2682,7 +2695,8 @@ mod tests {
 
         // A CRL named but not read: looked at then; the key no longer
         // named, dropped.
-        let watched = WatchedFiles::default().for_settings(&secured(&cert, &cert, Some(&crl)));
+        let watched =
+            WatchedFiles::default().for_settings(&secured(&cert, &cert, Some(&crl)), None);
         assert!(matches!(
             seen(&watched, Path::new(&crl)),
             Some(Seen::Content(_))
@@ -2710,7 +2724,7 @@ mod tests {
         assert_ne!(read.again(), read);
 
         // A load that stopped early: what it read, the rest as given.
-        let others = WatchedFiles::default().for_settings(&secured(&cert, &key, None));
+        let others = WatchedFiles::default().for_settings(&secured(&cert, &key, None), None);
         let mut partial = WatchedFiles::default();
         partial.read(Path::new(&cert)).unwrap();
         std::fs::write(&cert, "c4").unwrap();
@@ -3125,6 +3139,16 @@ mod tests {
             "the CRL stays"
         );
         assert_eq!(reload.settings.max_versions, 4, "the rest goes in");
+        // The policy taken out of the file (misspelled, here) holds it too.
+        let misspelled = file_of(&format!(
+            "{DATABASES}max_versions = 4\n{TLS}[[polciy]]\nidentity = \"ops/alice\"\nactions = [\"status\"]\n"
+        ))?;
+        let reload = Settings::reload_from(misspelled, &in_force).unwrap();
+        assert!(reload.kept("tls").is_some(), "{:?}", reload.kept);
+        assert_eq!(
+            reload.settings.tls.as_ref().unwrap().crl,
+            Some(PathBuf::from("crl.pem"))
+        );
         // The policy loading, the CRL goes with it, a mistake elsewhere
         // notwithstanding.
         let narrower = "[[policy]]\nidentity = \"ops/alice\"\nactions = [\"status\"]\n";
