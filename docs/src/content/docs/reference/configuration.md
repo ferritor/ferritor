@@ -364,7 +364,8 @@ and unknown keys inside `[tls]`, `[rate_limit]`, `[quota]`, `[identity]`, `[seal
 no such check: the CLI's `FERRITOR_ADDR`, `FERRITOR_CA`, `FERRITOR_CERT`,
 `FERRITOR_KEY`, `FERRITOR_TOKEN_FILE`, `FERRITOR_EXCHANGE` and
 `FERRITOR_OIDC_*` share the prefix and may be set in the same shell, so a
-misspelled `FERRITOR_…` variable is silently ignored.
+misspelled `FERRITOR_…` variable is silently ignored. On a reload, a
+misspelled key leaves that setting as it was ([reloading](#reloading-without-a-restart)).
 
 ## A secured setup
 
@@ -417,8 +418,20 @@ then not at all, and an edit elsewhere (one taking grants away, say)
 still reloads. A reload whose settings file hangs that way fails and
 leaves everything as it was, never the environment alone in its place.
 After a `SIGHUP` whose look for the settings file didn't load (a new
-`ferritor.toml` with a mistake, say), the reloads on a change keep
+`ferritor.toml` that doesn't parse, say), the reloads on a change keep
 looking, so fixing that file brings it in, until one loads.
+
+A mistake in one setting holds up no other. If the file doesn't load
+whole, each top-level setting that changed (a table like `[rate_limit]`,
+or a key like `max_versions`) goes in on its own if the settings still load
+with it, `[[policy]]`, `[tls]` and `[identity]` first, and the others stay
+as they were, each logged (`` `max_versions` NOT RELOADED ``): a value of
+the wrong type, a misspelled key, a value a check refuses, an unknown
+setting. So a revocation, a renewed certificate or new CRLs go in beside a
+typo elsewhere. A `[[policy]]` that didn't load is audited as a failed
+policy reload, and `[identity]` waits for it, as ever. Only a file that
+can't be read or parsed at all (a TOML syntax error) reloads nothing. At
+startup, any mistake refuses to start.
 `SIGHUP` reloads too, and is the only way to reopen the audit log's file
 or refresh the keyring and the stored policies at once. Either reloads, while serving:
 
@@ -444,9 +457,11 @@ or refresh the keyring and the stored policies at once. Either reloads, while se
 - the rate limits but `server_max_in_flight` (a change to it warns, and
   waits for a restart). Counters carry over: a reload doesn't refill
   anyone's burst;
-- the quotas (`[quota]`), for every write from then on; a `[quota]` that
-  doesn't check (a bad name, a limit too high) keeps the previous quotas,
-  and the rest of the reload goes in;
+- the quotas (`[quota]`), for every write that starts after it: one in
+  flight finishes under the limit it read, so a namespace can end a few
+  paths over a limit just added or lowered (as over any limit lowered below
+  its use). A `[quota]` that doesn't check (a bad name, a limit too high)
+  keeps the previous quotas, and the rest of the reload goes in;
 - `[identity]` but `listen_addr` and `lifetime_secs`: issuers, their keys,
   mappings and cutoffs, applied to open connections too. Removing the
   section refuses every certificate it issued; adding it needs a restart.
