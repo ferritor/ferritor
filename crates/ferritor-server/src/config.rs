@@ -636,8 +636,8 @@ impl Settings {
     }
 
     /// `file`'s top-level settings that changed from `in_force`, each put
-    /// in on its own if the settings still load with it; `None` if
-    /// `in_force` itself doesn't load any more.
+    /// in on its own if the settings still load with it, none taken out;
+    /// `None` if `in_force` itself doesn't load any more.
     fn setting_by_setting(file: &FileSettings, in_force: &FileSettings) -> Option<Reload> {
         let mut merged = in_force.clone();
         let mut settings = Self::from_file_settings(&merged).ok()?;
@@ -660,11 +660,19 @@ impl Settings {
                 kept.push((key.clone(), format!("unknown setting `{key}`")));
                 continue;
             }
-            let mut candidate = merged.clone();
-            match file.0.get(key) {
-                Some(value) => candidate.0.insert(key.clone(), value.clone()),
-                None => candidate.0.remove(key),
+            // A setting the file no longer has stays until the file loads
+            // whole: it may be there misspelled (`[qouta]`, an unknown
+            // setting above), or the file unreadable and so empty, and
+            // taking it away would put back its default (no quotas, say).
+            let Some(value) = file.0.get(key) else {
+                kept.push((
+                    key.clone(),
+                    "taken out of a file that doesn't load whole: kept until it does".to_owned(),
+                ));
+                continue;
             };
+            let mut candidate = merged.clone();
+            candidate.0.insert(key.clone(), value.clone());
             match Self::from_file_settings(&candidate) {
                 Ok(loaded) => {
                     merged = candidate;
@@ -2906,11 +2914,10 @@ mod tests {
         assert!(reloaded.quotas().is_err());
     }
 
-    fn file_of(toml: &str) -> FileSettings {
-        FileSettings(
-            config::Source::collect(&config::File::from_str(toml, config::FileFormat::Toml))
-                .unwrap(),
-        )
+    fn file_of(toml: &str) -> TestResult<FileSettings> {
+        Ok(FileSettings(config::Source::collect(
+            &config::File::from_str(toml, config::FileFormat::Toml),
+        )?))
     }
 
     /// A reload whose file doesn't load whole takes in each changed
@@ -2919,11 +2926,11 @@ mod tests {
     /// a check refuses, an unknown setting. A `[[policy]]` taking grants
     /// away and a new certificate go in regardless, which is the point.
     #[test]
-    fn a_reload_keeps_a_broken_setting_and_takes_the_rest() {
+    fn a_reload_keeps_a_broken_setting_and_takes_the_rest() -> TestResult<()> {
         let in_force = file_of(&format!(
             "{DATABASES}max_versions = 10\nshutdown_delay_secs = 5\n{TLS}\
              [quota]\nmax_paths_per_namespace = 100\n{POLICY}"
-        ));
+        ))?;
         let broken = file_of(&format!(
             "{DATABASES}max_versions = \"ten\"\nshutdown_delay_secs = 100000\n\
              listen_adress = \"0.0.0.0:7070\"\npurge_deleted_after_days = 7\n\
@@ -2931,7 +2938,7 @@ mod tests {
              [quota]\nmax_path = 50\n\
              [[policy]]\nidentity = \"ops/alice\"\nactions = [\"status\"]\n",
             TLS.replace("server.pem", "renewed.pem")
-        ));
+        ))?;
         let reload = Settings::reload_from(broken.clone(), &in_force).unwrap();
         let mut kept: Vec<&str> = reload.kept.iter().map(|(key, _)| key.as_str()).collect();
         kept.sort_unstable();
@@ -2986,12 +2993,28 @@ mod tests {
         let again = Settings::reload_from(broken, &reload.file).unwrap();
         assert_eq!(again.kept.len(), 4);
         assert_eq!(again.settings.policy[0].actions, [Action::Status]);
+        // A table's name misspelled: the misspelling is unknown, and the
+        // setting it was meant to be, gone from the file, stays as it was
+        // rather than back to its default (no quotas).
+        let misspelled = file_of(&format!(
+            "{DATABASES}max_versions = 10\nshutdown_delay_secs = 5\n{TLS}\
+             [qouta]\nmax_paths_per_namespace = 100\n{POLICY}"
+        ))?;
+        let reload = Settings::reload_from(misspelled, &in_force).unwrap();
+        assert!(reload.kept("qouta").is_some() && reload.kept("quota").is_some());
+        assert_eq!(reload.settings.quota.max_paths_per_namespace, 100);
+        // An unreadable file reads as none: with the environment alone not
+        // loading, nothing is taken out.
+        let reload = Settings::reload_from(FileSettings::default(), &in_force).unwrap();
+        assert_eq!(reload.file, in_force);
+        assert_eq!(reload.settings.policy.len(), 1);
         // A file that loads whole is taken whole.
-        let fixed = file_of(&format!("{DATABASES}max_versions = 3\n{TLS}{POLICY}"));
+        let fixed = file_of(&format!("{DATABASES}max_versions = 3\n{TLS}{POLICY}"))?;
         let reload = Settings::reload_from(fixed.clone(), &in_force).unwrap();
         assert!(reload.kept.is_empty());
         assert_eq!(reload.file, fixed);
         assert_eq!(reload.settings.max_versions, 3);
+        Ok(())
     }
 
     /// A broken `[[policy]]` is kept as it was (main then reloads neither
@@ -2999,11 +3022,11 @@ mod tests {
     /// change fails is an error only if the settings in force no longer
     /// load either.
     #[test]
-    fn a_broken_policy_is_kept_and_the_rest_goes_in() {
-        let in_force = file_of(&format!("{DATABASES}max_versions = 10\n{TLS}{POLICY}"));
+    fn a_broken_policy_is_kept_and_the_rest_goes_in() -> TestResult<()> {
+        let in_force = file_of(&format!("{DATABASES}max_versions = 10\n{TLS}{POLICY}"))?;
         let broken = file_of(&format!(
             "{DATABASES}max_versions = 4\n{TLS}[[policy]]\nidentity = \"ops/alice\"\nactions = [\"fly\"]\n"
-        ));
+        ))?;
         let reload = Settings::reload_from(broken, &in_force).unwrap();
         assert!(reload.kept("policy").is_some(), "{:?}", reload.kept);
         assert_eq!(reload.settings.max_versions, 4);
@@ -3013,9 +3036,10 @@ mod tests {
         );
         // In force no longer loading (its environment changed under it,
         // say): the file's own error, nothing reloaded.
-        let gone = file_of("max_versions = 1\n");
-        let error = Settings::reload_from(file_of("max_versions = \"x\"\n"), &gone).unwrap_err();
+        let gone = file_of("max_versions = 1\n")?;
+        let error = Settings::reload_from(file_of("max_versions = \"x\"\n")?, &gone).unwrap_err();
         assert!(error.to_string().contains("max_versions"), "{error}");
+        Ok(())
     }
 
     #[test]

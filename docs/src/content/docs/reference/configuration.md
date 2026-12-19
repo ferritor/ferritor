@@ -365,7 +365,9 @@ no such check: the CLI's `FERRITOR_ADDR`, `FERRITOR_CA`, `FERRITOR_CERT`,
 `FERRITOR_KEY`, `FERRITOR_TOKEN_FILE`, `FERRITOR_EXCHANGE` and
 `FERRITOR_OIDC_*` share the prefix and may be set in the same shell, so a
 misspelled `FERRITOR_…` variable is silently ignored. On a reload, a
-misspelled key leaves that setting as it was ([reloading](#reloading-without-a-restart)).
+misspelled key leaves the setting it belongs to as it was, and a
+misspelled top-level name leaves the setting it was meant to be as it was
+([reloading](#reloading-without-a-restart)).
 
 ## A secured setup
 
@@ -427,11 +429,17 @@ or a key like `max_versions`) goes in on its own if the settings still load
 with it, `[[policy]]`, `[tls]` and `[identity]` first, and the others stay
 as they were, each logged (`` `max_versions` NOT RELOADED ``): a value of
 the wrong type, a misspelled key, a value a check refuses, an unknown
-setting. So a revocation, a renewed certificate or new CRLs go in beside a
-typo elsewhere. A `[[policy]]` that didn't load is audited as a failed
-policy reload, and `[identity]` waits for it, as ever. Only a file that
-can't be read or parsed at all (a TOML syntax error) reloads nothing. At
-startup, any mistake refuses to start.
+setting. A setting taken out of such a file stays too, until the file
+loads whole: it may be there misspelled (`[qouta]` for `[quota]`), and
+taking it away would put back its default (no quotas). So a revocation, a
+renewed certificate or new CRLs go in beside a typo elsewhere. A
+`[[policy]]` that didn't load is audited as a failed policy reload, and
+`[identity]` waits for it, as ever. A file that doesn't parse at all (a
+TOML syntax error) reloads nothing; one that can't be read counts as no
+settings file, as above, and a load from the environment alone takes
+nothing out either unless it loads whole. Only a file that loads whole
+ends a `SIGHUP`'s look for the settings file. At startup, any mistake
+refuses to start.
 `SIGHUP` reloads too, and is the only way to reopen the audit log's file
 or refresh the keyring and the stored policies at once. Either reloads, while serving:
 

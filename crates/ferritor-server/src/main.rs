@@ -372,7 +372,11 @@ async fn keep_reloading(
         };
         let loaded = Settings::load_for_reload(lookup, &mut read, &file_in_force)
             .map_err(|e| error_chain(&ReloadError::Load(e)));
-        if loaded.is_ok() {
+        // Only a file that loaded whole ends a SIGHUP's look: one whose own
+        // settings were partly kept (a policy refused, say) mustn't take
+        // over the reloads, so the look goes on, and taking that file away
+        // finds the one before it again.
+        if loaded.as_ref().is_ok_and(|reload| reload.kept.is_empty()) {
             settings_in_use = read.settings_file_used();
             finding = false;
         }
