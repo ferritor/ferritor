@@ -637,7 +637,15 @@ impl Settings {
 
     /// `file`'s top-level settings that changed from `in_force`, each put
     /// in on its own if the settings still load with it, none taken out;
-    /// `None` if `in_force` itself doesn't load any more.
+    /// `None` if `in_force` itself doesn't load any more. Passes until one
+    /// takes nothing new, so a setting refused next to another's old value
+    /// (a rotation class's age, longer than the old warning) is tried again
+    /// next to its new one: the order never decides. A `[tls]` change goes
+    /// in only with the `[[policy]]` change it came with (or after it):
+    /// dropping a CRL may lean on rules that take the revoked identities'
+    /// grants away, which mustn't be left out while the CRL goes. A CRL or
+    /// certificate file changed in place isn't a setting change: it
+    /// reloads whatever the policy does.
     fn setting_by_setting(file: &FileSettings, in_force: &FileSettings) -> Option<Reload> {
         let mut merged = in_force.clone();
         let mut settings = Self::from_file_settings(&merged).ok()?;
@@ -655,6 +663,7 @@ impl Settings {
         });
         changed.dedup();
         let mut kept = Vec::new();
+        let mut pending: Vec<(&String, &config::Value)> = Vec::new();
         for key in changed {
             if !KNOWN_KEYS.contains(&key.to_lowercase().as_str()) {
                 kept.push((key.clone(), format!("unknown setting `{key}`")));
@@ -664,22 +673,71 @@ impl Settings {
             // whole: it may be there misspelled (`[qouta]`, an unknown
             // setting above), or the file unreadable and so empty, and
             // taking it away would put back its default (no quotas, say).
-            let Some(value) = file.0.get(key) else {
-                kept.push((
+            match file.0.get(key) {
+                Some(value) => pending.push((key, value)),
+                None => kept.push((
                     key.clone(),
                     "taken out of a file that doesn't load whole: kept until it does".to_owned(),
-                ));
-                continue;
-            };
-            let mut candidate = merged.clone();
-            candidate.0.insert(key.clone(), value.clone());
-            match Self::from_file_settings(&candidate) {
-                Ok(loaded) => {
-                    merged = candidate;
-                    settings = loaded;
-                }
-                Err(error) => kept.push((key.clone(), crate::error_chain(&error))),
+                )),
             }
+        }
+        let is = |key: &str, name: &str| key.eq_ignore_ascii_case(name);
+        let mut why: Vec<(String, String)> = Vec::new();
+        loop {
+            let mut took = false;
+            let mut index = 0;
+            while let Some(&(key, value)) = pending.get(index) {
+                let pending_has = |name: &str| pending.iter().any(|(k, _)| is(k, name));
+                if is(key, "tls") && pending_has("policy") {
+                    index += 1;
+                    continue;
+                }
+                let mut candidate = merged.clone();
+                candidate.0.insert(key.clone(), value.clone());
+                let mut together = vec![key];
+                let mut loaded = Self::from_file_settings(&candidate);
+                // A `[[policy]]` that needs its `[tls]` change (or the
+                // reverse) goes in with it.
+                if loaded.is_err()
+                    && is(key, "policy")
+                    && let Some(&(tls, tls_value)) = pending.iter().find(|(k, _)| is(k, "tls"))
+                {
+                    let mut both = candidate.clone();
+                    both.0.insert(tls.clone(), tls_value.clone());
+                    if let Ok(settings) = Self::from_file_settings(&both) {
+                        candidate = both;
+                        together.push(tls);
+                        loaded = Ok(settings);
+                    }
+                }
+                match loaded {
+                    Ok(loaded) => {
+                        merged = candidate;
+                        settings = loaded;
+                        took = true;
+                        pending.retain(|(k, _)| !together.contains(k));
+                        why.retain(|(k, _)| !together.contains(&k));
+                    }
+                    Err(error) => {
+                        why.retain(|(k, _)| k != key);
+                        why.push((key.clone(), crate::error_chain(&error)));
+                        index += 1;
+                    }
+                }
+            }
+            if !took {
+                break;
+            }
+        }
+        for (key, _) in pending {
+            let reason = why
+                .iter()
+                .find(|(k, _)| k == key)
+                .map(|(_, why)| why.clone())
+                .unwrap_or_else(|| {
+                    "kept with the [[policy]] change it came with, which didn't load".to_owned()
+                });
+            kept.push((key.clone(), reason));
         }
         Some(Reload {
             settings,
@@ -3039,6 +3097,68 @@ mod tests {
         let gone = file_of("max_versions = 1\n")?;
         let error = Settings::reload_from(file_of("max_versions = \"x\"\n")?, &gone).unwrap_err();
         assert!(error.to_string().contains("max_versions"), "{error}");
+        Ok(())
+    }
+
+    /// A `[tls]` change goes in only with the `[[policy]]` change it came
+    /// with: a CRL dropped while the rules taking grants away are kept
+    /// would let revoked certificates back in. With the policy loading,
+    /// both go in, whatever else is broken.
+    #[test]
+    fn a_tls_change_waits_for_its_policy() -> TestResult<()> {
+        let with_crl = TLS.replace("[tls]", "[tls]\ncrl = \"crl.pem\"");
+        let in_force = file_of(&format!("{DATABASES}max_versions = 10\n{with_crl}{POLICY}"))?;
+        let broken_policy = "[[policy]]\nidentity = \"ops/alice\"\nactions = [\"fly\"]\n";
+        let crl_dropped = file_of(&format!(
+            "{DATABASES}max_versions = 4\n{TLS}{broken_policy}"
+        ))?;
+        let reload = Settings::reload_from(crl_dropped, &in_force).unwrap();
+        assert!(reload.kept("policy").is_some(), "{:?}", reload.kept);
+        assert!(
+            reload.kept("tls").unwrap().contains("[[policy]]"),
+            "{:?}",
+            reload.kept
+        );
+        assert_eq!(
+            reload.settings.tls.as_ref().unwrap().crl,
+            Some(PathBuf::from("crl.pem")),
+            "the CRL stays"
+        );
+        assert_eq!(reload.settings.max_versions, 4, "the rest goes in");
+        // The policy loading, the CRL goes with it, a mistake elsewhere
+        // notwithstanding.
+        let narrower = "[[policy]]\nidentity = \"ops/alice\"\nactions = [\"status\"]\n";
+        let both = file_of(&format!("{DATABASES}max_versions = \"x\"\n{TLS}{narrower}"))?;
+        let reload = Settings::reload_from(both, &in_force).unwrap();
+        assert!(reload.kept("tls").is_none() && reload.kept("policy").is_none());
+        assert_eq!(reload.settings.tls.as_ref().unwrap().crl, None);
+        assert_eq!(reload.settings.policy[0].actions, [Action::Status]);
+        assert!(reload.kept("max_versions").is_some());
+        Ok(())
+    }
+
+    /// Settings checked against each other go in whatever their order: a
+    /// rotation class's age refused next to the old (longer) warning is
+    /// tried again once the new warning is in.
+    #[test]
+    fn settings_checked_together_go_in_whatever_their_order() -> TestResult<()> {
+        let in_force = file_of(&format!(
+            "{DATABASES}max_versions = 10\nrotation_warn_days = 10\n{TLS}[rotation_class]\npci = 30\n{POLICY}"
+        ))?;
+        let tighter = file_of(&format!(
+            "{DATABASES}max_versions = \"x\"\nrotation_warn_days = 5\n{TLS}[rotation_class]\npci = 7\n{POLICY}"
+        ))?;
+        let reload = Settings::reload_from(tighter, &in_force).unwrap();
+        assert_eq!(reload.settings.rotation_warn_days, 5);
+        assert_eq!(reload.settings.rotation_class.get("pci"), Some(&7));
+        assert_eq!(
+            reload
+                .kept
+                .iter()
+                .map(|(k, _)| k.as_str())
+                .collect::<Vec<_>>(),
+            ["max_versions"]
+        );
         Ok(())
     }
 
