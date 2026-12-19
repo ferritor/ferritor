@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.5.0](https://github.com/ferritor/ferritor/compare/ferritor-core-v1.4.0...ferritor-core-v1.5.0) - 2026-12-19
+
+### Added
+
+- quotas per namespace, a limit on live paths
+- rotation classes
+
 ## [1.4.0](https://github.com/ferritor/ferritor/compare/ferritor-core-v1.3.0...ferritor-core-v1.4.0) - 2026-12-11
 
 ### Other
