@@ -264,7 +264,11 @@ async fn tls_connect(
 ) -> TestResult<tokio_rustls::client::TlsStream<TcpStream>> {
     let mut roots = RootCertStore::empty();
     roots.add(CertificateDer::from_pem_slice(server_ca.cert.as_bytes())?)?;
-    let builder = ClientConfig::builder().with_root_certificates(roots);
+    let builder = ClientConfig::builder_with_provider(std::sync::Arc::new(
+        tokio_rustls::rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()?
+    .with_root_certificates(roots);
     let config = match client {
         None => builder.with_no_client_auth(),
         Some(client) => builder.with_client_auth_cert(
