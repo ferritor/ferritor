@@ -29,8 +29,8 @@ exchange_port=${EXCHANGE_PORT:-27071}
 # tag's index) and run this again. Pulled anonymously from Docker Hub, whose
 # pull limit is per IP address, shared by CI's runners: if that starts to
 # bite, point these at a pull-through mirror.
-k3s_image=docker.io/rancher/k3s:v1.32.5-k3s1@sha256:b75eac801bbc91b4584769c840f346683c7740d72f83e630088370f8e1eb2c8a
-driver_chart=1.6.1
+k3s_image=docker.io/rancher/k3s:v1.37.4-k3s1@sha256:df13d70f3ae9f8b4fc60516ef6c78d6f7da7367e41016611ed9a7f2e9b804f9a
+driver_chart=1.6.2
 busybox=docker.io/library/busybox:1.37@sha256:bdf57e528e45e4433820e045b29b4597825a1c9e38353532d90a01445013f82e
 postgres=docker.io/library/postgres:19@sha256:aaa10f7ba7328b4a221a6c3184d83eef885bd16bf1f6de864757863156b0a4d1
 server_image=localhost/ferritor-server:e2e
@@ -39,7 +39,7 @@ provider_image=localhost/ferritor-csi-provider:e2e
 work=$(mktemp -d)
 forwards=()
 
-log() { printf '\n== %s\n' "$*"; }
+log() { printf '\n== %s (at %ds)\n' "$*" "$SECONDS"; }
 
 diagnostics() {
   kubectl get pods -A -o wide || true
@@ -78,8 +78,25 @@ wait_for() {
     if [ "$SECONDS" -ge "$deadline" ]; then
       fail "$what: not within ${seconds}s"
     fi
-    sleep 3
+    sleep 1
   done
+}
+
+# retried <pod> <volumes> <times>: the kubelet has tried to mount each of
+# the pod's <volumes> volumes, and failed, at least <times> times (its
+# FailedMount events, counted per volume: one event per volume and message).
+retried() {
+  local events
+  events=$(kubectl -n billing get events \
+    --field-selector "involvedObject.name=$1,reason=FailedMount" \
+    -o jsonpath='{range .items[*]}{.count}{" "}{.message}{"\n"}{end}') || return 1
+  awk -v volumes="$2" -v times="$3" '
+    match($0, /volume "[^"]+"/) { tries[substr($0, RSTART, RLENGTH)] += ($1 + 0 > 0 ? $1 : 1) }
+    END {
+      n = 0
+      for (v in tries) { if (tries[v] < times) exit 1; n++ }
+      exit n < volumes
+    }' <<<"$events"
 }
 
 for tool in k3d kubectl helm openssl docker; do
@@ -96,7 +113,11 @@ docker build -q --target csi-provider -t "$provider_image" "$root" >/dev/null
 k3s_version=${k3s_image%@*}
 log "cluster $cluster (k3s ${k3s_version##*:})"
 k3d cluster delete "$cluster" >/dev/null 2>&1 || true
-k3d cluster create "$cluster" --image "$k3s_image" --no-lb --wait --timeout 180s >/dev/null
+# The kubelet syncs each pod, and so republishes its CSI volumes (the
+# driver's CSIDriver asks for requiresRepublish), every sync-frequency: 1m
+# by default, which every refresh check below would wait out.
+k3d cluster create "$cluster" --image "$k3s_image" --no-lb --wait --timeout 180s \
+  --k3s-arg '--kubelet-arg=sync-frequency=10s@server:*' >/dev/null
 # Through files, not the runtime's store: k3d may talk to another one than
 # the one that built them (rootless and rootful Podman keep separate stores).
 docker save -o "$work/server.tar" "$server_image"
@@ -548,14 +569,25 @@ holder_gone() {
   [ -z "$left" ]
 }
 wait_for 60 "the Deployment's pods gone" holder_gone
-sleep 20
+# Their volumes' statuses gone too: a Secret they owned would now go, the
+# garbage collector's work of a moment.
+holder_statuses_gone() {
+  local left
+  left=$(kubectl -n billing get secretproviderclasspodstatuses \
+    -o jsonpath='{range .items[*]}{.status.podName}{"\n"}{end}') || return 1
+  ! grep -q '^holder-' <<<"$left"
+}
+wait_for 60 "the Deployment's volume statuses gone" holder_statuses_gone
+sleep 5
 secret_is api-registry-password password r2 ||
   fail "the Secret went with the Deployment's pods, owned by $(owner)"
 kubectl -n billing delete deploy holder >/dev/null
 
 log "check: a denied path (an object's, a template's input) keeps its pod waiting, the server asked once"
 pod denied denied denied-template
-sleep 45
+# Through the kubelet's retries (0.5 s doubling): each answered by the
+# provider from memory, the server asked once.
+wait_for 120 "the kubelet retrying pod denied's mounts" retried denied 2 4
 [ "$(phase denied)" = Pending ] || fail "pod denied is $(phase denied), not waiting"
 kubectl -n billing get events --field-selector involvedObject.name=denied |
   grep -q PermissionDenied || fail "pod denied: no PermissionDenied mount event"
@@ -567,7 +599,9 @@ kubectl -n billing delete pod denied --wait=false >/dev/null
 log "check: sealed, a new pod waits (never an empty volume), a running pod keeps its files"
 ferritor seal >/dev/null
 pod sealed prefix objects
-sleep 45
+# Refused, and tried again (a refusal taken for a remount would have let it
+# start empty); waiting no longer keeps the kubelet's backoff short.
+wait_for 120 "the kubelet retrying pod sealed's mounts" retried sealed 2 4
 [ "$(phase sealed)" = Pending ] || fail "pod sealed is $(phase sealed) while the server is sealed"
 is api /var/prefix/db-password foo-v2 || fail "pod api lost its files while sealed"
 unseal

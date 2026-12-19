@@ -159,7 +159,7 @@ logged with its path; rename it.
 With rotation on, the kubelet calls the driver again (`requiresRepublish`)
 and the driver calls the provider at most every `rotationPollInterval` (2
 minutes by default). That interval is a minimum: the kubelet republishes on
-its own period, about a minute, so a change arrives within roughly the
+its own period (its `sync-frequency`, a minute by default), so a change arrives within roughly the
 larger of the two plus a minute (80 s with a 30 s interval, in k3s). The
 provider returns the whole set every time (the driver writes what it's
 given), reading only what moved:
@@ -513,8 +513,8 @@ volumes), what to alert on, a `PodMonitor` and a Grafana dashboard:
 
 ## Tried in a cluster
 
-Run end to end in k3s (v1.32.5, through k3d) with the driver's chart
-1.6.1 (rotation on, a token request for `ferritor`), a ferritor server and its
+Run end to end in k3s (v1.37.4, through k3d) with the driver's chart
+1.6.2 (rotation on, a token request for `ferritor`), a ferritor server and its
 database in the cluster, and the provider as a DaemonSet: a pod mounting a
 `prefix` volume (with a subdirectory) and an `objects` volume, read by a
 non-root user at the driver's `0644`; a new version and a new secret
