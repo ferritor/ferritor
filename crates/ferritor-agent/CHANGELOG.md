@@ -7,6 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.5.0](https://github.com/ferritor/ferritor/compare/ferritor-agent-v1.4.0...ferritor-agent-v1.5.0) - 2026-12-19
+
+### Added
+
+- the server reloads when its files change, and the agent takes [metrics] from flags
+- the CSI provider reloads its config in place
+- templates pin a version in a placeholder
+- *(agent)* reload at the Windows service's paramchange
+- rotation classes
+
+### Fixed
+
+- a kept value keeps its server, and a mount's identity and client agree
+- a kept denial ends only at another, and a watch leaves out a denied path
+- one read denial per path, for rounds, watched changes and reloads
+- a reload carries a listing's denial to listings only
+- a pinned reply is cached only if no stream opened or heard anything meanwhile
+- a pinned reply is cached only if the identity's watch heard nothing meanwhile
+- only a read's denial is shared, the inputs bounded, pinned reads kept honest
+
 ## [1.4.0](https://github.com/ferritor/ferritor/compare/ferritor-agent-v1.3.0...ferritor-agent-v1.4.0) - 2026-12-11
 
 ### Other

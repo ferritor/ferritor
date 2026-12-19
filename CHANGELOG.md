@@ -7,6 +7,56 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.5.0](https://github.com/ferritor/ferritor/compare/v1.4.0...v1.5.0) - 2026-12-19
+
+### Added
+
+- quotas per namespace, a limit on live paths
+- the server reloads when its files change, and the agent takes [metrics] from flags
+- the audit log to syslog
+- rotation classes
+- generated secrets as random bytes, hex or base64 encoded
+- the CSI provider reloads its config in place
+- templates pin a version in a placeholder
+- *(agent)* reload at the Windows service's paramchange
+
+### Changed
+
+- CLAUDE.md imports AGENTS.md instead of linking to it
+
+### Fixed
+
+- a seal wins over a quota wait's timeout, and a bad [quota] never holds up a reload's policy
+- a seal wins over a quota refusal, and [quota] is checked when the settings load
+- a reload's jwks_ca read gives up after 5 seconds too
+- a watched file's read that hangs never holds up a reload, and a failed SIGHUP's settings file comes in once fixed
+- a reload on a change reads only the settings file in force, and a narrowing policy never waits for [identity]
+- only SIGHUP switches the settings file, and a failed JWKS fetch keeps a newer one's keys
+- an upgrade keeps env-only startups, and a SIGHUP never waits behind a reload
+- a policy that only takes grants away reloads alone, and kept JWKS keys stay their CA's
+- the policy and [identity] reload as one, and watched files are read safely
+- a reload watches each file as it read it
+- the syslog tests' daemon takes what its socket still holds
+- the next collector address after a failed handshake, a retry per datagram, the facility names listed
+- the audit log refuses the kern facility
+- syslog off Linux, every collector address tried, the rsyslog rule by facility
+- Profile::new's docs link no private item
+- a mistyped generate encoding names the ones there are
+- a kept value keeps its server, and a mount's identity and client agree
+- a kept denial ends only at another, and a watch leaves out a denied path
+- one read denial per path, for rounds, watched changes and reloads
+- a reload carries a listing's denial to listings only
+- a pinned reply is cached only if no stream opened or heard anything meanwhile
+- a pinned reply is cached only if the identity's watch heard nothing meanwhile
+- only a read's denial is shared, the inputs bounded, pinned reads kept honest
+- the rsyslog rule names the configured facility
+- *(cli)* a flagged listing refuses an older server at its first page
+- *(ci)* protoc's zip unpacked with Windows' tar, not unzip
+
+### Other
+
+- bump the actions group with 2 updates
+
 ## [1.4.0](https://github.com/ferritor/ferritor/compare/v1.3.0...v1.4.0) - 2026-12-11
 
 ### Added
