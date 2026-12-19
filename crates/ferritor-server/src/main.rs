@@ -13,7 +13,7 @@ use ferritor_keystore::Keystore;
 use ferritor_server::audit::{AuditLog, Drain, Gate, PolicyReload};
 use ferritor_server::authz::StoredPolicies;
 use ferritor_server::config::{
-    self, CertificatePem, PrometheusListener, ReloadError, ReloadedPolicy, Settings,
+    self, CertificatePem, FileSettings, PrometheusListener, ReloadError, ReloadedPolicy, Settings,
     SettingsLookup, WatchedFiles,
 };
 use ferritor_server::crl::StaleWatch;
@@ -225,11 +225,14 @@ struct Reloaded {
 /// How often the settings file and the files it names are looked at.
 const SETTINGS_CHECK: Duration = Duration::from_secs(5);
 
-/// What a reload starts from: the files to watch, and which settings file
-/// is in force (`None`: none, the environment alone).
+/// What a reload starts from: the files to watch, which settings file is
+/// in force (`None`: none, the environment alone), and its settings in
+/// force, which a reload whose file doesn't load whole falls back to,
+/// setting by setting.
 struct Watching {
     files: WatchedFiles,
     settings_file: Option<PathBuf>,
+    in_force: FileSettings,
 }
 
 /// On every SIGHUP, and whenever the settings file or a file it names
@@ -262,6 +265,7 @@ async fn keep_reloading(
     let Watching {
         files: mut watched,
         settings_file: mut settings_in_use,
+        in_force: mut file_in_force,
     } = watching;
     // SIGHUP's own work in a task of its own, so a reload held up by a
     // file (a stuck network file system) never holds up the next signal's.
@@ -366,14 +370,18 @@ async fn keep_reloading(
         } else {
             SettingsLookup::InForce(settings_in_use.as_deref())
         };
-        let loaded = Settings::load_for_reload(lookup, &mut read)
+        let loaded = Settings::load_for_reload(lookup, &mut read, &file_in_force)
             .map_err(|e| error_chain(&ReloadError::Load(e)));
-        if loaded.is_ok() {
+        // Only a file that loaded whole ends a SIGHUP's look: one whose own
+        // settings were partly kept (a policy refused, say) mustn't take
+        // over the reloads, so the look goes on, and taking that file away
+        // finds the one before it again.
+        if loaded.as_ref().is_ok_and(|reload| reload.kept.is_empty()) {
             settings_in_use = read.settings_file_used();
             finding = false;
         }
-        let settings = match loaded {
-            Ok(settings) => settings,
+        let reload = match loaded {
+            Ok(reload) => reload,
             Err(error) => {
                 // Waits for the next change, not the next tick; the files it
                 // didn't read as last looked at (looking again here could
@@ -388,6 +396,13 @@ async fn keep_reloading(
                 continue;
             }
         };
+        // Each top-level setting that didn't load, as it was: the rest
+        // went in without it.
+        for (key, error) in &reload.kept {
+            tracing::error!(%error, "`{key}` NOT RELOADED: still running the previous one");
+        }
+        let settings = &reload.settings;
+        file_in_force = reload.file.clone();
         match settings.limits() {
             Ok(limits) => {
                 tracing::info!("reloaded the rate limits");
@@ -434,7 +449,7 @@ async fn keep_reloading(
         }
         match settings.quotas() {
             Ok(limits) => {
-                log_quotas(&settings, "reloaded the quotas");
+                log_quotas(settings, "reloaded the quotas");
                 quotas.reload(limits);
             }
             Err(error) => {
@@ -463,7 +478,13 @@ async fn keep_reloading(
         // [[policy]] that only takes grants away goes in at once, before
         // [identity]'s files are read (one may hang, or not load): nothing
         // it allows needs the new [identity], and a revocation never waits.
-        let policy = match settings.authz_for_reload(tls.is_some()) {
+        let policy = match reload.kept("policy") {
+            Some(error) => Err(format!("[[policy]] didn't load: {error}")),
+            None => settings
+                .authz_for_reload(tls.is_some())
+                .map_err(|e| error_chain(&e)),
+        };
+        let policy = match policy {
             Ok(Some(reloaded)) if narrows(&reloaded, &gate) && !in_force(&reloaded, &gate) => {
                 tracing::info!(
                     "the [[policy]] only takes grants away: in force before [identity] is read"
@@ -472,11 +493,12 @@ async fn keep_reloading(
                 Ok(PolicyStep::InForce)
             }
             Ok(reloaded) => Ok(PolicyStep::Pending(reloaded)),
-            Err(e) => Err(error_chain(&e)),
+            Err(error) => Err(error),
         };
-        let identity = match &tls {
-            Some(_) => prepare_identity(&settings, exchange.as_deref(), &mut read),
-            None => Ok(IdentityReload::Nothing),
+        let identity = match (&tls, reload.kept("identity")) {
+            (Some(_), Some(error)) => Err(format!("[identity] didn't load: {error}")),
+            (Some(_), None) => prepare_identity(settings, exchange.as_deref(), &mut read),
+            (None, _) => Ok(IdentityReload::Nothing),
         };
         let fetch = match (policy, identity) {
             (Ok(policy), Ok(IdentityReload::Added)) => {
@@ -547,7 +569,7 @@ async fn keep_reloading(
             }
         };
         if let Some(tls) = &tls {
-            reload_tls(&settings, tls, &gate, &mut read);
+            reload_tls(settings, tls, &gate, &mut read);
         }
         // In a task of its own: a slow issuer holds up neither this
         // reload nor the next.
@@ -555,7 +577,7 @@ async fn keep_reloading(
             let exchange = Arc::clone(exchange);
             tokio::spawn(async move { exchange.fetch_keys().await });
         }
-        watched = read.for_settings(&settings);
+        watched = read.for_settings(settings);
     }
 }
 
@@ -1029,7 +1051,7 @@ async fn main() -> anyhow::Result<()> {
     let hangup = signal(SignalKind::hangup()).context("installing the SIGHUP handler")?;
     // Every file a reload reads again, as a digest of the bytes read now.
     let mut read = WatchedFiles::default();
-    let settings = Settings::load(&mut read).context("loading settings")?;
+    let (settings, file_settings) = Settings::load(&mut read).context("loading settings")?;
     let security = settings
         .security(&mut read)
         .context("setting up TLS and the policy")?;
@@ -1304,6 +1326,7 @@ async fn main() -> anyhow::Result<()> {
         Watching {
             settings_file,
             files: read.for_settings(&settings),
+            in_force: file_settings,
         },
         security.tls.clone(),
         Arc::clone(&seal),
