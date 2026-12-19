@@ -215,7 +215,11 @@ the pods' events and the logs:
   own, kept by a Deployment scaled to zero (owned by its ReplicaSet);
 - the exchange refusing a pod's default token and mapping a `ferritor` one.
 
-A run takes about ten minutes, mostly the refreshes it waits for.
+A run takes about three minutes once the images are built (building them
+takes about five in CI). The waits follow what each check needs, never a
+fixed time: the refreshes come at the kubelet's pod sync, which the script
+sets to 10 s (`sync-frequency`, a minute by default), and a refusal is
+judged after the kubelet's retries, counted from the pod's events.
 
 ## Images
 
