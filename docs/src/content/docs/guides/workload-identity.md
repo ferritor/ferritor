@@ -97,7 +97,12 @@ issuer whose mappings, audience or anything else changed is fetched afresh),
 and until the first one succeeds that issuer's tokens are refused
 (`UNAVAILABLE`). A fetch never replaces the keys of one that started after it,
 and one that fails after `jwks_ca`'s content changed drops the keys the old
-CA verified. A file that doesn't load refuses to start (or to reload).
+CA verified (unless a fetch that started after it already replaced them). A
+fetch already running when a reload keeps the issuer's keys lands only if it
+read `jwks_ca` after the reload did, or found the same CA there; the file
+isn't watched, so a
+CA replaced in place takes effect at the next fetch (a reload's own, or the
+10-minute one). A file that doesn't load refuses to start (or to reload).
 
 For Kubernetes, the cluster's JWKS is at its service account issuer's
 `/openid/v1/jwks` (`kubectl get --raw /openid/v1/jwks > jwks.json`), and

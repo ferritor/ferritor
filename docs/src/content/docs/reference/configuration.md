@@ -460,7 +460,8 @@ published there still goes in (but for CRLs that also let certificates in
 while the `[[policy]]` waits, below), and each reload tries the new table
 again.
 A certificate or CRL file rewritten in place isn't a change to `[tls]`:
-it's reloaded whatever the policy does.
+it's reloaded whatever the policy does, but for CRLs that let in what they
+refuse now while a reload's `[[policy]]` waits (below).
 
 A table's certificate and CRLs are read and checked first, then put in
 force. A new table goes in whole, its certificate first, so one expiring
@@ -484,8 +485,11 @@ grants) first, CRLs that only refuse less after the `[[policy]]`. Dropping
 the `crl` setting refuses less: without CRLs a certificate whose status is
 unknown is let in. A `[[policy]]` that both gives and takes grants away,
 with CRLs that both refuse more and refuse less, has no such order: it
-waits, and so does a new `[tls]` table it came with. Change them in
-separate reloads. While a reload's `[[policy]]` doesn't go in, its CRLs go
+waits, and so does a new `[tls]` table it came with. Change them in two
+reloads, narrowing first: a `[[policy]]` with only the grants both the old
+and the new give, and CRLs refusing every certificate either the old or the
+new refuses; then the new `[[policy]]` and CRLs, which from there only widen,
+so neither order lets in what the new pair refuses. While a reload's `[[policy]]` doesn't go in, its CRLs go
 in only if they let in nothing they refuse now: the grants it took away may
 be what made that safe. A `[[policy]]` that only gives grants took none, so
 its CRLs go in either way; one that didn't load at all counts as taking
@@ -495,8 +499,11 @@ still be checked against one and decided by the other
 
 This order is the server's own: until a rolling upgrade has replaced every
 server, an older one may put a `[[policy]]` in before the CRLs it came
-with. Until then, change them in separate reloads, the refusing one first,
-in force on every server before the other.
+with. The same two reloads are safe there too, each in force on every
+server before the next: in either order, while the first lands nothing is
+let in that the pair before it refused, and while the second lands nothing
+that the new pair refuses, so nothing either the old or the new pair
+refuses.
 
 What the server refused (a `[[policy]]` or `[identity]` held back, a
 `[tls]` left as it was, a `[quota]` that didn't check out) stays as it was
