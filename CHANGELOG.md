@@ -7,6 +7,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.5.3](https://github.com/ferritor/ferritor/compare/v1.5.2...v1.5.3) - 2026-12-20
+
+### Changed
+
+- times through jiff and jiff-sqlx instead of time
+- an exchange's audit entry writes not_after in RFC 3339
+
+### Fixed
+
+- a reload never keeps a URL issuer's empty cache, and a new [tls] table whose certificate expires as it goes in leaves the one in force staged again
+- of a reload's look at an issuer's jwks_ca and a fetch's, the later decides which keys stay, and mixed policy and CRL changes go in two reloads, narrowing first
+- a new [tls] table's certificate goes in before the rest of a reload, and a kept URL issuer's cache takes late keys only from the CA it was kept with
+- a reload keeps what went in among the settings it falls back to, an unreadable settings file reloads nothing, and URL issuers' fetches stay their own
+- a reload stages the certificate and CRLs, puts them in before or after the [[policy]] as is safe, and keeps only what's in force as in force
+- [tls] waits for its [[policy]] to go in, not just to load, and a [tls] whose files don't load leaves the one in force
+- a [tls] change waits for its [[policy]], and settings checked together go in whatever their order
+- a reload taken setting by setting never takes a setting out, and only a whole load ends a SIGHUP's look
+- a setting that doesn't load keeps its previous value, never holding up the rest of a reload
+
+### Other
+
+- a CRL update pruning expired entries waits like any that refuses less, and older logs wrote not_after another way
+
 ## [1.5.2](https://github.com/ferritor/ferritor/compare/v1.5.1...v1.5.2) - 2026-12-19
 
 ### Other
