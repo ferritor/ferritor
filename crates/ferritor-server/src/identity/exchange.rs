@@ -540,10 +540,27 @@ impl Exchange {
     }
 
     /// The `[identity]` in force (its issuers emptied if the section was
-    /// removed): a reload whose own `[identity]` didn't go in prepares it
-    /// again, so its JWKS files are read where they are.
+    /// removed).
     pub fn identity_in_force(&self) -> Identity {
         self.state().identity.clone()
+    }
+
+    /// Reads the JWKS files of the issuers in force again (through
+    /// `files`), each issuer's keys replaced in place, kept if its file
+    /// doesn't load; the URL issuers' caches, fetches in flight included,
+    /// as they are. For a reload whose own `[identity]` didn't go in: a
+    /// rotation in a file in force still lands. Each failure, by issuer.
+    pub fn reread_files(&self, files: &mut WatchedFiles) -> Vec<String> {
+        let state = self.state();
+        let mut failed = Vec::new();
+        for (issuer, keys) in state.identity.issuers.iter().zip(&state.keys) {
+            if let JwksSource::File(path) = &keys.source
+                && let Err(error) = keys.load_file(path, files)
+            {
+                failed.push(format!("identity.issuer {:?}: {error}", issuer.name));
+            }
+        }
+        failed
     }
 
     /// Puts a prepared `[identity]` in force for the exchange: issuers,

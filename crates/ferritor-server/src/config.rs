@@ -564,6 +564,36 @@ pub enum SecurityError {
 pub struct FileSettings(config::Map<String, config::Value>);
 
 impl FileSettings {
+    /// These settings moved toward `target` setting by setting, each
+    /// top-level setting that differs taken from it if they still load
+    /// with it, in passes until one takes nothing new: for a reload whose
+    /// settings in force, as the server runs them, don't load whole.
+    #[must_use]
+    pub fn toward(&self, target: &FileSettings) -> FileSettings {
+        let mut moved = self.clone();
+        loop {
+            let mut took = false;
+            let differing: Vec<String> = target
+                .0
+                .keys()
+                .chain(moved.0.keys())
+                .filter(|key| target.0.get(*key) != moved.0.get(*key))
+                .cloned()
+                .collect();
+            for key in differing {
+                let mut candidate = moved.clone();
+                candidate.keep(&key, target);
+                if candidate.0 != moved.0 && candidate.loads() {
+                    moved = candidate;
+                    took = true;
+                }
+            }
+            if !took {
+                return moved;
+            }
+        }
+    }
+
     /// Whether these settings load (the environment over them), every
     /// check made but those a reload makes itself.
     pub fn loads(&self) -> bool {
@@ -1875,6 +1905,14 @@ fn settings_file(
                     READ_LIMIT.as_secs()
                 )));
             }
+            // The one in force unreadable (its permissions changed, say):
+            // the load fails, and what's in force stays, never the
+            // environment alone in its place (its defaults: no quotas).
+            Err(error) if in_force => {
+                return Err(config::ConfigError::Message(format!(
+                    "the settings file in force, {name}, can't be read: {error}"
+                )));
+            }
             // Found but unreadable (its permissions, say): no settings
             // file, the environment alone, as `config` had it; said loudly,
             // and watched, so it's read once it can be.
@@ -2970,6 +3008,17 @@ mod tests {
         assert!(error.contains("is gone"), "{error}");
         std::fs::write(&json, r#"{"max_versions": 5}"#).unwrap();
         assert_ne!(read.again(), read, "back: a change");
+        // Unreadable, it fails the load too: never the environment alone.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&json, std::fs::Permissions::from_mode(0o000)).unwrap();
+            if std::fs::read(&json).is_err() {
+                let (file, _) = load(SettingsLookup::InForce(Some(&json)));
+                let error = file.unwrap_err().to_string();
+                assert!(error.contains("can't be read"), "{error}");
+            }
+        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -3277,6 +3326,28 @@ mod tests {
             Some(PathBuf::from("crl.pem")),
             "the CRL stays"
         );
+        Ok(())
+    }
+
+    /// Settings in force that don't load whole (a refused mode change put
+    /// back beside the rest) move toward them setting by setting, as far
+    /// as they load: a quota that went in is in them, never the older one.
+    #[test]
+    fn the_settings_in_force_move_toward_what_went_in_as_far_as_they_load() -> TestResult<()> {
+        let before = file_of(&format!(
+            "{DATABASES}{TLS}{POLICY}[quota]\nmax_paths_per_namespace = 100\n"
+        ))?;
+        let mut running = file_of(&format!(
+            "{DATABASES}[quota]\nmax_paths_per_namespace = 5\n"
+        ))?;
+        running.keep("tls", &before);
+        running.keep("policy", &before);
+        assert!(!running.loads(), "[tls] without its audit settings");
+        let moved = before.toward(&running);
+        assert!(moved.loads());
+        let quota = moved.0.get("quota").unwrap().clone().into_table()?;
+        assert_eq!(quota["max_paths_per_namespace"].clone().into_int()?, 5);
+        assert_eq!(moved.0.get("tls"), before.0.get("tls"));
         Ok(())
     }
 

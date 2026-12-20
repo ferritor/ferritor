@@ -518,6 +518,17 @@ async fn keep_reloading(
                     || narrows(reloaded, &gate)
             }
         };
+        // Whether this reload's [[policy]] only gives grants: one that waits
+        // took nothing away that CRLs refusing less might lean on.
+        let policy_only_gives = matches!(
+            &policy,
+            Ok(PolicyStep::Pending(Some(reloaded))) if widens(reloaded, &gate)
+        );
+        if tls.is_some()
+            && let Some(error) = reload.kept("tls")
+        {
+            report_tls_held(&format!("[tls] didn't load: {error}"), &gate);
+        }
         // The [tls] files read and checked, nothing in force yet.
         let mut tls_plan = tls.as_ref().map(|tls| {
             stage_reload_tls(
@@ -576,6 +587,11 @@ async fn keep_reloading(
                             "[tls] NOT RELOADED: it waits for the [[policy]] it came with; the \
                              files of the [tls] in force read again"
                         );
+                        report_tls_held(
+                            "the [[policy]] it came with gives some grants and takes others \
+                             away, and its CRLs refuse some certificates and let others in",
+                            &gate,
+                        );
                         *plan = stage_in_force(tls_in_force.as_ref(), tls, &gate, &mut read);
                     }
                 }
@@ -583,8 +599,10 @@ async fn keep_reloading(
         }
         // While this reload's [[policy]] doesn't go in, its CRLs never let
         // in a certificate refused now: the grants it took away may be what
-        // made that safe. Refusing more goes in whatever the policy does.
+        // made that safe (one only giving grants took none). Refusing more
+        // goes in whatever the policy does.
         if (!policy_goes_in || policy.is_err())
+            && !policy_only_gives
             && let (Some(tls), Some(plan)) = (&tls, &mut tls_plan)
             && plan
                 .crls
@@ -719,17 +737,11 @@ async fn keep_reloading(
         // An [identity] that didn't go in leaves the one in force, its JWKS
         // files read again where they are (a rotation there still lands).
         if !identity_in && let Some(exchange) = &exchange {
-            match exchange.prepare(Some(exchange.identity_in_force()), &mut read) {
-                Ok(prepared) => {
-                    exchange.apply(prepared);
-                    tracing::info!("the [identity] in force: its JWKS files read again");
-                }
-                Err(error) => {
-                    tracing::error!(
-                        %error,
-                        "the [identity] in force: its JWKS files didn't load, its keys as they were"
-                    );
-                }
+            for error in exchange.reread_files(&mut read) {
+                tracing::error!(
+                    %error,
+                    "the [identity] in force: a JWKS file didn't load, its keys as they were"
+                );
             }
         }
         // The settings in force are what the server runs with: a setting
@@ -751,10 +763,13 @@ async fn keep_reloading(
         }
         // Unless that doesn't load (a mode change refused, say, its other
         // settings in with the old [tls] and [[policy]]): then the previous
-        // ones stay, which hold nothing the server doesn't run with.
-        if running.loads() {
-            file_in_force = running;
-        }
+        // ones, moved toward it setting by setting as far as they load, so a
+        // setting that went in (a quota) is never taken for one that didn't.
+        file_in_force = if running.loads() {
+            running
+        } else {
+            file_in_force.toward(&running)
+        };
         // The files of the [tls] and [identity] in force too, read again
         // above while a new one waits.
         let mut in_force_files: Vec<PathBuf> =
@@ -817,6 +832,14 @@ fn stage_reload_tls(
         (Some(new), _) => Some(new),
     };
     let Some(new) = asked else {
+        report_tls_held(
+            if new.is_none() {
+                "the settings no longer have it: changing modes needs a restart"
+            } else {
+                "it waits for the [[policy]] it came with, which didn't go in"
+            },
+            gate,
+        );
         return stage_in_force(in_force, tls, gate, files);
     };
     let staged = stage_tls(new, tls, files);
@@ -954,6 +977,14 @@ fn commit_tls(plan: &mut TlsPlan, whole: bool, tls: &ServerTls, gate: &Gate) -> 
         }
         true
     }
+}
+
+/// Audits a new `[tls]` table held back (`why`), the one in force kept:
+/// its own files' reload is audited after.
+fn report_tls_held(why: &str, gate: &Gate) {
+    let error = format!("the new [tls] not reloaded: {why}");
+    gate.certificate_reloaded(Err(error.clone()));
+    gate.revocation_reloaded(Err(error));
 }
 
 /// Logs and audits a certificate reload.

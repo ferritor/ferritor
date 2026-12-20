@@ -456,7 +456,9 @@ away, so the CRLs in force stay until those rules are. A new `[tls]` whose
 files don't load (a `crl` naming a file not there yet) leaves the one in
 force too. Either way the files of the `[tls]` in force are read again
 where they are and stay watched, so a renewed certificate or a revocation
-published there still goes in, and each reload tries the new table again.
+published there still goes in (but for CRLs that also let certificates in
+while the `[[policy]]` waits, below), and each reload tries the new table
+again.
 A certificate or CRL file rewritten in place isn't a change to `[tls]`:
 it's reloaded whatever the policy does.
 
@@ -483,7 +485,9 @@ with CRLs that both refuse more and refuse less, has no such order: it
 waits, and so does a new `[tls]` table it came with. Change them in
 separate reloads. While a reload's `[[policy]]` doesn't go in, its CRLs go
 in only if they let in nothing they refuse now: the grants it took away may
-be what made that safe. A request arriving while such a reload lands may
+be what made that safe. A `[[policy]]` that only gives grants took none, so
+its CRLs go in either way; one that didn't load at all counts as taking
+some. A request arriving while such a reload lands may
 still be checked against one and decided by the other
 ([known gaps](/concepts/security#known-gaps)).
 
@@ -497,15 +501,22 @@ What the server refused (a `[[policy]]` or `[identity]` held back, a
 in the settings a later reload falls back to, so it's never taken for in
 force: a CRL's removal held back never comes in with the next edit. If
 what's left doesn't load (a switch to dev mode refused, its other settings
-in with the old `[tls]`), the previous settings stay the ones in force.
-While a new `[tls]` or `[identity]` waits, the files of the one in force are
-read again at each reload and stay watched, so a renewed certificate, a
-revocation or a rotated JWKS file there still goes in.
+in with the old `[tls]`), the settings a later reload falls back to move
+toward it setting by setting, as far as they load: a setting that went in
+(a quota, say) is in them, the refused mode change isn't. While a new
+`[tls]` or `[identity]` waits, the files of the one in force are read again
+at each reload and stay watched, so a renewed certificate, a rotated JWKS
+file or a revocation there still goes in (a revocation, but for CRLs that
+also let certificates in, as above). Each `[tls]` held back is audited, as
+a failed certificate and CRL reload, before the reload of the files of the
+one in force.
 
 A file that doesn't parse at all (a
-TOML syntax error) reloads nothing; one that can't be read counts as no
-settings file, as above, and a load from the environment alone takes
-nothing out either unless it loads whole. Only a file that loads whole
+TOML syntax error) reloads nothing, and nor does a settings file in force
+that can no longer be read (its permissions changed, say): never the
+environment alone in its place. At a `SIGHUP`'s look, one that can't be
+read counts as no settings file, as above, and a load from the environment
+alone takes nothing out either unless it loads whole. Only a file that loads whole
 ends a `SIGHUP`'s look for the settings file. At startup, any mistake
 refuses to start.
 `SIGHUP` reloads too, and is the only way to reopen the audit log's file
