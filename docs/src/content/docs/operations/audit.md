@@ -288,7 +288,9 @@ to it, compared with what syslog kept.
 - **Token exchanges** (`"event": "exchange"`, [workload
   identity](/guides/workload-identity)): every certificate issued (`"outcome":
   "issued"`: peer, issuer, identity, the claims the mapping read, serial,
-  `not_after`, RFC 3339 in UTC), written before the certificate is returned, so one that
+  `not_after`, RFC 3339 in UTC; older releases wrote it as
+  `2026-12-20 9:25:21.0 +00:00:00`, so a reader of older logs takes both),
+  written before the certificate is returned, so one that
   can't be recorded isn't issued; and every refusal (`"outcome":
   "refused"`: peer, the issuer if known, the reason), queued. Never the
   token. Refusals from one peer address past 1 a second (a burst of 5) are

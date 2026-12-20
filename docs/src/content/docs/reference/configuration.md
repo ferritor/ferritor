@@ -499,7 +499,14 @@ flight across both could pair the old CRLs with the new rules
 in only if they let in nothing they refuse now: the grants it took away may
 be what made that safe. A `[[policy]]` that only gives grants took none, so
 its CRLs go in either way; one that didn't load at all counts as taking
-some. A request arriving while such a reload lands may
+some. A CRL that adds revocations and drops expired entries in one update
+refuses more and less at once (an entry is only a serial: an expired
+certificate's can't be told from a live one's), so while that reload's
+`[[policy]]` doesn't go in (unless it only gives grants), the whole
+update waits: keep every
+entry of the CRL in force while it waits, and prune in an update of its
+own once that `[[policy]]` is in force (a revocation added to a pruned
+file waits with it). A request arriving while such a reload lands may
 still be checked against one and decided by the other
 ([known gaps](/concepts/security#known-gaps)).
 
