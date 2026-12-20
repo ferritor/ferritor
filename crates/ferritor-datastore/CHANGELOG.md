@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.5.3](https://github.com/ferritor/ferritor/compare/ferritor-datastore-v1.5.2...ferritor-datastore-v1.5.3) - 2026-12-20
+
+### Changed
+
+- times through jiff and jiff-sqlx instead of time
+
 ## [1.5.1](https://github.com/ferritor/ferritor/compare/ferritor-datastore-v1.5.0...ferritor-datastore-v1.5.1) - 2026-12-19
 
 ### Other
