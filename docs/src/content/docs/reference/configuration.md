@@ -364,7 +364,12 @@ and unknown keys inside `[tls]`, `[rate_limit]`, `[quota]`, `[identity]`, `[seal
 no such check: the CLI's `FERRITOR_ADDR`, `FERRITOR_CA`, `FERRITOR_CERT`,
 `FERRITOR_KEY`, `FERRITOR_TOKEN_FILE`, `FERRITOR_EXCHANGE` and
 `FERRITOR_OIDC_*` share the prefix and may be set in the same shell, so a
-misspelled `FERRITOR_…` variable is silently ignored.
+misspelled top-level `FERRITOR_…` variable is silently ignored. One naming
+a key inside a table (`FERRITOR_RATE_LIMIT__SPEED`) is that table's unknown
+key, refused as in the file. On a reload, a
+misspelled key leaves the setting it belongs to as it was, and a
+misspelled top-level name leaves the setting it was meant to be as it was
+([reloading](#reloading-without-a-restart)).
 
 ## A secured setup
 
@@ -417,8 +422,118 @@ then not at all, and an edit elsewhere (one taking grants away, say)
 still reloads. A reload whose settings file hangs that way fails and
 leaves everything as it was, never the environment alone in its place.
 After a `SIGHUP` whose look for the settings file didn't load (a new
-`ferritor.toml` with a mistake, say), the reloads on a change keep
-looking, so fixing that file brings it in, until one loads.
+`ferritor.toml` that doesn't parse, say), the reloads on a change keep
+looking, so fixing that file brings it in, until one loads. Every name
+looked at is watched meanwhile, so the file disappearing and coming back
+is a change too.
+
+A mistake in one setting holds up no other. If the file doesn't load
+whole, each top-level setting that changed (a table like `[rate_limit]`,
+or a key like `max_versions`) goes in on its own if the settings still load
+with it, `[[policy]]`, `[tls]` and `[identity]` first, and the others stay
+as they were, each logged (`` `max_versions` NOT RELOADED ``): a value of
+the wrong type, a misspelled key, a value a check refuses, an unknown
+setting. A setting taken out of such a file stays too, until the file
+loads whole: it may be there misspelled (`[qouta]` for `[quota]`), and
+taking it away would put back its default (no quotas). A setting refused
+next to another's old value is tried again once that one's new value is
+in: a `[rotation_class]` age refused next to the old `rotation_warn_days`
+goes in after the new one. Settings valid only together, each refused
+alone (two listeners swapping addresses), aren't tried together: they
+wait for the file to load whole. The one exception is `[[policy]]` and
+`[tls]`: a `[[policy]]` refused alone is tried again with the file's
+`[tls]`. So a revocation, a renewed certificate
+or new CRLs go in beside a typo elsewhere. A `[[policy]]` that didn't load
+is audited as a failed policy reload, and `[identity]` waits for it, as
+ever.
+
+A change to the `[tls]` table waits for the `[[policy]]` it came with to
+go in, not just to load: one that didn't load, was taken out of the file,
+or was held back (it allows something new and `[identity]` couldn't go in
+with it) keeps the `[tls]` in force too (`` [tls] NOT RELOADED ``).
+Dropping `crl` may lean on rules taking the revoked identities' grants
+away, so the CRLs in force stay until those rules are. A new `[tls]` whose
+files don't load (a `crl` naming a file not there yet) leaves the one in
+force too. Either way the files of the `[tls]` in force are read again
+where they are and stay watched, so a renewed certificate or a revocation
+published there still goes in (but for CRLs that also let certificates in
+while the `[[policy]]` waits, below), and each reload tries the new table
+again.
+A certificate or CRL file rewritten in place isn't a change to `[tls]`:
+it's reloaded whatever the policy does, but for CRLs that let in what they
+refuse now while a reload's `[[policy]]` waits (below).
+
+A table's certificate and CRLs are read and checked first, then put in
+force. A new table goes in whole, its certificate first, so one expiring
+as it goes in leaves the table in force, CRLs included, its files read
+again (a revocation published in a CRL file both tables name still goes
+in): one whose
+certificate or CRL file doesn't load (a CRL from another CA, a key that
+isn't the certificate's) leaves the one in force too, each logged and
+audited. Of the table in force, each part goes in on its own, the CRLs
+first: a renewed certificate never
+waits for a broken CRL file, nor a revocation for a broken certificate
+file. Every file is read before anything is checked, and the certificate's
+validity checked again as it goes in, so one that expires during a reload
+is refused, never presented.
+
+A `[[policy]]` giving new grants never runs without the CRLs it came with:
+if this reload's CRLs didn't load, or its `[tls]` didn't go in, it waits
+(`` POLICY NOT RELOADED ``), and its `[identity]` with it. One that only
+takes grants away still goes in at once. The CRLs and a new `[[policy]]` go
+in in the order that never lets in what neither the old pair nor the new
+allows: CRLs that only refuse more (or a `[[policy]]` that only gives
+grants) first, CRLs that only refuse less after the `[[policy]]`. Dropping
+the `crl` setting refuses less: without CRLs a certificate whose status is
+unknown is let in. A `[[policy]]` that both gives and takes grants away,
+with CRLs that both refuse more and refuse less, has no such order: it
+waits, and so does a new `[tls]` table it came with. Change them in two
+reloads, narrowing first: a `[[policy]]` with only the grants both the old
+and the new give, and CRLs refusing every certificate either the old or the
+new refuses; then the new `[[policy]]` and CRLs, which from there only widen,
+so neither order lets in what the new pair refuses. Leave the first in force
+longer than a request takes before the second: a request is checked against
+the CRLs when it arrives and decided by the rules a moment later, so one in
+flight across both could pair the old CRLs with the new rules
+([known gaps](/concepts/security#known-gaps)). While a reload's `[[policy]]` doesn't go in, its CRLs go
+in only if they let in nothing they refuse now: the grants it took away may
+be what made that safe. A `[[policy]]` that only gives grants took none, so
+its CRLs go in either way; one that didn't load at all counts as taking
+some. A request arriving while such a reload lands may
+still be checked against one and decided by the other
+([known gaps](/concepts/security#known-gaps)).
+
+This order is the server's own: until a rolling upgrade has replaced every
+server, an older one may put a `[[policy]]` in before the CRLs it came
+with. The same two reloads are safe there too, each in force on every
+server (and for longer than a request takes) before the next: in either order, while the first lands nothing is
+let in that the pair before it refused, and while the second lands nothing
+that the new pair refuses, so nothing that both the old and the new pair
+refuse.
+
+What the server refused (a `[[policy]]` or `[identity]` held back, a
+`[tls]` left as it was, a `[quota]` that didn't check out) stays as it was
+in the settings a later reload falls back to, so it's never taken for in
+force: a CRL's removal held back never comes in with the next edit. If
+what's left doesn't load (a switch to dev mode refused, its other settings
+in with the old `[tls]`), the settings a later reload falls back to move
+toward it setting by setting, as far as they load: a setting that went in
+(a quota, say) is in them, the refused mode change isn't. While a new
+`[tls]` or `[identity]` waits, the files of the one in force are read again
+at each reload and stay watched, so a renewed certificate, a rotated JWKS
+file or a revocation there still goes in (a revocation, but for CRLs that
+also let certificates in, as above). Each `[tls]` held back is audited, as
+a failed certificate and CRL reload, before the reload of the files of the
+one in force.
+
+A file that doesn't parse at all (a
+TOML syntax error) reloads nothing, and nor does a settings file in force
+that can no longer be read (its permissions changed, say): never the
+environment alone in its place. At a `SIGHUP`'s look, one that can't be
+read counts as no settings file, as above, and a load from the environment
+alone takes nothing out either unless it loads whole. Only a file that loads whole
+ends a `SIGHUP`'s look for the settings file. At startup, any mistake
+refuses to start.
 `SIGHUP` reloads too, and is the only way to reopen the audit log's file
 or refresh the keyring and the stored policies at once. Either reloads, while serving:
 
@@ -444,9 +559,11 @@ or refresh the keyring and the stored policies at once. Either reloads, while se
 - the rate limits but `server_max_in_flight` (a change to it warns, and
   waits for a restart). Counters carry over: a reload doesn't refill
   anyone's burst;
-- the quotas (`[quota]`), for every write from then on; a `[quota]` that
-  doesn't check (a bad name, a limit too high) keeps the previous quotas,
-  and the rest of the reload goes in;
+- the quotas (`[quota]`), for every write that starts after it: one in
+  flight finishes under the limit it read, so a namespace can end a few
+  paths over a limit just added or lowered (as over any limit lowered below
+  its use). A `[quota]` that doesn't check (a bad name, a limit too high)
+  keeps the previous quotas, and the rest of the reload goes in;
 - `[identity]` but `listen_addr` and `lifetime_secs`: issuers, their keys,
   mappings and cutoffs, applied to open connections too. Removing the
   section refuses every certificate it issued; adding it needs a restart.

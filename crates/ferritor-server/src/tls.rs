@@ -237,6 +237,48 @@ pub struct ServerTls {
     listener: &'static str,
 }
 
+/// A server certificate and key, checked, not yet presented
+/// ([`ServerTls::prepare_certificate`]).
+pub struct PreparedCertificate(Arc<CertifiedKey>);
+
+/// CRLs, checked and their verifier built, not yet in force
+/// ([`ServerTls::prepare_crls`]).
+pub struct PreparedCrls(Verifier);
+
+/// How prepared CRLs revoke compared with those in force.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CrlChange {
+    /// Everything refused now stays refused (the same, or more).
+    Tightens,
+    /// Refuses nothing new, and lets some in.
+    Relaxes,
+    /// Refuses some new certificates and lets others in.
+    Both,
+}
+
+impl PreparedCrls {
+    /// How these CRLs revoke compared with those `tls` has in force (none
+    /// revoking nothing).
+    pub fn change_from(&self, tls: &ServerTls) -> CrlChange {
+        let current = tls.client_auth.current().crls;
+        // Without CRLs, nothing is refused; with any, a certificate whose
+        // issuer has none is (its status unknown), an empty one included.
+        let covers = |a: Option<&Crls>, b: Option<&Crls>| match (a, b) {
+            (_, None) => true,
+            (None, Some(_)) => false,
+            (Some(a), Some(b)) => a.refuse_all_of(b),
+        };
+        let (new, old) = (self.0.crls.as_deref(), current.as_deref());
+        if covers(new, old) {
+            CrlChange::Tightens
+        } else if covers(old, new) {
+            CrlChange::Relaxes
+        } else {
+            CrlChange::Both
+        }
+    }
+}
+
 impl ServerTls {
     /// The SHA-256 fingerprint of the certificate presented now (the leaf,
     /// as DER): the usual way to name a certificate.
@@ -260,9 +302,45 @@ impl ServerTls {
         cert_pem: &[u8],
         key_pem: &[u8],
     ) -> Result<String, TlsSetupError> {
-        let certified = certified_key(cert_pem, key_pem, &self.provider)?;
-        // Valid now (checked above), but a renewal should last longer than
-        // what it replaces: say so if it doesn't.
+        let prepared = self.prepare_certificate(cert_pem, key_pem)?;
+        self.commit_certificate(prepared)
+    }
+
+    /// A server certificate and key, checked (readable, the key the
+    /// certificate's, valid now), not yet presented:
+    /// [`ServerTls::commit_certificate`] presents it.
+    pub fn prepare_certificate(
+        &self,
+        cert_pem: &[u8],
+        key_pem: &[u8],
+    ) -> Result<PreparedCertificate, TlsSetupError> {
+        certified_key(cert_pem, key_pem, &self.provider)
+            .map(|key| PreparedCertificate(Arc::new(key)))
+    }
+
+    /// CRLs (`None`: revoke nothing), checked and their verifier built, not
+    /// yet in force: [`ServerTls::commit_crls`] puts them in.
+    pub fn prepare_crls(&self, crl_pem: Option<&[u8]>) -> Result<PreparedCrls, TlsSetupError> {
+        self.client_auth.verifier(crl_pem).map(PreparedCrls)
+    }
+
+    /// Presents a prepared certificate from now on, and returns its
+    /// fingerprint: refused only if it expired since it was prepared (the
+    /// current one stays).
+    pub fn commit_certificate(
+        &self,
+        PreparedCertificate(certified): PreparedCertificate,
+    ) -> Result<String, TlsSetupError> {
+        if let Some(validity) = validity(&certified)
+            && !validity.is_valid()
+        {
+            return Err(TlsSetupError::CertNotValidNow {
+                not_before: validity.not_before.to_string(),
+                not_after: validity.not_after.to_string(),
+            });
+        }
+        // Valid now (checked when prepared), but a renewal should last
+        // longer than what it replaces: say so if it doesn't.
         if let (Some(new), Some(current)) = (
             not_after(&certified),
             not_after(&self.certificate.current()),
@@ -278,7 +356,7 @@ impl ServerTls {
             .certificate
             .0
             .write()
-            .unwrap_or_else(PoisonError::into_inner) = Arc::new(certified);
+            .unwrap_or_else(PoisonError::into_inner) = certified;
         Ok(self.certificate_fingerprint())
     }
 
@@ -309,7 +387,14 @@ impl ServerTls {
         &self,
         crl_pem: Option<&[u8]>,
     ) -> Result<Option<Vec<CrlInfo>>, TlsSetupError> {
-        let verifier = self.client_auth.verifier(crl_pem)?;
+        let prepared = self.prepare_crls(crl_pem)?;
+        Ok(self.commit_crls(prepared))
+    }
+
+    /// Puts prepared CRLs in force, for every handshake from now on and
+    /// every request, open connections included, and returns them; can't
+    /// fail.
+    pub fn commit_crls(&self, PreparedCrls(verifier): PreparedCrls) -> Option<Vec<CrlInfo>> {
         let current = self.client_auth.current().crls;
         match (&verifier.crls, &current) {
             (None, Some(_)) => {
@@ -326,7 +411,7 @@ impl ServerTls {
             .current
             .write()
             .unwrap_or_else(PoisonError::into_inner) = verifier;
-        Ok(info)
+        info
     }
 
     /// The same server certificate (reloaded with it) on a listener that
@@ -533,9 +618,14 @@ fn certified_key(
 
 /// When a certified key's leaf certificate expires.
 fn not_after(certified: &CertifiedKey) -> Option<x509_parser::time::ASN1Time> {
+    validity(certified).map(|validity| validity.not_after)
+}
+
+/// A certified key's leaf certificate's validity.
+fn validity(certified: &CertifiedKey) -> Option<x509_parser::certificate::Validity> {
     let leaf = certified.cert.first()?;
     let (_, parsed) = X509Certificate::from_der(leaf.as_ref()).ok()?;
-    Some(parsed.validity().not_after)
+    Some(parsed.validity().clone())
 }
 
 /// The server certificate every handshake gets: whichever is current.

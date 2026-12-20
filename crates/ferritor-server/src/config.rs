@@ -455,7 +455,7 @@ pub struct IdentityLimitSettings {
     pub max_watch_streams: Option<u32>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct TlsSettings {
     /// The server's certificate and key (PEM).
@@ -479,6 +479,25 @@ pub struct TlsSettings {
 }
 
 impl TlsSettings {
+    /// The files a reload reads: certificate, key and the CRL file.
+    pub fn files(&self) -> Vec<PathBuf> {
+        let mut files = vec![self.cert.clone(), self.key.clone()];
+        files.extend(self.crl.clone());
+        files
+    }
+
+    /// The server certificate chain and key (PEM), read again for a
+    /// reload (through `files`).
+    pub fn certificate(&self, files: &mut WatchedFiles) -> Result<CertificatePem, SecurityError> {
+        // Both read whatever happens, so both are watched as read.
+        let cert = read_watched(files, &self.cert);
+        let key = read_watched(files, &self.key).map(Zeroizing::new);
+        Ok(CertificatePem {
+            cert: cert?,
+            key: key?,
+        })
+    }
+
     /// The CRL file's contents, if one is set (read through `files`); read
     /// again for a reload.
     pub fn crl_pem(&self, files: &mut WatchedFiles) -> Result<Option<Vec<u8>>, SecurityError> {
@@ -537,13 +556,109 @@ pub enum SecurityError {
     Config(String),
 }
 
+/// The settings file's top-level settings as a load read them, before the
+/// environment goes over them: what a reload that doesn't load whole falls
+/// back to, setting by setting ([`Settings::load_for_reload`]). Empty
+/// without a settings file.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct FileSettings(config::Map<String, config::Value>);
+
+impl FileSettings {
+    /// These settings moved toward `target` setting by setting, each
+    /// top-level setting that differs taken from it if they still load
+    /// with it, in passes until one takes nothing new: for a reload whose
+    /// settings in force, as the server runs them, don't load whole.
+    #[must_use]
+    pub fn toward(&self, target: &FileSettings) -> FileSettings {
+        let mut moved = self.clone();
+        loop {
+            let mut took = false;
+            let differing: Vec<String> = target
+                .0
+                .keys()
+                .chain(moved.0.keys())
+                .filter(|key| target.0.get(*key) != moved.0.get(*key))
+                .cloned()
+                .collect();
+            for key in differing {
+                let mut candidate = moved.clone();
+                candidate.keep(&key, target);
+                if candidate.0 != moved.0 && candidate.loads() {
+                    moved = candidate;
+                    took = true;
+                }
+            }
+            if !took {
+                return moved;
+            }
+        }
+    }
+
+    /// Whether these settings load (the environment over them), every
+    /// check made but those a reload makes itself.
+    pub fn loads(&self) -> bool {
+        Settings::from_file_settings(self).is_ok()
+    }
+
+    /// `key` (a top-level setting, any case) as `from` has it, set or
+    /// taken out: a reload puts back, in the settings it counts as in
+    /// force, what the server didn't put in force.
+    pub fn keep(&mut self, key: &str, from: &FileSettings) {
+        self.0.retain(|k, _| !k.eq_ignore_ascii_case(key));
+        for (k, value) in &from.0 {
+            if k.eq_ignore_ascii_case(key) {
+                self.0.insert(k.clone(), value.clone());
+            }
+        }
+    }
+}
+
+impl config::Source for FileSettings {
+    fn clone_into_box(&self) -> Box<dyn config::Source + Send + Sync> {
+        Box::new(self.clone())
+    }
+
+    fn collect(&self) -> Result<config::Map<String, config::Value>, config::ConfigError> {
+        Ok(self.0.clone())
+    }
+}
+
+/// A reload's load: the settings, the file's settings they're made of, and
+/// the top-level settings left as they were (each with why: it didn't
+/// load).
+#[derive(Debug)]
+pub struct Reload {
+    pub settings: Settings,
+    pub file: FileSettings,
+    pub kept: Vec<(String, String)>,
+}
+
+impl Reload {
+    /// Why `key` (`policy`, `tls`, `identity`, …) was left as it was, if
+    /// it was.
+    pub fn kept(&self, key: &str) -> Option<&str> {
+        self.kept
+            .iter()
+            .find(|(kept, _)| kept.eq_ignore_ascii_case(key))
+            .map(|(_, why)| why.as_str())
+    }
+}
+
+/// The top-level settings a reload whose load failed tries first, in this
+/// order: revoking access, then renewing certificates and CRLs, never wait
+/// for another setting's mistake.
+const RELOAD_FIRST: [&str; 3] = ["policy", "tls", "identity"];
+
 impl Settings {
     /// The settings file (read through `files`), then the environment
-    /// over it.
-    pub fn load(files: &mut WatchedFiles) -> Result<Self, config::ConfigError> {
-        let settings = Self::load_for_reload(SettingsLookup::Find, files)?;
+    /// over it, every check made: any mistake refuses. Also returns the
+    /// file's settings, what a reload falls back to.
+    pub fn load(files: &mut WatchedFiles) -> Result<(Self, FileSettings), config::ConfigError> {
+        let file = file_settings(SettingsLookup::Find, files)?;
+        ensure_known_keys(&file)?;
+        let settings = Self::from_file_settings(&file)?;
         settings.checks_a_reload_makes_itself()?;
-        Ok(settings)
+        Ok((settings, file))
     }
 
     /// What a reload checks section by section, keeping the previous one
@@ -555,22 +670,162 @@ impl Settings {
         Ok(())
     }
 
-    /// [`Settings::load`] but for `[identity]`'s and `[quota]`'s checks,
-    /// which a reload makes itself ([`Settings::identity`],
-    /// [`Settings::quotas`]): a `[[policy]]` that only takes grants away
-    /// goes in without an `[identity]` or a `[quota]` that doesn't load.
-    /// The settings file as `lookup` says.
+    /// [`Settings::load`] for a reload, the settings file as `lookup`
+    /// says, without the checks a reload makes itself, setting by setting
+    /// (`[identity]`'s, `[quota]`'s: [`Settings::identity`],
+    /// [`Settings::quotas`]). If the file doesn't load whole, each top-level
+    /// setting that changed from `in_force` (the file's settings in force)
+    /// goes in on its own if the settings still load with it, the
+    /// `[[policy]]`, `[tls]` and `[identity]` first, and the others are
+    /// kept as they were ([`Reload::kept`]): a mistake in one setting never
+    /// holds up another's reload, a revocation above all. A file that
+    /// can't be read or parsed at all, or settings in force that no longer
+    /// load, change nothing.
     pub fn load_for_reload(
         lookup: SettingsLookup<'_>,
         files: &mut WatchedFiles,
-    ) -> Result<Self, config::ConfigError> {
-        let file = settings_file(Path::new(""), lookup, files)?;
-        if let Some(file) = &file {
-            ensure_known_keys(file)?;
+        in_force: &FileSettings,
+    ) -> Result<Reload, config::ConfigError> {
+        Self::reload_from(file_settings(lookup, files)?, in_force)
+    }
+
+    /// [`Settings::load_for_reload`] of the file's settings `file`.
+    fn reload_from(
+        file: FileSettings,
+        in_force: &FileSettings,
+    ) -> Result<Reload, config::ConfigError> {
+        match ensure_known_keys(&file).and_then(|()| Self::from_file_settings(&file)) {
+            Ok(settings) => Ok(Reload {
+                settings,
+                file,
+                kept: Vec::new(),
+            }),
+            Err(error) => Self::setting_by_setting(&file, in_force).ok_or(error),
         }
+    }
+
+    /// `file`'s top-level settings that changed from `in_force`, each put
+    /// in on its own if the settings still load with it, none taken out;
+    /// `None` if `in_force` itself doesn't load any more. Passes until one
+    /// takes nothing new, so a setting refused next to another's old value
+    /// (a rotation class's age, longer than the old warning) is tried again
+    /// next to its new one. Settings valid only together, each refused
+    /// alone (two listeners swapping addresses), aren't tried together
+    /// (but for the `[[policy]]` and `[tls]`): they wait for a file that
+    /// loads whole. A `[tls]` change goes in only with the `[[policy]]`
+    /// change it came with (or after it), the policy taken out of the file
+    /// included: dropping a CRL may lean on rules that take the revoked
+    /// identities' grants away, which mustn't be left out while the CRL
+    /// goes. `main` holds it too until that policy is in force, not just
+    /// loaded. A CRL or certificate file changed in place isn't a setting
+    /// change: it reloads whatever the policy does.
+    fn setting_by_setting(file: &FileSettings, in_force: &FileSettings) -> Option<Reload> {
+        let mut merged = in_force.clone();
+        let mut settings = Self::from_file_settings(&merged).ok()?;
+        let mut changed: Vec<&String> = file
+            .0
+            .keys()
+            .chain(in_force.0.keys())
+            .filter(|key| file.0.get(*key) != in_force.0.get(*key))
+            .collect();
+        changed.sort_by_key(|key| {
+            let first = RELOAD_FIRST
+                .iter()
+                .position(|first| key.eq_ignore_ascii_case(first));
+            (first.unwrap_or(RELOAD_FIRST.len()), key.to_lowercase())
+        });
+        changed.dedup();
+        let mut kept = Vec::new();
+        let mut pending: Vec<(&String, &config::Value)> = Vec::new();
+        for key in changed {
+            if !KNOWN_KEYS.contains(&key.to_lowercase().as_str()) {
+                kept.push((key.clone(), format!("unknown setting `{key}`")));
+                continue;
+            }
+            // A setting the file no longer has stays until the file loads
+            // whole: it may be there misspelled (`[qouta]`, an unknown
+            // setting above), or the file unreadable and so empty, and
+            // taking it away would put back its default (no quotas, say).
+            match file.0.get(key) {
+                Some(value) => pending.push((key, value)),
+                None => kept.push((
+                    key.clone(),
+                    "taken out of a file that doesn't load whole: kept until it does".to_owned(),
+                )),
+            }
+        }
+        let is = |key: &str, name: &str| key.eq_ignore_ascii_case(name);
+        let policy_taken_out = kept.iter().any(|(k, _): &(String, String)| is(k, "policy"));
+        let mut why: Vec<(String, String)> = Vec::new();
+        loop {
+            let mut took = false;
+            let mut index = 0;
+            while let Some(&(key, value)) = pending.get(index) {
+                let pending_has = |name: &str| pending.iter().any(|(k, _)| is(k, name));
+                if is(key, "tls") && (policy_taken_out || pending_has("policy")) {
+                    index += 1;
+                    continue;
+                }
+                let mut candidate = merged.clone();
+                candidate.0.insert(key.clone(), value.clone());
+                let mut together = vec![key];
+                let mut loaded = Self::from_file_settings(&candidate);
+                // A `[[policy]]` that needs its `[tls]` change (or the
+                // reverse) goes in with it.
+                if loaded.is_err()
+                    && is(key, "policy")
+                    && let Some(&(tls, tls_value)) = pending.iter().find(|(k, _)| is(k, "tls"))
+                {
+                    let mut both = candidate.clone();
+                    both.0.insert(tls.clone(), tls_value.clone());
+                    if let Ok(settings) = Self::from_file_settings(&both) {
+                        candidate = both;
+                        together.push(tls);
+                        loaded = Ok(settings);
+                    }
+                }
+                match loaded {
+                    Ok(loaded) => {
+                        merged = candidate;
+                        settings = loaded;
+                        took = true;
+                        pending.retain(|(k, _)| !together.contains(k));
+                        why.retain(|(k, _)| !together.contains(&k));
+                    }
+                    Err(error) => {
+                        why.retain(|(k, _)| k != key);
+                        why.push((key.clone(), crate::error_chain(&error)));
+                        index += 1;
+                    }
+                }
+            }
+            if !took {
+                break;
+            }
+        }
+        for (key, _) in pending {
+            let reason = why
+                .iter()
+                .find(|(k, _)| k == key)
+                .map(|(_, why)| why.clone())
+                .unwrap_or_else(|| {
+                    "kept with the [[policy]] change it came with, which didn't load".to_owned()
+                });
+            kept.push((key.clone(), reason));
+        }
+        Some(Reload {
+            settings,
+            file: merged,
+            kept,
+        })
+    }
+
+    /// `file`'s settings with the environment over them, every check made
+    /// but those a reload makes itself.
+    fn from_file_settings(file: &FileSettings) -> Result<Self, config::ConfigError> {
         Self::from_builder_but_reload_checks(
             config::Config::builder()
-                .add_source(file.into_iter().collect::<Vec<_>>())
+                .add_source(file.clone())
                 .add_source(environment()),
         )
     }
@@ -955,16 +1210,10 @@ impl Settings {
         &self,
         files: &mut WatchedFiles,
     ) -> Result<Option<CertificatePem>, SecurityError> {
-        let Some(tls) = &self.tls else {
-            return Ok(None);
-        };
-        // Both read whatever happens, so both are watched as read.
-        let cert = read_watched(files, &tls.cert);
-        let key = read_watched(files, &tls.key).map(Zeroizing::new);
-        Ok(Some(CertificatePem {
-            cert: cert?,
-            key: key?,
-        }))
+        self.tls
+            .as_ref()
+            .map(|tls| tls.certificate(files))
+            .transpose()
     }
 }
 
@@ -1425,23 +1674,25 @@ impl WatchedFiles {
     }
 
     /// What to watch after a load of `settings` that read these files: the
-    /// files `settings` makes a reload read, these as they were read, any
-    /// it didn't read looked at now; a file it doesn't name is dropped.
+    /// files `settings` makes a reload read, as they were read, any it
+    /// didn't read looked at now, and `also`'s; a file none names is
+    /// dropped.
     #[must_use]
-    pub fn for_settings(mut self, settings: &Settings) -> Self {
-        let mut named = Vec::new();
-        if let Some(tls) = &settings.tls {
-            named.extend([tls.cert.clone(), tls.key.clone()]);
-            named.extend(tls.crl.clone());
-        }
-        if let Some(identity) = &settings.identity {
-            named.extend(identity.issuer.iter().filter_map(|i| i.jwks_file.clone()));
-        }
+    pub fn for_settings(mut self, settings: &Settings, also: &AlsoWatch<'_>) -> Self {
+        let mut named: Vec<PathBuf> = settings.tls.iter().flat_map(TlsSettings::files).collect();
+        named.extend(settings.jwks_files());
+        named.extend(also.in_force.iter().cloned());
         // Of the settings file's names, the one in force alone: a reload on
         // a change reads no other (only SIGHUP looks them up again).
-        let in_force = self.settings_file_used();
+        let settings_file = self.settings_file_used();
+        let looking = also.every_settings_file;
         self.0.retain(|(path, _)| {
-            in_force.as_deref() == Some(path.as_path()) || named.contains(path)
+            settings_file.as_deref() == Some(path.as_path())
+                || named.contains(path)
+                || (looking
+                    && SETTINGS_FILES
+                        .iter()
+                        .any(|(name, _)| path.as_path() == Path::new(name)))
         });
         for path in named {
             if !self.0.iter().any(|(held, _)| *held == path) {
@@ -1451,6 +1702,19 @@ impl WatchedFiles {
         }
         self
     }
+}
+
+/// What [`WatchedFiles::for_settings`] watches besides the settings' own
+/// files.
+#[derive(Default)]
+pub struct AlsoWatch<'a> {
+    /// The files of the `[tls]` and `[identity]` the server runs with,
+    /// which the settings may no longer name (a new one waiting).
+    pub in_force: &'a [PathBuf],
+    /// Every settings file name the load looked at, not only the one used:
+    /// while a `SIGHUP`'s look goes on, a file that disappeared, or one
+    /// appearing under an earlier name, is a change.
+    pub every_settings_file: bool,
 }
 
 fn look_at(path: &Path) -> Seen {
@@ -1641,6 +1905,14 @@ fn settings_file(
                     READ_LIMIT.as_secs()
                 )));
             }
+            // The one in force unreadable (its permissions changed, say):
+            // the load fails, and what's in force stays, never the
+            // environment alone in its place (its defaults: no quotas).
+            Err(error) if in_force => {
+                return Err(config::ConfigError::Message(format!(
+                    "the settings file in force, {name}, can't be read: {error}"
+                )));
+            }
             // Found but unreadable (its permissions, say): no settings
             // file, the environment alone, as `config` had it; said loudly,
             // and watched, so it's read once it can be.
@@ -1655,6 +1927,20 @@ fn settings_file(
         }
     }
     Ok(None)
+}
+
+/// The settings file's top-level settings, read through `files` as
+/// `lookup` says (none: empty); a file that doesn't parse is an error.
+fn file_settings(
+    lookup: SettingsLookup<'_>,
+    files: &mut WatchedFiles,
+) -> Result<FileSettings, config::ConfigError> {
+    use config::Source as _;
+    let file = settings_file(Path::new(""), lookup, files)?;
+    Ok(FileSettings(match file {
+        Some(file) => file.collect()?,
+        None => config::Map::new(),
+    }))
 }
 
 /// Which settings file a load reads.
@@ -1701,9 +1987,14 @@ fn ensure_known_keys(file: &impl config::Source) -> Result<(), config::ConfigErr
 /// the nesting separator, which would make every plain variable like
 /// `FERRITOR_KEYS_DATABASE_URL` silently ignored.
 fn environment() -> config::Environment {
-    config::Environment::with_prefix("FERRITOR")
+    let environment = config::Environment::with_prefix("FERRITOR")
         .prefix_separator("_")
-        .separator("__")
+        .separator("__");
+    // The tests' own: a variable set where they run never changes what
+    // they load (a test giving variables gives them with `source`).
+    #[cfg(test)]
+    let environment = environment.source(Some(config::Map::new()));
+    environment
 }
 
 fn read_watched(files: &mut WatchedFiles, path: &Path) -> Result<Vec<u8>, SecurityError> {
@@ -1800,8 +2091,14 @@ impl Settings {
         }))
     }
 
-    /// The rate limits as configured, the defaults filled in (see
-    /// [`RateLimitSettings`]), or why they're invalid.
+    /// The `[identity]` issuers' JWKS files, which a reload reads.
+    pub fn jwks_files(&self) -> Vec<PathBuf> {
+        self.identity
+            .iter()
+            .flat_map(|identity| identity.issuer.iter().filter_map(|i| i.jwks_file.clone()))
+            .collect()
+    }
+
     /// `[identity]`, checked: `None` if it's absent. Secured mode only. Each
     /// issuer's name is the first segment of every identity it maps to, so
     /// names are unique and none may be the first segment of a config
@@ -1920,6 +2217,8 @@ impl Settings {
         }
     }
 
+    /// The rate limits as configured, the defaults filled in (see
+    /// [`RateLimitSettings`]), or why they're invalid.
     pub fn limits(&self) -> Result<ratelimit::Limits, String> {
         let r = &self.rate_limit;
         let cap = r.server_max_in_flight.unwrap_or_else(|| {
@@ -2474,7 +2773,7 @@ mod tests {
         );
         // Renewed right after the read, before the reload is done.
         std::fs::write(&key, "k2").unwrap();
-        let watched = read.for_settings(&settings);
+        let watched = read.for_settings(&settings, &AlsoWatch::default());
         assert_ne!(
             watched.again(),
             watched,
@@ -2487,7 +2786,8 @@ mod tests {
 
         // A CRL named but not read: looked at then; the key no longer
         // named, dropped.
-        let watched = WatchedFiles::default().for_settings(&secured(&cert, &cert, Some(&crl)));
+        let watched = WatchedFiles::default()
+            .for_settings(&secured(&cert, &cert, Some(&crl)), &AlsoWatch::default());
         assert!(matches!(
             seen(&watched, Path::new(&crl)),
             Some(Seen::Content(_))
@@ -2495,6 +2795,38 @@ mod tests {
         assert_eq!(seen(&watched, Path::new(&key)), None);
         std::fs::write(&crl, "r2").unwrap();
         assert_ne!(watched.again(), watched);
+        // While a SIGHUP's look goes on, every settings file name it looked
+        // at stays watched, a missing one too.
+        let looked = WatchedFiles(vec![(PathBuf::from("ferritor.toml"), Seen::Missing)]);
+        let held = |every_settings_file| {
+            looked
+                .clone()
+                .for_settings(
+                    &secured(&cert, &cert, None),
+                    &AlsoWatch {
+                        every_settings_file,
+                        ..AlsoWatch::default()
+                    },
+                )
+                .0
+                .iter()
+                .any(|(path, _)| path == Path::new("ferritor.toml"))
+        };
+        assert!(held(true));
+        assert!(!held(false));
+        // A file the server runs with that the settings no longer name (a
+        // [tls] or [identity] held back): watched all the same.
+        let watched = WatchedFiles::default().for_settings(
+            &secured(&cert, &cert, None),
+            &AlsoWatch {
+                in_force: &[PathBuf::from(&crl)],
+                ..AlsoWatch::default()
+            },
+        );
+        assert!(matches!(
+            seen(&watched, Path::new(&crl)),
+            Some(Seen::Content(_))
+        ));
 
         // Read twice by one load, different each time: a change whatever
         // the file holds next.
@@ -2515,7 +2847,8 @@ mod tests {
         assert_ne!(read.again(), read);
 
         // A load that stopped early: what it read, the rest as given.
-        let others = WatchedFiles::default().for_settings(&secured(&cert, &key, None));
+        let others = WatchedFiles::default()
+            .for_settings(&secured(&cert, &key, None), &AlsoWatch::default());
         let mut partial = WatchedFiles::default();
         partial.read(Path::new(&cert)).unwrap();
         std::fs::write(&cert, "c4").unwrap();
@@ -2675,6 +3008,17 @@ mod tests {
         assert!(error.contains("is gone"), "{error}");
         std::fs::write(&json, r#"{"max_versions": 5}"#).unwrap();
         assert_ne!(read.again(), read, "back: a change");
+        // Unreadable, it fails the load too: never the environment alone.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&json, std::fs::Permissions::from_mode(0o000)).unwrap();
+            if std::fs::read(&json).is_err() {
+                let (file, _) = load(SettingsLookup::InForce(Some(&json)));
+                let error = file.unwrap_err().to_string();
+                assert!(error.contains("can't be read"), "{error}");
+            }
+        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -2775,6 +3119,261 @@ mod tests {
         assert!(error.contains("at most 50000"), "{error}");
         let reloaded = Settings::from_builder_but_reload_checks(source()).unwrap();
         assert!(reloaded.quotas().is_err());
+    }
+
+    fn file_of(toml: &str) -> TestResult<FileSettings> {
+        Ok(FileSettings(config::Source::collect(
+            &config::File::from_str(toml, config::FileFormat::Toml),
+        )?))
+    }
+
+    /// A reload whose file doesn't load whole takes in each changed
+    /// setting that loads on its own, and keeps the others as they were: a
+    /// value of the wrong type, a misspelled key inside a section, a value
+    /// a check refuses, an unknown setting. A `[[policy]]` taking grants
+    /// away and a new certificate go in regardless, which is the point.
+    #[test]
+    fn a_reload_keeps_a_broken_setting_and_takes_the_rest() -> TestResult<()> {
+        let in_force = file_of(&format!(
+            "{DATABASES}max_versions = 10\nshutdown_delay_secs = 5\n{TLS}\
+             [quota]\nmax_paths_per_namespace = 100\n{POLICY}"
+        ))?;
+        let broken = file_of(&format!(
+            "{DATABASES}max_versions = \"ten\"\nshutdown_delay_secs = 100000\n\
+             listen_adress = \"0.0.0.0:7070\"\npurge_deleted_after_days = 7\n\
+             {}\
+             [quota]\nmax_path = 50\n\
+             [[policy]]\nidentity = \"ops/alice\"\nactions = [\"status\"]\n",
+            TLS.replace("server.pem", "renewed.pem")
+        ))?;
+        let reload = Settings::reload_from(broken.clone(), &in_force).unwrap();
+        let mut kept: Vec<&str> = reload.kept.iter().map(|(key, _)| key.as_str()).collect();
+        kept.sort_unstable();
+        assert_eq!(
+            kept,
+            [
+                "listen_adress",
+                "max_versions",
+                "quota",
+                "shutdown_delay_secs"
+            ],
+            "{:?}",
+            reload.kept
+        );
+        assert!(reload.kept("policy").is_none() && reload.kept("tls").is_none());
+        let settings = &reload.settings;
+        assert_eq!(
+            settings.policy[0].actions,
+            [Action::Status],
+            "the narrower policy"
+        );
+        assert_eq!(
+            settings.tls.as_ref().unwrap().cert,
+            PathBuf::from("renewed.pem"),
+            "the new certificate's path"
+        );
+        assert_eq!(
+            settings.purge_deleted_after_days, 7,
+            "a good change goes in"
+        );
+        assert_eq!(settings.max_versions, 10, "kept as it was");
+        assert_eq!(settings.shutdown_delay_secs, 5, "kept as it was");
+        assert_eq!(
+            settings.quota.max_paths_per_namespace, 100,
+            "kept as it was"
+        );
+        assert!(
+            reload
+                .kept("max_versions")
+                .unwrap()
+                .contains("max_versions")
+        );
+        assert!(
+            reload
+                .kept("shutdown_delay_secs")
+                .unwrap()
+                .contains("at most")
+        );
+        assert!(reload.kept("quota").unwrap().contains("max_path"));
+        // What's in force now: the next reload starts from it, so the same
+        // broken file keeps the same settings, the good ones in.
+        let again = Settings::reload_from(broken, &reload.file).unwrap();
+        assert_eq!(again.kept.len(), 4);
+        assert_eq!(again.settings.policy[0].actions, [Action::Status]);
+        // A table's name misspelled: the misspelling is unknown, and the
+        // setting it was meant to be, gone from the file, stays as it was
+        // rather than back to its default (no quotas).
+        let misspelled = file_of(&format!(
+            "{DATABASES}max_versions = 10\nshutdown_delay_secs = 5\n{TLS}\
+             [qouta]\nmax_paths_per_namespace = 100\n{POLICY}"
+        ))?;
+        let reload = Settings::reload_from(misspelled, &in_force).unwrap();
+        assert!(reload.kept("qouta").is_some() && reload.kept("quota").is_some());
+        assert_eq!(reload.settings.quota.max_paths_per_namespace, 100);
+        // An unreadable file reads as none: with the environment alone not
+        // loading, nothing is taken out.
+        let reload = Settings::reload_from(FileSettings::default(), &in_force).unwrap();
+        assert_eq!(reload.file, in_force);
+        assert_eq!(reload.settings.policy.len(), 1);
+        // A file that loads whole is taken whole.
+        let fixed = file_of(&format!("{DATABASES}max_versions = 3\n{TLS}{POLICY}"))?;
+        let reload = Settings::reload_from(fixed.clone(), &in_force).unwrap();
+        assert!(reload.kept.is_empty());
+        assert_eq!(reload.file, fixed);
+        assert_eq!(reload.settings.max_versions, 3);
+        Ok(())
+    }
+
+    /// A broken `[[policy]]` is kept as it was (main then reloads neither
+    /// it nor `[identity]`), the rest going in; and a file whose every
+    /// change fails is an error only if the settings in force no longer
+    /// load either.
+    #[test]
+    fn a_broken_policy_is_kept_and_the_rest_goes_in() -> TestResult<()> {
+        let in_force = file_of(&format!("{DATABASES}max_versions = 10\n{TLS}{POLICY}"))?;
+        let broken = file_of(&format!(
+            "{DATABASES}max_versions = 4\n{TLS}[[policy]]\nidentity = \"ops/alice\"\nactions = [\"fly\"]\n"
+        ))?;
+        let reload = Settings::reload_from(broken, &in_force).unwrap();
+        assert!(reload.kept("policy").is_some(), "{:?}", reload.kept);
+        assert_eq!(reload.settings.max_versions, 4);
+        assert_eq!(
+            reload.settings.policy[0].actions,
+            [Action::Status, Action::Seal]
+        );
+        // In force no longer loading (its environment changed under it,
+        // say): the file's own error, nothing reloaded.
+        let gone = file_of("max_versions = 1\n")?;
+        let error = Settings::reload_from(file_of("max_versions = \"x\"\n")?, &gone).unwrap_err();
+        assert!(error.to_string().contains("max_versions"), "{error}");
+        Ok(())
+    }
+
+    /// A `[tls]` change goes in only with the `[[policy]]` change it came
+    /// with: a CRL dropped while the rules taking grants away are kept
+    /// would let revoked certificates back in. With the policy loading,
+    /// both go in, whatever else is broken.
+    #[test]
+    fn a_tls_change_waits_for_its_policy() -> TestResult<()> {
+        let with_crl = TLS.replace("[tls]", "[tls]\ncrl = \"crl.pem\"");
+        let in_force = file_of(&format!("{DATABASES}max_versions = 10\n{with_crl}{POLICY}"))?;
+        let broken_policy = "[[policy]]\nidentity = \"ops/alice\"\nactions = [\"fly\"]\n";
+        let crl_dropped = file_of(&format!(
+            "{DATABASES}max_versions = 4\n{TLS}{broken_policy}"
+        ))?;
+        let reload = Settings::reload_from(crl_dropped, &in_force).unwrap();
+        assert!(reload.kept("policy").is_some(), "{:?}", reload.kept);
+        assert!(
+            reload.kept("tls").unwrap().contains("[[policy]]"),
+            "{:?}",
+            reload.kept
+        );
+        assert_eq!(
+            reload.settings.tls.as_ref().unwrap().crl,
+            Some(PathBuf::from("crl.pem")),
+            "the CRL stays"
+        );
+        assert_eq!(reload.settings.max_versions, 4, "the rest goes in");
+        // The policy taken out of the file (misspelled, here) holds it too.
+        let misspelled = file_of(&format!(
+            "{DATABASES}max_versions = 4\n{TLS}[[polciy]]\nidentity = \"ops/alice\"\nactions = [\"status\"]\n"
+        ))?;
+        let reload = Settings::reload_from(misspelled, &in_force).unwrap();
+        assert!(reload.kept("tls").is_some(), "{:?}", reload.kept);
+        assert_eq!(
+            reload.settings.tls.as_ref().unwrap().crl,
+            Some(PathBuf::from("crl.pem"))
+        );
+        // The policy loading, the CRL goes with it, a mistake elsewhere
+        // notwithstanding.
+        let narrower = "[[policy]]\nidentity = \"ops/alice\"\nactions = [\"status\"]\n";
+        let both = file_of(&format!("{DATABASES}max_versions = \"x\"\n{TLS}{narrower}"))?;
+        let reload = Settings::reload_from(both, &in_force).unwrap();
+        assert!(reload.kept("tls").is_none() && reload.kept("policy").is_none());
+        assert_eq!(reload.settings.tls.as_ref().unwrap().crl, None);
+        assert_eq!(reload.settings.policy[0].actions, [Action::Status]);
+        assert!(reload.kept("max_versions").is_some());
+        Ok(())
+    }
+
+    /// What the server didn't put in force goes back into the settings in
+    /// force (`keep`: set or taken out as it was, any case), so a later
+    /// reload falling back to them holds it back again: a CRL's removal the
+    /// server refused never comes in with the next edit.
+    #[test]
+    fn keep_puts_back_what_the_server_refused() -> TestResult<()> {
+        let with_crl = TLS.replace("[tls]", "[tls]\ncrl = \"crl.pem\"");
+        let before = file_of(&format!("{DATABASES}max_versions = 10\n{with_crl}{POLICY}"))?;
+        let wider = "[[policy]]\nidentity = \"ops/bob\"\nactions = [\"status\"]\n";
+        let loaded = file_of(&format!(
+            "{DATABASES}max_versions = 10\n{TLS}{wider}[quota]\nmax_paths_per_namespace = 5\n"
+        ))?;
+        let mut running = loaded.clone();
+        running.keep("policy", &before);
+        running.keep("TLS", &before);
+        running.keep("quota", &before);
+        assert_eq!(running.0.get("policy"), before.0.get("policy"));
+        assert_eq!(running.0.get("tls"), before.0.get("tls"));
+        assert!(!running.0.contains_key("quota"), "taken out, as it was");
+        let broken_policy = "[[policy]]\nidentity = \"ops/bob\"\nactions = [\"fly\"]\n";
+        let edited = file_of(&format!(
+            "{DATABASES}max_versions = 4\n{TLS}{broken_policy}"
+        ))?;
+        let reload = Settings::reload_from(edited, &running).unwrap();
+        assert!(reload.kept("tls").is_some(), "{:?}", reload.kept);
+        assert_eq!(
+            reload.settings.tls.as_ref().unwrap().crl,
+            Some(PathBuf::from("crl.pem")),
+            "the CRL stays"
+        );
+        Ok(())
+    }
+
+    /// Settings in force that don't load whole (a refused mode change put
+    /// back beside the rest) move toward them setting by setting, as far
+    /// as they load: a quota that went in is in them, never the older one.
+    #[test]
+    fn the_settings_in_force_move_toward_what_went_in_as_far_as_they_load() -> TestResult<()> {
+        let before = file_of(&format!(
+            "{DATABASES}{TLS}{POLICY}[quota]\nmax_paths_per_namespace = 100\n"
+        ))?;
+        let mut running = file_of(&format!(
+            "{DATABASES}[quota]\nmax_paths_per_namespace = 5\n"
+        ))?;
+        running.keep("tls", &before);
+        running.keep("policy", &before);
+        assert!(!running.loads(), "[tls] without its audit settings");
+        let moved = before.toward(&running);
+        assert!(moved.loads());
+        let quota = moved.0.get("quota").unwrap().clone().into_table()?;
+        assert_eq!(quota["max_paths_per_namespace"].clone().into_int()?, 5);
+        assert_eq!(moved.0.get("tls"), before.0.get("tls"));
+        Ok(())
+    }
+
+    /// Settings checked against each other go in whatever their order: a
+    /// rotation class's age refused next to the old (longer) warning is
+    /// tried again once the new warning is in.
+    #[test]
+    fn settings_checked_together_go_in_whatever_their_order() -> TestResult<()> {
+        let in_force = file_of(&format!(
+            "{DATABASES}max_versions = 10\nrotation_warn_days = 10\n{TLS}[rotation_class]\npci = 30\n{POLICY}"
+        ))?;
+        let tighter = file_of(&format!(
+            "{DATABASES}max_versions = \"x\"\nrotation_warn_days = 5\n{TLS}[rotation_class]\npci = 7\n{POLICY}"
+        ))?;
+        let reload = Settings::reload_from(tighter, &in_force).unwrap();
+        assert_eq!(reload.settings.rotation_warn_days, 5);
+        assert_eq!(reload.settings.rotation_class.get("pci"), Some(&7));
+        assert_eq!(
+            reload
+                .kept
+                .iter()
+                .map(|(k, _)| k.as_str())
+                .collect::<Vec<_>>(),
+            ["max_versions"]
+        );
+        Ok(())
     }
 
     #[test]
@@ -3469,6 +4068,25 @@ mod tests {
         ])
         .unwrap_err();
         assert!(error.contains("must be at most 300"), "{error}");
+    }
+
+    /// A misspelled top-level variable is no setting (the CLI's share the
+    /// prefix); one naming a key inside a table is that table's unknown
+    /// key, refused as in the file.
+    #[test]
+    fn a_misspelled_key_inside_a_table_is_refused_from_the_environment_too() {
+        let databases = [
+            ("FERRITOR_KEYS_DATABASE_URL", "postgres://k"),
+            ("FERRITOR_DATA_DATABASE_URL", "postgres://d"),
+        ];
+        let with = |var: (&'static str, &'static str)| {
+            let mut vars = databases.to_vec();
+            vars.push(var);
+            from_env(&vars)
+        };
+        with(("FERRITOR_MAX_VERSION", "3")).unwrap();
+        let error = with(("FERRITOR_RATE_LIMIT__SPEED", "1")).unwrap_err();
+        assert!(error.contains("speed"), "{error}");
     }
 
     /// `[seal]`: the shares by default; AWS KMS with the region from the key's

@@ -485,6 +485,17 @@ None of these is fixed yet.
    default). The agent sets each file's access list itself, but not its
    own key file's: whatever created that decides
    ([agent on Windows Server](/guides/agent-windows)).
+5. **A request across a reload.** A request checks its certificate
+   against the CRLs when it arrives, and is decided by the `[[policy]]` it
+   first reads, a moment later. A reload changing both can land between
+   the two, so that one request is checked against the old CRLs and decided
+   by the new rules (or the reverse): a combination neither the old
+   settings nor the new allow, for calls already arriving while it lands.
+   The reload's order keeps a request arriving after it from seeing a
+   combination (its CRLs and grants in the order that never lets in more
+   than either pair: [reloading](/reference/configuration#reloading-without-a-restart)).
+   Closing it would take the CRLs and the rules in one snapshot, pinned by
+   the request.
 
 ## Checklist
 
