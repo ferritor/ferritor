@@ -15,17 +15,17 @@ use std::path::PathBuf;
 use anyhow::Context;
 use ferritor_core::audit_chain::{self, ChainState, Verdict};
 use ferritor_core::proto::v1 as pb;
+use jiff::Timestamp;
+use jiff::tz::Offset;
 use serde_json::{Value, json};
-use time::OffsetDateTime;
-use time::format_description::well_known::Rfc3339;
 
 use crate::cli::ReportFormat;
 use crate::run::{SecretsClient, SystemClient, answer, utc};
 
 /// What `ferritor report` was asked for.
 pub struct Request<'a> {
-    pub since: OffsetDateTime,
-    pub until: Option<OffsetDateTime>,
+    pub since: Given,
+    pub until: Option<Given>,
     pub audit_logs: &'a [PathBuf],
     pub public_keys: &'a [PathBuf],
     pub format: ReportFormat,
@@ -116,7 +116,7 @@ fn new_version(entry: &Value) -> Option<(&str, u64)> {
 /// One entry the report lists, and where in which chain: an entry is its
 /// chain and sequence number, however many files hold a copy.
 struct Event {
-    time: OffsetDateTime,
+    time: Timestamp,
     log: String,
     chain: String,
     seq: u64,
@@ -175,12 +175,66 @@ struct Log {
     entries: u64,
     /// Events left out: no signature covers them.
     left_out: u64,
-    first: Option<OffsetDateTime>,
-    last: Option<OffsetDateTime>,
+    first: Option<Timestamp>,
+    last: Option<Timestamp>,
 }
 
-fn rfc3339(at: OffsetDateTime) -> String {
-    at.format(&Rfc3339).unwrap_or_else(|_| at.to_string())
+fn rfc3339(at: Timestamp) -> String {
+    at.to_string()
+}
+
+/// A time given on the command line: compared as the instant it names,
+/// shown back with the offset it was written with.
+#[derive(Clone, Copy, Debug)]
+pub struct Given {
+    at: Timestamp,
+    offset: Offset,
+}
+
+impl Given {
+    /// `2026-10-01` (midnight UTC) or an RFC 3339 time.
+    pub fn parse(text: &str) -> Option<Self> {
+        if let Ok(at) = text.parse::<Timestamp>() {
+            let offset = jiff::fmt::temporal::Pieces::parse(text)
+                .ok()
+                .and_then(|pieces| pieces.offset())
+                .map_or(Offset::UTC, |offset| match offset {
+                    jiff::fmt::temporal::PiecesOffset::Numeric(numeric) => numeric.offset(),
+                    _ => Offset::UTC,
+                });
+            return Some(Self { at, offset });
+        }
+        // Exactly `YYYY-MM-DD`: jiff's own date parsing would take a date
+        // and time and drop the time, and `%Y` fewer than four digits.
+        let shaped = text.len() == 10
+            && text.bytes().enumerate().all(|(i, b)| match i {
+                4 | 7 => b == b'-',
+                _ => b.is_ascii_digit(),
+            });
+        let day = jiff::civil::Date::strptime("%Y-%m-%d", text)
+            .ok()
+            .filter(|_| shaped)?;
+        let at = Offset::UTC
+            .to_timestamp(day.to_datetime(jiff::civil::Time::midnight()))
+            .ok()?;
+        Some(Self::utc(at))
+    }
+
+    fn utc(at: Timestamp) -> Self {
+        Self {
+            at,
+            offset: Offset::UTC,
+        }
+    }
+
+    /// As written: UTC as `Z`, any other offset as itself.
+    fn shown(self) -> String {
+        if self.offset == Offset::UTC {
+            rfc3339(self.at)
+        } else {
+            self.at.display_with_offset(self.offset).to_string()
+        }
+    }
 }
 
 fn verdict_name(verdict: Verdict) -> &'static str {
@@ -299,7 +353,7 @@ fn read_log(
         }
         let Some(time) = entry["time"]
             .as_str()
-            .and_then(|t| OffsetDateTime::parse(t, &Rfc3339).ok())
+            .and_then(|t| t.parse::<Timestamp>().ok())
         else {
             continue;
         };
@@ -483,7 +537,7 @@ async fn now(system: &mut SystemClient, secrets: &mut SecretsClient) -> Now {
 /// (the server doesn't give its own). Separate listings of the overdue
 /// ones would be separate observations, which writes in between can split.
 async fn flagged_and_overdue(secrets: &mut SecretsClient) -> anyhow::Result<FlaggedAndOverdue> {
-    let at = OffsetDateTime::now_utc().unix_timestamp();
+    let at = Timestamp::now().as_second();
     let flagged = secrets_listed(secrets).await?;
     let overdue = overdue_at(&flagged, at).ok_or_else(older_server)?;
     Ok((flagged, overdue))
@@ -535,10 +589,11 @@ pub async fn report(
     }
     let first = logs.iter().filter_map(|l| l.first).min();
     let last = logs.iter().filter_map(|l| l.last).max();
-    let since = request.since;
-    let until = match (request.until, last) {
+    let shown_since = request.since;
+    let since = shown_since.at;
+    let shown_until = match (request.until, last) {
         (Some(until), _) => {
-            anyhow::ensure!(until > since, "--until must be after --since");
+            anyhow::ensure!(until.at > since, "--until must be after --since");
             until
         }
         (None, Some(last)) => {
@@ -547,12 +602,13 @@ pub async fn report(
                 "the audit logs end at {}, before --since: give the logs of the period",
                 rfc3339(last)
             );
-            last
+            Given::utc(last)
         }
         (None, None) => anyhow::bail!(
             "the audit logs hold no entries, so they give the period no end: pass --until"
         ),
     };
+    let until = shown_until.at;
     let now = match clients {
         Ok((mut system, mut secrets)) => now(&mut system, &mut secrets).await,
         Err(e) => Now::unknown(format!("the server: {e:#}")),
@@ -596,7 +652,7 @@ pub async fn report(
     // (it's their last entry).
     let inferred = request.until.is_none();
     let in_period =
-        |time: OffsetDateTime| time >= since && (time < until || (inferred && time == until));
+        |time: Timestamp| time >= since && (time < until || (inferred && time == until));
     events.retain(|e| in_period(e.time));
     let events = in_order(events);
     let flagged: std::collections::BTreeSet<&str> =
@@ -615,7 +671,7 @@ pub async fn report(
         })
         .collect();
 
-    let generated = OffsetDateTime::now_utc();
+    let generated = Timestamp::now();
     match request.format {
         ReportFormat::Json => {
             let sections: serde_json::Map<String, Value> = Section::ALL
@@ -630,7 +686,7 @@ pub async fn report(
                 })
                 .collect();
             let report = json!({
-                "period": {"since": rfc3339(since), "until": rfc3339(until)},
+                "period": {"since": shown_since.shown(), "until": shown_until.shown()},
                 "generated_at": rfc3339(generated),
                 "complete": gaps.is_empty(),
                 "gaps": gaps,
@@ -660,8 +716,8 @@ pub async fn report(
             write_text(
                 out,
                 &TextReport {
-                    since,
-                    until,
+                    since: shown_since,
+                    until: shown_until,
                     generated,
                     gaps: &gaps,
                     logs: &logs,
@@ -700,9 +756,9 @@ fn ages_json(now: &Now) -> Value {
 }
 
 struct TextReport<'a> {
-    since: OffsetDateTime,
-    until: OffsetDateTime,
-    generated: OffsetDateTime,
+    since: Given,
+    until: Given,
+    generated: Timestamp,
     gaps: &'a [String],
     logs: &'a [Log],
     events: &'a [Event],
@@ -714,8 +770,8 @@ fn write_text(out: &mut impl Write, r: &TextReport<'_>) -> io::Result<()> {
     writeln!(
         out,
         "Compliance report, {} to {} (generated {})",
-        rfc3339(r.since),
-        rfc3339(r.until),
+        r.since.shown(),
+        r.until.shown(),
         rfc3339(r.generated)
     )?;
     if !r.gaps.is_empty() {
@@ -891,7 +947,7 @@ mod tests {
 
     fn at(chain: &str, seq: u64, unix: i64) -> Event {
         Event {
-            time: OffsetDateTime::from_unix_timestamp(unix).unwrap_or(OffsetDateTime::UNIX_EPOCH),
+            time: Timestamp::from_second(unix).unwrap_or(Timestamp::UNIX_EPOCH),
             log: "audit.log".to_owned(),
             chain: chain.to_owned(),
             seq,

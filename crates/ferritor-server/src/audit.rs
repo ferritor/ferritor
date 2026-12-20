@@ -114,9 +114,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, RwLock};
 use std::time::{Duration, Instant};
 
+use jiff::Timestamp;
 use serde::Serialize;
-use time::OffsetDateTime;
-use time::format_description::well_known::Rfc3339;
 use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{Semaphore, mpsc, oneshot};
 
@@ -1897,7 +1896,7 @@ pub struct Exchanged<'a> {
     /// The claims the mapping read (what made the identity; never secret).
     pub claims: &'a BTreeMap<String, String>,
     pub serial: &'a str,
-    pub not_after: time::OffsetDateTime,
+    pub not_after: jiff::Timestamp,
 }
 
 #[derive(Serialize)]
@@ -2433,20 +2432,15 @@ impl<W: Sink> Writer<W> {
     }
 }
 
-/// Now, RFC 3339 (UTC).
+/// Now, RFC 3339 (UTC): whole seconds, or as many fractional digits as
+/// it takes, up to nanoseconds.
 fn now() -> String {
-    // Formatting a current UTC time can't fail in practice; an entry with
-    // an empty time beats losing it.
-    OffsetDateTime::now_utc()
-        .format(&Rfc3339)
-        .unwrap_or_default()
+    Timestamp::now().to_string()
 }
 
 /// One JSON line, newline included.
 fn line(event: Event<'_>) -> Result<Vec<u8>, AuditError> {
-    let time = OffsetDateTime::now_utc()
-        .format(&Rfc3339)
-        .map_err(|e| AuditError::Encode(Box::new(e)))?;
+    let time = now();
     let mut line =
         serde_json::to_vec(&Line { time, event }).map_err(|e| AuditError::Encode(Box::new(e)))?;
     line.push(b'\n');
@@ -2528,7 +2522,7 @@ mod tests {
             .map(|line| {
                 let mut entry: serde_json::Value = serde_json::from_str(line).unwrap();
                 let time = entry["time"].as_str().unwrap().to_owned();
-                OffsetDateTime::parse(&time, &Rfc3339).unwrap();
+                time.parse::<Timestamp>().unwrap();
                 entry.as_object_mut().unwrap().remove("time");
                 entry
             })
@@ -4055,7 +4049,7 @@ mod tests {
 
         let ca = ferritor_testkit::pki::Ca::named("clients").unwrap();
         let alice = ca.client("ops/alice").unwrap();
-        let next_update = time::OffsetDateTime::now_utc() + time::Duration::days(1);
+        let next_update = jiff::Timestamp::now() + jiff::SignedDuration::from_hours(24);
         let pem = ca.crl(&[&alice], next_update).unwrap();
         let crls = crate::crl::Crls::parse(
             pem.as_bytes(),

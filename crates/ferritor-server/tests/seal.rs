@@ -1370,10 +1370,15 @@ fn issue(seal: &Seal) -> TestResult<Vec<u8>> {
         .serialize_request(&key)?
         .der()
         .to_vec();
-    let now = time::OffsetDateTime::now_utc();
+    let now = jiff::Timestamp::now();
     let identity = SecretPath::parse("k8s/billing/api")?;
     Ok(ca
-        .issue(&csr, &identity, now, now + time::Duration::hours(1))?
+        .issue(
+            &csr,
+            &identity,
+            now,
+            now + jiff::SignedDuration::from_hours(1),
+        )?
         .certificate)
 }
 

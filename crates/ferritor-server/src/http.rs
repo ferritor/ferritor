@@ -78,9 +78,8 @@ use ferritor_core::labels::{self, Labels};
 use ferritor_core::messages::reason;
 use ferritor_core::path::SecretPath;
 use ferritor_datastore::SecretMetadata;
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
-use time::format_description::well_known::Rfc3339;
-use time::{OffsetDateTime, UtcOffset};
 use tonic::service::Routes;
 use tonic::transport::server::{TcpConnectInfo, TlsConnectInfo};
 use tonic::{Code, Status};
@@ -611,15 +610,23 @@ fn metadata(m: SecretMetadata) -> Result<Metadata, ApiError> {
 }
 
 /// A stored time as RFC 3339, UTC, to the second (like gRPC's unix
-/// seconds). Fails only for a year RFC 3339 can't write (past 9999).
-fn rfc3339(at: OffsetDateTime, path: &SecretPath) -> Result<String, ApiError> {
-    at.checked_to_offset(UtcOffset::UTC)
-        .and_then(|t| t.replace_nanosecond(0).ok())
-        .and_then(|t| t.format(&Rfc3339).ok())
-        .ok_or_else(|| {
-            tracing::error!(%path, "a timestamp could not be formatted");
-            ApiError::from(Status::internal("internal error"))
-        })
+/// seconds, rounded down). `None` for a year RFC 3339 can't write (before
+/// year 0, which jiff would write with a sign).
+fn utc_seconds(at: Timestamp) -> Option<String> {
+    const YEAR_0: i64 = -62_167_219_200;
+    let second = at.as_second() - i64::from(at.subsec_nanosecond() < 0);
+    (second >= YEAR_0)
+        .then(|| Timestamp::from_second(second).ok())
+        .flatten()
+        .map(|at| at.to_string())
+}
+
+/// [`utc_seconds`], or an internal error.
+fn rfc3339(at: Timestamp, path: &SecretPath) -> Result<String, ApiError> {
+    utc_seconds(at).ok_or_else(|| {
+        tracing::error!(%path, "a timestamp could not be formatted");
+        ApiError::from(Status::internal("internal error"))
+    })
 }
 
 /// Read a secret (`read`).
@@ -1200,14 +1207,9 @@ struct PolicyBody {
     updated_at: Option<String>,
 }
 
-fn policy_time(at: Option<OffsetDateTime>) -> Result<Option<String>, ApiError> {
-    at.map(|at| {
-        at.checked_to_offset(UtcOffset::UTC)
-            .and_then(|t| t.replace_nanosecond(0).ok())
-            .and_then(|t| t.format(&Rfc3339).ok())
-            .ok_or_else(|| ApiError::from(Status::internal("internal error")))
-    })
-    .transpose()
+fn policy_time(at: Option<Timestamp>) -> Result<Option<String>, ApiError> {
+    at.map(|at| utc_seconds(at).ok_or_else(|| ApiError::from(Status::internal("internal error"))))
+        .transpose()
 }
 
 fn policy_body(entry: policies::Entry) -> Result<PolicyBody, ApiError> {

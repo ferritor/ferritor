@@ -16,8 +16,8 @@ use std::time::Duration;
 use ferritor_core::crypto::{CryptoError, IssuingRecord, ShareParams};
 use ferritor_core::labels::{Labels, MAX_LABELS};
 use ferritor_core::path::{Namespace, NamespaceError};
+use jiff::Timestamp;
 use sqlx::types::Json;
-use sqlx::types::time::OffsetDateTime;
 use sqlx::{PgConnection, PgPool, Postgres, Transaction};
 
 mod policies;
@@ -228,10 +228,10 @@ pub enum NamespaceState {
 pub struct StoredNamespace {
     pub name: Namespace,
     pub state: NamespaceState,
-    pub created_at: OffsetDateTime,
-    pub deleted_at: Option<OffsetDateTime>,
+    pub created_at: Timestamp,
+    pub deleted_at: Option<Timestamp>,
     pub labels: Labels,
-    pub labels_updated_at: Option<OffsetDateTime>,
+    pub labels_updated_at: Option<Timestamp>,
 }
 
 /// An issuing key's state (see the migration).
@@ -274,8 +274,8 @@ pub struct StoredIssuingKey {
     /// The private key wrapped by the root key, bound to the version: the
     /// active key's only.
     pub wrapped_key: Option<Vec<u8>>,
-    pub created_at: OffsetDateTime,
-    pub retired_at: Option<OffsetDateTime>,
+    pub created_at: Timestamp,
+    pub retired_at: Option<Timestamp>,
 }
 
 /// Every issuing key, with the set's revision and tag (`issuing_set`).
@@ -312,7 +312,7 @@ impl StoredIssuingKey {
         IssuingRecord {
             version: self.version,
             state: self.state.as_str(),
-            retired_at: self.retired_at.map(OffsetDateTime::unix_timestamp),
+            retired_at: self.retired_at.map(Timestamp::as_second),
             certificate: &self.certificate,
         }
     }
@@ -369,7 +369,7 @@ pub struct IssuingRotation<'a> {
     /// Revoke the old key and every retired one.
     pub revoke: bool,
     /// When (whole seconds: the tag covers seconds).
-    pub at: OffsetDateTime,
+    pub at: Timestamp,
     /// The lowest revision the stored set may have (the caller's floor and
     /// the highest it saw): one below is a rollback.
     pub known_revision: u64,
@@ -548,8 +548,8 @@ async fn issuing_set_in(conn: &mut PgConnection) -> Result<IssuingSet> {
             certificate: row.certificate,
             state: IssuingKeyState::parse(&row.state)?,
             wrapped_key: row.wrapped_key,
-            created_at: row.created_at,
-            retired_at: row.retired_at,
+            created_at: row.created_at.to_jiff(),
+            retired_at: row.retired_at.map(|t| t.to_jiff()),
         })
     })
     .collect::<Result<Vec<_>>>()?;
@@ -669,10 +669,10 @@ async fn namespaces_in(conn: &mut PgConnection) -> Result<Vec<StoredNamespace>> 
         Ok(StoredNamespace {
             name: namespace_from_db(row.name)?,
             state: namespace_state(&row.state)?,
-            created_at: row.created_at,
-            deleted_at: row.deleted_at,
+            created_at: row.created_at.to_jiff(),
+            deleted_at: row.deleted_at.map(|t| t.to_jiff()),
             labels: row.labels.0,
-            labels_updated_at: row.labels_updated_at,
+            labels_updated_at: row.labels_updated_at.map(|t| t.to_jiff()),
         })
     })
     .collect()
@@ -691,7 +691,7 @@ async fn bounded<T>(timeout: Duration, op: impl Future<Output = Result<T>>) -> R
 pub struct RotationAges {
     /// By namespace name.
     pub keks: Vec<ActiveKek>,
-    pub root_key: Option<OffsetDateTime>,
+    pub root_key: Option<Timestamp>,
 }
 
 /// A live namespace's active KEK, and when it was created.
@@ -699,7 +699,7 @@ pub struct RotationAges {
 pub struct ActiveKek {
     pub namespace: String,
     pub version: u32,
-    pub created_at: OffsetDateTime,
+    pub created_at: Timestamp,
 }
 
 impl Keystore {
@@ -790,7 +790,7 @@ impl Keystore {
                 Ok(ActiveKek {
                     namespace: row.namespace,
                     version: u32_from_db("version", row.version)?,
-                    created_at: row.created_at,
+                    created_at: row.created_at.to_jiff(),
                 })
             })
             .collect::<Result<Vec<_>>>()?;
@@ -799,7 +799,10 @@ impl Keystore {
             )
             .fetch_optional(&mut *conn)
             .await?;
-            Ok(RotationAges { keks, root_key })
+            Ok(RotationAges {
+                keks,
+                root_key: root_key.map(|t| t.to_jiff()),
+            })
         })
         .await
     }
@@ -1516,7 +1519,7 @@ impl Keystore {
                      WHERE version = $1",
                     to_db("version", key.version)?,
                     state.as_str(),
-                    retired_at,
+                    jiff_sqlx::Timestamp::from(retired_at),
                 )
                 .execute(&mut *tx)
                 .await?;

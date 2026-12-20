@@ -39,7 +39,7 @@ use std::sync::Arc;
 use std::task::Poll;
 use std::time::{Duration, Instant};
 
-use time::OffsetDateTime;
+use jiff::Timestamp;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpStream;
 use tokio::runtime::Runtime;
@@ -229,7 +229,7 @@ impl Syslog {
                 message
             }
             Transport::Remote(_) => {
-                let time = timestamp(OffsetDateTime::now_utc());
+                let time = timestamp(Timestamp::now());
                 let mut message = format!(
                     "<{}>1 {time} {} {APP_NAME} {} {MSG_ID} - ",
                     self.priority, self.hostname, self.pid
@@ -481,16 +481,17 @@ fn remaining(deadline: Instant) -> io::Result<Duration> {
 
 /// RFC 5424's TIMESTAMP: RFC 3339 in UTC with at most six fractional
 /// digits (microseconds), which the RFC allows no more of.
-fn timestamp(time: OffsetDateTime) -> String {
+fn timestamp(time: Timestamp) -> String {
+    let utc = jiff::tz::Offset::UTC.to_datetime(time);
     format!(
         "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{:06}Z",
-        time.year(),
-        u8::from(time.month()),
-        time.day(),
-        time.hour(),
-        time.minute(),
-        time.second(),
-        time.microsecond()
+        utc.year(),
+        utc.month(),
+        utc.day(),
+        utc.hour(),
+        utc.minute(),
+        utc.second(),
+        utc.subsec_nanosecond() / 1000
     )
 }
 
@@ -554,7 +555,7 @@ mod tests {
     /// RFC 5424 allows six fractional digits at most.
     #[test]
     fn a_timestamp_has_microseconds() {
-        let time = OffsetDateTime::from_unix_timestamp_nanos(1_765_000_000_123_456_789).unwrap();
+        let time = Timestamp::from_nanosecond(1_765_000_000_123_456_789).unwrap();
         assert_eq!(timestamp(time), "2025-12-06T05:46:40.123456Z");
     }
 

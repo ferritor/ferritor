@@ -21,7 +21,8 @@ use std::time::Duration;
 
 use ferritor_core::labels::{Labels, MAX_LABELS};
 use ferritor_core::path::{Namespace, PathError, SecretPath};
-use sqlx::types::time::OffsetDateTime;
+use jiff::Timestamp;
+use jiff_sqlx::Timestamp as DbTimestamp;
 use sqlx::types::{Json, Uuid};
 use sqlx::{PgPool, Postgres, Transaction};
 
@@ -118,7 +119,7 @@ type Result<T, E = DatastoreError> = std::result::Result<T, E>;
 pub struct SecretMetadata {
     pub path: SecretPath,
     pub version: u32,
-    pub created_at: OffsetDateTime,
+    pub created_at: Timestamp,
 }
 
 /// A listed secret ([`Datastore::list`]): its latest version, and its
@@ -135,7 +136,7 @@ pub struct Listed {
 pub struct VersionInfo {
     pub metadata: SecretMetadata,
     /// When it was deleted (by a delete or a trim); `None` while live.
-    pub deleted_at: Option<OffsetDateTime>,
+    pub deleted_at: Option<Timestamp>,
 }
 
 /// What's known about a path as a whole ([`Datastore::path_metadata`]),
@@ -144,22 +145,22 @@ pub struct VersionInfo {
 pub struct PathMetadata {
     pub path: SecretPath,
     /// When it was first written.
-    pub created_at: OffsetDateTime,
+    pub created_at: Timestamp,
     /// When it was last written by a put (a new version).
-    pub updated_at: OffsetDateTime,
+    pub updated_at: Timestamp,
     /// The latest live version; `None` if every version is deleted.
     pub current_version: Option<u32>,
     /// When the latest live version was created: a rotation's age, never
     /// `updated_at` (a restore makes an older value live without a put).
     /// `None` with no live version.
-    pub current_created_at: Option<OffsetDateTime>,
+    pub current_created_at: Option<Timestamp>,
     /// The oldest version still stored (live or deleted, not purged).
     pub oldest_version: Option<u32>,
     /// How many versions are stored, live and deleted.
     pub versions: u64,
     pub labels: Labels,
     /// When the labels last changed; `None` without labels.
-    pub labels_updated_at: Option<OffsetDateTime>,
+    pub labels_updated_at: Option<Timestamp>,
 }
 
 /// One stored version: its metadata plus the encrypted material.
@@ -393,7 +394,7 @@ impl PendingPut {
                 metadata: SecretMetadata {
                     path: self.path,
                     version: self.version,
-                    created_at: row.created_at,
+                    created_at: row.created_at.to_jiff(),
                 },
             })
         })
@@ -645,7 +646,7 @@ fn u32_from_db(field: &'static str, value: i32) -> Result<u32> {
     })
 }
 
-fn metadata(path: String, version: i32, created_at: OffsetDateTime) -> Result<SecretMetadata> {
+fn metadata(path: String, version: i32, created_at: Timestamp) -> Result<SecretMetadata> {
     Ok(SecretMetadata {
         path: SecretPath::parse(&path).map_err(DatastoreError::InvalidStoredPath)?,
         version: u32_from_db("version", version)?,
@@ -854,7 +855,7 @@ impl Datastore {
                     metadata: SecretMetadata {
                         path: path.clone(),
                         version: u32_from_db("version", r.version)?,
-                        created_at: r.created_at,
+                        created_at: r.created_at.to_jiff(),
                     },
                     ciphertext: r.ciphertext,
                     wrapped_dek: r.wrapped_dek,
@@ -899,9 +900,9 @@ impl Datastore {
                     metadata: SecretMetadata {
                         path: path.clone(),
                         version: u32_from_db("version", r.version)?,
-                        created_at: r.created_at,
+                        created_at: r.created_at.to_jiff(),
                     },
-                    deleted_at: r.deleted_at,
+                    deleted_at: r.deleted_at.map(|t| t.to_jiff()),
                 })
             })
             .collect()
@@ -1106,7 +1107,7 @@ impl Datastore {
             let mut tx = self.lock_path(path).await?;
             // Two queries, not an optional condition (see `list`).
             let mut live = None;
-            let row: Option<(i32, OffsetDateTime)> = match version.map(stored_version) {
+            let row: Option<(i32, Timestamp)> = match version.map(stored_version) {
                 // Above what the column holds: never stored.
                 Some(None) => None,
                 Some(Some(version)) => sqlx::query!(
@@ -1119,7 +1120,7 @@ impl Datastore {
                 )
                 .fetch_optional(&mut *tx)
                 .await?
-                .map(|r| (r.version, r.created_at)),
+                .map(|r| (r.version, r.created_at.to_jiff())),
                 None => {
                     // Read under the lock, so no put or delete can change it
                     // before the update.
@@ -1149,7 +1150,7 @@ impl Datastore {
                         )
                         .fetch_optional(&mut *tx)
                         .await?
-                        .map(|r| (r.version, r.created_at))
+                        .map(|r| (r.version, r.created_at.to_jiff()))
                     }
                 }
             };
@@ -1909,12 +1910,18 @@ impl Datastore {
     /// the version by one probe of the live versions' index each.
     pub async fn rotation_counts(
         &self,
-        known: &[(String, OffsetDateTime, OffsetDateTime)],
-        unknown: (OffsetDateTime, OffsetDateTime),
+        known: &[(String, Timestamp, Timestamp)],
+        unknown: (Timestamp, Timestamp),
     ) -> Result<Vec<RotationCount>> {
         let classes: Vec<String> = known.iter().map(|(c, _, _)| c.clone()).collect();
-        let overdue_at: Vec<OffsetDateTime> = known.iter().map(|(_, o, _)| *o).collect();
-        let due_soon_at: Vec<OffsetDateTime> = known.iter().map(|(_, _, d)| *d).collect();
+        let overdue_at: Vec<DbTimestamp> = known
+            .iter()
+            .map(|(_, o, _)| DbTimestamp::from(*o))
+            .collect();
+        let due_soon_at: Vec<DbTimestamp> = known
+            .iter()
+            .map(|(_, _, d)| DbTimestamp::from(*d))
+            .collect();
         bounded(self.timeout, async move {
             let rows = sqlx::query!(
                 r#"SELECT c.class AS "class?",
@@ -1938,8 +1945,8 @@ impl Datastore {
                 &classes,
                 &overdue_at,
                 &due_soon_at,
-                unknown.0,
-                unknown.1,
+                DbTimestamp::from(unknown.0),
+                DbTimestamp::from(unknown.1),
             )
             .fetch_all(&self.pool)
             .await?;
@@ -1988,13 +1995,13 @@ impl Datastore {
             };
             Ok(Some(PathMetadata {
                 path: path.clone(),
-                created_at: row.created_at,
-                updated_at: row.updated_at,
+                created_at: row.created_at.to_jiff(),
+                updated_at: row.updated_at.to_jiff(),
                 current_version: row
                     .current_version
                     .map(|v| u32_from_db("version", v))
                     .transpose()?,
-                current_created_at: row.current_created_at,
+                current_created_at: row.current_created_at.map(|t| t.to_jiff()),
                 oldest_version: row
                     .oldest_version
                     .map(|v| u32_from_db("version", v))
@@ -2004,7 +2011,7 @@ impl Datastore {
                     value: row.versions,
                 })?,
                 labels: row.labels.0,
-                labels_updated_at: row.labels_updated_at,
+                labels_updated_at: row.labels_updated_at.map(|t| t.to_jiff()),
             }))
         })
         .await
@@ -2050,7 +2057,7 @@ impl Datastore {
             // can't use `paths_live` and becomes a sequential scan. The label
             // filter is a condition on the same `paths` row, in queries of
             // their own, so a listing without one is exactly what it was.
-            let rows: Vec<(String, i32, OffsetDateTime, Option<String>)> = match (prefix, labels.is_empty()) {
+            let rows: Vec<(String, i32, Timestamp, Option<String>)> = match (prefix, labels.is_empty()) {
                 (Some(prefix), false) => {
                     let (lo, hi) = prefix.descendant_range();
                     sqlx::query!(
@@ -2076,7 +2083,7 @@ impl Datastore {
                     .fetch_all(&self.pool)
                     .await?
                     .into_iter()
-                    .map(|r| (r.path, r.version, r.created_at, r.rotation))
+                    .map(|r| (r.path, r.version, r.created_at.to_jiff(), r.rotation))
                     .collect()
                 }
                 (None, false) => sqlx::query!(
@@ -2099,7 +2106,7 @@ impl Datastore {
                 .fetch_all(&self.pool)
                 .await?
                 .into_iter()
-                .map(|r| (r.path, r.version, r.created_at, r.rotation))
+                .map(|r| (r.path, r.version, r.created_at.to_jiff(), r.rotation))
                 .collect(),
                 (Some(prefix), true) => {
                     // Relies on `paths.path` being COLLATE "C". Both lower
@@ -2126,7 +2133,7 @@ impl Datastore {
                     .fetch_all(&self.pool)
                     .await?
                     .into_iter()
-                    .map(|r| (r.path, r.version, r.created_at, r.rotation))
+                    .map(|r| (r.path, r.version, r.created_at.to_jiff(), r.rotation))
                     .collect()
                 }
                 (None, true) => sqlx::query!(
@@ -2148,7 +2155,7 @@ impl Datastore {
                 .fetch_all(&self.pool)
                 .await?
                 .into_iter()
-                .map(|r| (r.path, r.version, r.created_at, r.rotation))
+                .map(|r| (r.path, r.version, r.created_at.to_jiff(), r.rotation))
                 .collect(),
             };
             rows.into_iter()
@@ -2185,13 +2192,16 @@ impl Datastore {
             .iter()
             .map(|(c, _)| c.clone())
             .collect();
-        let cutoffs: Vec<OffsetDateTime> =
-            created_before.by_class.iter().map(|(_, t)| *t).collect();
-        let otherwise = created_before.otherwise;
+        let cutoffs: Vec<DbTimestamp> = created_before
+            .by_class
+            .iter()
+            .map(|(_, t)| DbTimestamp::from(*t))
+            .collect();
+        let otherwise = DbTimestamp::from(created_before.otherwise);
         bounded(self.timeout, async move {
             let after = after.map_or("", SecretPath::as_str);
             let limit = i64::from(limit);
-            let rows: Vec<(String, i32, OffsetDateTime, Option<String>)> = match (prefix, labels.is_empty()) {
+            let rows: Vec<(String, i32, Timestamp, Option<String>)> = match (prefix, labels.is_empty()) {
                 (Some(prefix), false) => {
                     let (lo, hi) = prefix.descendant_range();
                     sqlx::query!(
@@ -2223,7 +2233,7 @@ impl Datastore {
                     .fetch_all(&self.pool)
                     .await?
                     .into_iter()
-                    .map(|r| (r.path, r.version, r.created_at, r.rotation))
+                    .map(|r| (r.path, r.version, r.created_at.to_jiff(), r.rotation))
                     .collect()
                 }
                 (None, false) => sqlx::query!(
@@ -2253,7 +2263,7 @@ impl Datastore {
                 .fetch_all(&self.pool)
                 .await?
                 .into_iter()
-                .map(|r| (r.path, r.version, r.created_at, r.rotation))
+                .map(|r| (r.path, r.version, r.created_at.to_jiff(), r.rotation))
                 .collect(),
                 (Some(prefix), true) => {
                     let (lo, hi) = prefix.descendant_range();
@@ -2285,7 +2295,7 @@ impl Datastore {
                     .fetch_all(&self.pool)
                     .await?
                     .into_iter()
-                    .map(|r| (r.path, r.version, r.created_at, r.rotation))
+                    .map(|r| (r.path, r.version, r.created_at.to_jiff(), r.rotation))
                     .collect()
                 }
                 (None, true) => sqlx::query!(
@@ -2313,7 +2323,7 @@ impl Datastore {
                 .fetch_all(&self.pool)
                 .await?
                 .into_iter()
-                .map(|r| (r.path, r.version, r.created_at, r.rotation))
+                .map(|r| (r.path, r.version, r.created_at.to_jiff(), r.rotation))
                 .collect(),
             };
             rows.into_iter()
@@ -2345,8 +2355,8 @@ pub struct RotationCount {
 /// or `otherwise` (unflagged, or a class not in `by_class`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CreatedBefore {
-    pub by_class: Vec<(String, OffsetDateTime)>,
-    pub otherwise: OffsetDateTime,
+    pub by_class: Vec<(String, Timestamp)>,
+    pub otherwise: Timestamp,
 }
 
 /// A stored secret version, encrypted ([`Datastore::version_per_kek`]).

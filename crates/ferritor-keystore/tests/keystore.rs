@@ -12,7 +12,7 @@ use ferritor_keystore::{
     SealWrap,
 };
 use ferritor_testkit::{TestDatabase, TestResult};
-use sqlx::types::time::OffsetDateTime;
+use jiff::Timestamp;
 
 fn params(shares: u8, threshold: u8) -> TestResult<ShareParams> {
     Ok(ShareParams::new(shares, threshold)?)
@@ -1146,8 +1146,8 @@ impl IssuingTagger for Readable {
     }
 }
 
-fn now() -> TestResult<OffsetDateTime> {
-    Ok(OffsetDateTime::now_utc().replace_nanosecond(0)?)
+fn now() -> TestResult<Timestamp> {
+    Ok(Timestamp::from_second(Timestamp::now().as_second())?)
 }
 
 /// A rotation to `version`, from `loaded` (the active key as the caller

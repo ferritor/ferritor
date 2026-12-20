@@ -21,8 +21,8 @@ use ferritor_server::seal::Seal;
 use ferritor_server::tls;
 use ferritor_testkit::pki::{Ca, Pem, uri};
 use ferritor_testkit::{Captured, TestDatabase, TestResult};
+use jiff::Timestamp;
 use rcgen::ExtendedKeyUsagePurpose;
-use time::OffsetDateTime;
 use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
 use tonic::Code;
@@ -275,7 +275,7 @@ async fn an_expired_certificate_stops_working_on_an_open_connection() {
         .issue(
             vec![uri("ferritor://ops/alice").unwrap()],
             vec![ExtendedKeyUsagePurpose::ClientAuth],
-            Some(OffsetDateTime::now_utc() + time::Duration::seconds(2)),
+            Some(Timestamp::now() + jiff::SignedDuration::from_secs(2)),
         )
         .unwrap();
     let mut client = env.client(Some(&short_lived)).await.unwrap();
@@ -412,7 +412,7 @@ async fn an_expired_server_certificate_is_refused_at_reload_and_startup() {
         .issue(
             vec![rcgen::SanType::DnsName("localhost".try_into().unwrap())],
             vec![ExtendedKeyUsagePurpose::ServerAuth],
-            Some(OffsetDateTime::now_utc() - time::Duration::days(1)),
+            Some(Timestamp::now() - jiff::SignedDuration::from_hours(24)),
         )
         .unwrap();
 
@@ -441,8 +441,8 @@ async fn an_expired_server_certificate_is_refused_at_reload_and_startup() {
 }
 
 /// A day from now: when the test CRLs are due for renewal.
-fn tomorrow() -> OffsetDateTime {
-    OffsetDateTime::now_utc() + time::Duration::days(1)
+fn tomorrow() -> Timestamp {
+    Timestamp::now() + jiff::SignedDuration::from_hours(24)
 }
 
 /// Revoking needs no restart and no new connection: a reloaded CRL applies

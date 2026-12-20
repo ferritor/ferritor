@@ -46,7 +46,7 @@ serde_urlencoded.workspace = true
 sha2.workspace = true
 sqlx.workspace = true
 thiserror.workspace = true
-time = { workspace = true, features = ["formatting", "parsing"] }
+jiff.workspace = true
 tokio.workspace = true
 tokio-rustls.workspace = true
 tokio-stream.workspace = true

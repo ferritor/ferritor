@@ -1219,8 +1219,8 @@ impl Settings {
 
 /// An RFC 3339 cutoff, as unix seconds.
 fn cutoff(text: &str) -> Result<i64, String> {
-    time::OffsetDateTime::parse(text, &time::format_description::well_known::Rfc3339)
-        .map(time::OffsetDateTime::unix_timestamp)
+    text.parse::<jiff::Timestamp>()
+        .map(jiff::Timestamp::as_second)
         .map_err(|_| format!("not_before {text:?} isn't an RFC 3339 time (2026-10-24T12:00:00Z)"))
 }
 

@@ -20,7 +20,7 @@
 use std::collections::BTreeMap;
 use std::sync::{PoisonError, RwLock};
 
-use time::{Duration, OffsetDateTime};
+use jiff::{SignedDuration, Timestamp};
 
 /// The longest any maximum may be: ten years.
 pub const MAX_DAYS: u32 = 3650;
@@ -190,43 +190,37 @@ impl Policy {
 
     /// When a secret flagged `value` whose current version was made at
     /// `since` is due for rotation.
-    pub fn secret_due(&self, value: &str, since: OffsetDateTime) -> OffsetDateTime {
-        since.saturating_add(Duration::days(i64::from(self.secret_max_age_days(value))))
+    pub fn secret_due(&self, value: &str, since: Timestamp) -> Timestamp {
+        later(since, days(self.secret_max_age_days(value)))
     }
 
-    fn max_age(&self, kind: Kind) -> Duration {
-        let days = match kind {
+    fn max_age(&self, kind: Kind) -> SignedDuration {
+        days(match kind {
             Kind::Kek => self.kek_max_age_days,
             Kind::RootKey => self.root_key_max_age_days,
-        };
-        Duration::days(i64::from(days))
+        })
     }
 
     /// When something of `kind` made at `since` is due for rotation.
-    pub fn due(&self, kind: Kind, since: OffsetDateTime) -> OffsetDateTime {
-        since.saturating_add(self.max_age(kind))
+    pub fn due(&self, kind: Kind, since: Timestamp) -> Timestamp {
+        later(since, self.max_age(kind))
     }
 
     /// Where something of `kind` made at `since` stands at `now`: overdue
     /// once its due date has passed, due soon within the warning of it.
-    pub fn standing(&self, kind: Kind, since: OffsetDateTime, now: OffsetDateTime) -> Standing {
+    pub fn standing(&self, kind: Kind, since: Timestamp, now: Timestamp) -> Standing {
         self.standing_by(self.due(kind, since), now)
     }
 
     /// [`Policy::standing`] for a secret flagged `value`.
-    pub fn secret_standing(
-        &self,
-        value: &str,
-        since: OffsetDateTime,
-        now: OffsetDateTime,
-    ) -> Standing {
+    pub fn secret_standing(&self, value: &str, since: Timestamp, now: Timestamp) -> Standing {
         self.standing_by(self.secret_due(value, since), now)
     }
 
-    fn standing_by(&self, due: OffsetDateTime, now: OffsetDateTime) -> Standing {
+    fn standing_by(&self, due: Timestamp, now: Timestamp) -> Standing {
         if now >= due {
             Standing::Overdue
-        } else if now >= due.saturating_sub(Duration::days(i64::from(self.warn_days))) {
+        } else if now >= earlier(due, days(self.warn_days)) {
             Standing::DueSoon
         } else {
             Standing::Current
@@ -268,8 +262,8 @@ impl Tally {
     pub fn of(
         policy: &Policy,
         kind: Kind,
-        since: impl IntoIterator<Item = OffsetDateTime>,
-        now: OffsetDateTime,
+        since: impl IntoIterator<Item = Timestamp>,
+        now: Timestamp,
     ) -> Self {
         let mut tally = Self::default();
         for made in since {
@@ -340,19 +334,33 @@ impl RotationCounts {
 /// before the second due soon.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Cutoffs {
-    pub overdue_at: OffsetDateTime,
-    pub due_soon_at: OffsetDateTime,
+    pub overdue_at: Timestamp,
+    pub due_soon_at: Timestamp,
 }
 
 impl Cutoffs {
-    fn new(max_days: u32, warn_days: u32, now: OffsetDateTime) -> Self {
-        let max = Duration::days(i64::from(max_days));
-        let warn = Duration::days(i64::from(warn_days));
+    fn new(max_days: u32, warn_days: u32, now: Timestamp) -> Self {
+        let overdue_at = earlier(now, days(max_days));
         Self {
-            overdue_at: now.saturating_sub(max),
-            due_soon_at: now.saturating_sub(max).saturating_add(warn),
+            overdue_at,
+            due_soon_at: later(overdue_at, days(warn_days)),
         }
     }
+}
+
+/// `days` whole days (of 24 hours: a timestamp's, never a calendar's).
+pub(crate) fn days(days: u32) -> SignedDuration {
+    SignedDuration::from_hours(i64::from(days) * 24)
+}
+
+/// `at` plus `by`, at most the latest time there is.
+fn later(at: Timestamp, by: SignedDuration) -> Timestamp {
+    at.checked_add(by).unwrap_or(Timestamp::MAX)
+}
+
+/// `at` minus `by`, at least the earliest time there is.
+pub(crate) fn earlier(at: Timestamp, by: SignedDuration) -> Timestamp {
+    at.checked_sub(by).unwrap_or(Timestamp::MIN)
 }
 
 /// The secrets' cutoffs: per `ferritor.rotation` value the policy knows
@@ -363,7 +371,7 @@ pub struct SecretCutoffs {
     pub unknown: Cutoffs,
 }
 
-pub fn secret_cutoffs(policy: &Policy, now: OffsetDateTime) -> SecretCutoffs {
+pub fn secret_cutoffs(policy: &Policy, now: Timestamp) -> SecretCutoffs {
     let mut known = vec![(
         ferritor_core::labels::ROTATION_ON.to_owned(),
         Cutoffs::new(policy.secret_max_age_days, policy.warn_days, now),
@@ -418,8 +426,8 @@ mod tests {
     #[test]
     fn standing_follows_the_due_date() {
         let policy = DEFAULT;
-        let made = OffsetDateTime::UNIX_EPOCH;
-        let day = |n: i64| made + Duration::days(n);
+        let made = Timestamp::UNIX_EPOCH;
+        let day = |n: i64| made + SignedDuration::from_hours(n * 24);
         assert_eq!(policy.secret_due("true", made), day(90));
         assert_eq!(policy.due(Kind::Kek, made), day(365));
         let secret = |now| policy.secret_standing("true", made, now);
@@ -444,8 +452,8 @@ mod tests {
     #[test]
     fn tallies_and_cutoffs_agree_with_standing() {
         let policy = DEFAULT;
-        let now = OffsetDateTime::UNIX_EPOCH + Duration::days(1000);
-        let ago = |days: i64| now - Duration::days(days);
+        let now = Timestamp::UNIX_EPOCH + days(1000);
+        let ago = |days: i64| now - SignedDuration::from_hours(days * 24);
         let tally = Tally::of(
             &policy,
             Kind::Kek,
@@ -494,8 +502,8 @@ mod tests {
         let policy = DEFAULT
             .with_classes(classes(&[("pci", 30), ("archive", 400)]))
             .unwrap();
-        let made = OffsetDateTime::UNIX_EPOCH;
-        let day = |n: i64| made + Duration::days(n);
+        let made = Timestamp::UNIX_EPOCH;
+        let day = |n: i64| made + SignedDuration::from_hours(n * 24);
         assert_eq!(policy.secret_due("true", made), day(90));
         assert_eq!(policy.secret_due("pci", made), day(30));
         assert_eq!(policy.secret_due("archive", made), day(400));
@@ -520,12 +528,9 @@ mod tests {
         let cutoffs = secret_cutoffs(&policy, now);
         let names: Vec<&str> = cutoffs.known.iter().map(|(n, _)| n.as_str()).collect();
         assert_eq!(names, ["true", "archive", "pci"]);
-        assert_eq!(cutoffs.known[2].1.overdue_at, now - Duration::days(30));
-        assert_eq!(cutoffs.unknown.overdue_at, now - Duration::days(30));
-        assert_eq!(
-            cutoffs.unknown.due_soon_at,
-            now - Duration::days(30) + Duration::days(14)
-        );
+        assert_eq!(cutoffs.known[2].1.overdue_at, now - days(30));
+        assert_eq!(cutoffs.unknown.overdue_at, now - days(30));
+        assert_eq!(cutoffs.unknown.due_soon_at, now - days(30) + days(14));
         assert_eq!(class_name(Some("true")), DEFAULT_CLASS);
         assert_eq!(class_name(Some("pci")), "pci");
         assert_eq!(class_name(None), UNKNOWN_CLASS);

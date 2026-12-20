@@ -8,10 +8,9 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use ferritor_core::path::SecretPath;
+use jiff::Timestamp;
 use serde::Deserialize;
 use sha2::{Digest as _, Sha256};
-use time::OffsetDateTime;
-use time::format_description::well_known::Rfc3339;
 use zeroize::Zeroizing;
 
 use super::proto::MountRequest;
@@ -104,7 +103,7 @@ pub fn file_below(prefix: &SecretPath, path: &SecretPath) -> Option<String> {
 fn token(
     attributes: &BTreeMap<String, String>,
     audience: &str,
-) -> Result<(Zeroizing<String>, Option<OffsetDateTime>), String> {
+) -> Result<(Zeroizing<String>, Option<Timestamp>), String> {
     let Some(tokens) = attributes.get(TOKENS) else {
         return Err(format!(
             "no service account token: the driver's CSIDriver needs tokenRequests with audience \
@@ -122,7 +121,7 @@ fn token(
     let expires = token
         .expiration
         .as_deref()
-        .and_then(|at| OffsetDateTime::parse(at, &Rfc3339).ok());
+        .and_then(|at| at.parse::<Timestamp>().ok());
     Ok((Zeroizing::new(token.token.clone()), expires))
 }
 
@@ -131,7 +130,7 @@ fn token(
 pub fn parse(
     request: &MountRequest,
     audience: &str,
-) -> Result<(Volume, Option<OffsetDateTime>), String> {
+) -> Result<(Volume, Option<Timestamp>), String> {
     let attributes: BTreeMap<String, String> = serde_json::from_str(&request.attributes)
         .map_err(|_| "the volume's attributes aren't a JSON object of strings".to_owned())?;
     for key in attributes.keys() {
@@ -416,10 +415,7 @@ mod tests {
         assert_eq!(volume.on_revoked, OnRevoked::Keep);
         assert_eq!(volume.pod, "billing/api-1");
         assert_eq!(*volume.token, "t0k3n");
-        assert_eq!(
-            expires.map(OffsetDateTime::unix_timestamp),
-            Some(1_792_929_600)
-        );
+        assert_eq!(expires.map(Timestamp::as_second), Some(1_792_929_600));
     }
 
     #[test]

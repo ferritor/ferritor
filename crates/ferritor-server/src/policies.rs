@@ -31,8 +31,8 @@ use ferritor_core::policy::{
     self, IdentityPattern, MAX_APPLY, MAX_STORED, Policy, PolicyError, PolicySpec, Scope, SetEntry,
 };
 use ferritor_keystore::{KeystoreError, NewPolicy, PolicyChanges};
+use jiff::Timestamp;
 use serde_json::json;
-use time::OffsetDateTime;
 
 use crate::audit::{AuditError, Gate, Outcome, Refused};
 use crate::authz::{Action, Caller, Denied, Target};
@@ -183,8 +183,8 @@ pub struct Entry {
     pub description: String,
     /// Stored only.
     pub version: Option<u32>,
-    pub created_at: Option<OffsetDateTime>,
-    pub updated_at: Option<OffsetDateTime>,
+    pub created_at: Option<Timestamp>,
+    pub updated_at: Option<Timestamp>,
 }
 
 /// Whether the stored policies are in force, for a listing.

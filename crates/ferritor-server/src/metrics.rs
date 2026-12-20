@@ -415,7 +415,7 @@ pub fn observe_schedule(states: Arc<crate::schedule::ScheduleStates>) -> Vec<Obs
                 for state in states.get() {
                     if let Some(at) = state
                         .last_success
-                        .and_then(|at| u64::try_from(at.unix_timestamp()).ok())
+                        .and_then(|at| u64::try_from(at.as_second()).ok())
                     {
                         gauge.observe(at, &[KeyValue::new("task", state.task.name())]);
                     }

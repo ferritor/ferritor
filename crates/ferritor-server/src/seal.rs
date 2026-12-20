@@ -391,8 +391,8 @@ pub struct IssuingKeyInfo {
     pub state: IssuingKeyState,
     /// DER.
     pub certificate: Vec<u8>,
-    pub created_at: time::OffsetDateTime,
-    pub retired_at: Option<time::OffsetDateTime>,
+    pub created_at: jiff::Timestamp,
+    pub retired_at: Option<jiff::Timestamp>,
 }
 
 /// A rekey commit's re-wrapping, from the current root key to the new.
@@ -2263,9 +2263,8 @@ impl Seal {
             .issuing_floor()
             .await
             .map_err(SealError::IssuingFloor)?;
-        let (pkcs8, certificate) =
-            crate::identity::ca::generate(1, time::OffsetDateTime::now_utc())
-                .map_err(SealError::Identity)?;
+        let (pkcs8, certificate) = crate::identity::ca::generate(1, jiff::Timestamp::now())
+            .map_err(SealError::Identity)?;
         let wrapped = keyring.root.wrap_issuing_key(1, &pkcs8)?;
         let revision = self
             .keystore
@@ -2305,15 +2304,13 @@ impl Seal {
             .unwrap_or(0)
             .checked_add(1)
             .ok_or(SealError::VersionExhausted)?;
-        let (pkcs8, certificate) =
-            crate::identity::ca::generate(version, time::OffsetDateTime::now_utc())
-                .map_err(SealError::Identity)?;
+        let (pkcs8, certificate) = crate::identity::ca::generate(version, jiff::Timestamp::now())
+            .map_err(SealError::Identity)?;
         let wrapped = keyring.root.wrap_issuing_key(version, &pkcs8)?;
         // The key this server loaded: only its certificate may be retired
         // (trusted on), never one the keys database has instead.
         let loaded = keyring.issuing().active.as_ref();
-        let at = time::OffsetDateTime::now_utc()
-            .replace_nanosecond(0)
+        let at = jiff::Timestamp::from_second(jiff::Timestamp::now().as_second())
             .map_err(|_| SealError::Corrupt("the time has no whole second"))?;
         let revision = self
             .keystore

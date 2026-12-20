@@ -73,7 +73,7 @@ fn main() -> Result {
 
     let ca = Ca::named("ferritor fuzz CA")?;
     let ca_der = CertificateDer::from_pem_slice(ca.cert.as_bytes())?;
-    let next = time::OffsetDateTime::now_utc() + time::Duration::days(365);
+    let next = jiff::Timestamp::now() + jiff::SignedDuration::from_hours(365 * 24);
     let (alice, bob) = (ca.client("ops/alice")?, ca.client("ops/bob")?);
     let crl = |pem: String| -> Result<Vec<u8>> {
         Ok(CertificateRevocationListDer::from_pem_slice(pem.as_bytes())?.to_vec())

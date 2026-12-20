@@ -1,3 +1,10 @@
 # Read by the sqlx query macros and by sqlx-cli (run from this directory).
 [common]
 database-url-var = "DATA_DATABASE_URL"
+
+# Postgres's timestamptz as jiff's (through jiff-sqlx's wrapper, which the
+# crate turns into a `jiff::Timestamp` at its API). Keys as sqlx names the
+# types: upper case, matched exactly.
+[macros.type-overrides]
+'TIMESTAMPTZ' = "jiff_sqlx::Timestamp"
+'TIMESTAMPTZ[]' = "Vec<jiff_sqlx::Timestamp>"

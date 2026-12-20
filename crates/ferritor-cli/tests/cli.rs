@@ -2429,7 +2429,7 @@ async fn a_person_signs_in_with_the_device_flow() {
     let ca = Ca::new().unwrap();
     let files = TlsFiles::new(&ca, &ca.client("ops/alice").unwrap()).unwrap();
     let issuer = TokenIssuer::new(&files.dir).unwrap();
-    let now = time::OffsetDateTime::now_utc().unix_timestamp();
+    let now = jiff::Timestamp::now().as_second();
     let id_token = issuer
         .token(&serde_json::json!({
             "sub": "3f2c9a1e-alice",
@@ -2522,10 +2522,8 @@ async fn a_person_signs_in_with_the_device_flow() {
         .unwrap()
         .trim_start_matches("expires: ")
         .to_owned();
-    let expires =
-        time::OffsetDateTime::parse(&expires, &time::format_description::well_known::Rfc3339)
-            .unwrap();
-    let left = expires.unix_timestamp() - now;
+    let expires: jiff::Timestamp = expires.parse().unwrap();
+    let left = expires.as_second() - now;
     assert!((7100..=7300).contains(&left), "{left}");
 
     // The provider saw discovery (the document, its keys), the device
@@ -2602,13 +2600,12 @@ async fn a_compliance_report_from_the_audit_log() {
     use ed25519_dalek::SigningKey;
     use ed25519_dalek::pkcs8::EncodePublicKey;
     use ed25519_dalek::pkcs8::spki::der::pem::LineEnding;
-    use time::format_description::well_known::Rfc3339;
 
     let key = SigningKey::from_bytes(&[5; 32]);
     let mut server = Server::start_audited(key.clone()).await.unwrap();
     // A first entry, so the log starts before the period does.
     server.ferritor(&["status"], &[]).await.unwrap();
-    let since = time::OffsetDateTime::now_utc().format(&Rfc3339).unwrap();
+    let since = jiff::Timestamp::now().to_string();
     tokio::time::sleep(Duration::from_millis(20)).await;
 
     let init = server
@@ -2650,7 +2647,7 @@ async fn a_compliance_report_from_the_audit_log() {
     )
     .await;
     tokio::time::sleep(Duration::from_millis(20)).await;
-    let until = time::OffsetDateTime::now_utc().format(&Rfc3339).unwrap();
+    let until = jiff::Timestamp::now().to_string();
     // A signed entry after the period: a chain_end's own time proves no
     // coverage (no signature holds it).
     tokio::time::sleep(Duration::from_millis(20)).await;
