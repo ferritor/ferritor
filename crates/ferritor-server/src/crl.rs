@@ -47,7 +47,6 @@
 use std::collections::{HashMap, HashSet};
 
 use serde::Serialize;
-use time::format_description::well_known::Rfc3339;
 use tokio_rustls::rustls::pki_types::pem::{self, PemObject};
 use tokio_rustls::rustls::pki_types::{CertificateDer, CertificateRevocationListDer};
 use x509_parser::oid_registry::{
@@ -194,9 +193,8 @@ impl StaleWatch {
 
 /// As the audit log writes times.
 fn rfc3339(at: ASN1Time) -> String {
-    at.to_datetime()
-        .format(&Rfc3339)
-        .unwrap_or_else(|_| at.to_string())
+    jiff::Timestamp::from_second(at.timestamp())
+        .map_or_else(|_| at.to_string(), |at| at.to_string())
 }
 
 impl Crls {
@@ -344,8 +342,8 @@ mod tests {
         crls.check(&X509Certificate::from_der(der.as_ref()).unwrap().1)
     }
 
-    fn day() -> time::OffsetDateTime {
-        time::OffsetDateTime::now_utc() + time::Duration::days(1)
+    fn day() -> jiff::Timestamp {
+        jiff::Timestamp::now() + jiff::SignedDuration::from_hours(24)
     }
 
     #[test]
@@ -503,7 +501,7 @@ mod tests {
     #[test]
     fn a_crl_going_stale_while_in_force_is_noticed_once() {
         let ca = Ca::new().unwrap();
-        let in_an_hour = time::OffsetDateTime::now_utc() + time::Duration::hours(1);
+        let in_an_hour = jiff::Timestamp::now() + jiff::SignedDuration::from_hours(1);
         let crls = Crls::parse(
             ca.crl(&[], in_an_hour).unwrap().as_bytes(),
             &[der(&ca.cert)],
@@ -539,7 +537,7 @@ mod tests {
     #[test]
     fn a_crl_past_its_next_update_is_stale() {
         let ca = Ca::new().unwrap();
-        let past = time::OffsetDateTime::now_utc() - time::Duration::hours(1);
+        let past = jiff::Timestamp::now() - jiff::SignedDuration::from_hours(1);
         let crls = Crls::parse(ca.crl(&[], past).unwrap().as_bytes(), &[der(&ca.cert)]).unwrap();
         assert!(crls.info()[0].is_stale());
     }

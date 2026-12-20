@@ -14,12 +14,12 @@
 //! configured), which is the guarantee either way.
 
 use ferritor_core::path::SecretPath;
+use jiff::{SignedDuration, Timestamp};
 use rcgen::{
     BasicConstraints, CertificateParams, DistinguishedName, DnType, ExtendedKeyUsagePurpose, IsCa,
     Issuer, KeyPair, KeyUsagePurpose, PKCS_ECDSA_P256_SHA256, PublicKeyData as _, SanType,
     SerialNumber, SubjectPublicKeyInfo,
 };
-use time::{Duration, OffsetDateTime};
 use tokio_rustls::rustls::pki_types::CertificateDer;
 use x509_parser::prelude::{FromDer, X509Certificate};
 use x509_parser::public_key::PublicKey;
@@ -28,10 +28,10 @@ use zeroize::Zeroizing;
 /// How long an issuing CA's certificate is valid. Long: ferritor is its only
 /// verifier, and a rotation replaces it whenever wanted; it must just
 /// outlive any certificate it signs.
-pub const CA_VALIDITY: Duration = Duration::days(5 * 365);
+pub const CA_VALIDITY: SignedDuration = SignedDuration::from_hours(5 * 365 * 24);
 /// How far back an issued certificate's `notBefore` is set, for clocks
 /// behind ours.
-pub const BACKDATE: Duration = Duration::seconds(30);
+pub const BACKDATE: SignedDuration = SignedDuration::from_secs(30);
 /// The smallest RSA key accepted in a CSR.
 pub const MIN_RSA_BITS: usize = 3072;
 /// The largest CSR accepted.
@@ -53,6 +53,21 @@ pub enum CaError {
     KeyType(&'static str),
     #[error("signing the certificate")]
     Sign(#[source] rcgen::Error),
+    #[error("a validity outside what a certificate can hold")]
+    Validity,
+}
+
+/// A time as rcgen takes it once `to_datetime`d (the `time` crate's
+/// type, which x509-parser uses too), to the second: a certificate holds no
+/// finer. `None` is arithmetic before it that overflowed.
+fn certificate_time(at: Option<Timestamp>) -> Result<x509_parser::time::ASN1Time, CaError> {
+    // Rounded down to the second (`as_second` rounds toward zero, up
+    // before 1970).
+    at.and_then(|at| {
+        let second = at.as_second() - i64::from(at.subsec_nanosecond() < 0);
+        x509_parser::time::ASN1Time::from_timestamp(second).ok()
+    })
+    .ok_or(CaError::Validity)
 }
 
 /// A random, positive 16-byte serial.
@@ -66,10 +81,7 @@ fn serial() -> Result<SerialNumber, CaError> {
 
 /// A new issuing key and its self-signed certificate (DER), for `version`,
 /// valid from `now`: the private key as PKCS#8 DER, wiped when dropped.
-pub fn generate(
-    version: u32,
-    now: OffsetDateTime,
-) -> Result<(Zeroizing<Vec<u8>>, Vec<u8>), CaError> {
+pub fn generate(version: u32, now: Timestamp) -> Result<(Zeroizing<Vec<u8>>, Vec<u8>), CaError> {
     let key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).map_err(CaError::Generate)?;
     let mut params = CertificateParams::default();
     // Certificates go to a verifier by their issuer's name (`tls`), so the
@@ -88,8 +100,9 @@ pub fn generate(
     params.distinguished_name = name;
     params.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
     params.key_usages = vec![KeyUsagePurpose::KeyCertSign];
-    params.not_before = now - Duration::minutes(1);
-    params.not_after = now + CA_VALIDITY;
+    params.not_before =
+        certificate_time(now.checked_sub(SignedDuration::from_mins(1)).ok())?.to_datetime();
+    params.not_after = certificate_time(now.checked_add(CA_VALIDITY).ok())?.to_datetime();
     params.serial_number = Some(serial()?);
     let certificate = params.self_signed(&key).map_err(CaError::Generate)?;
     Ok((
@@ -105,7 +118,7 @@ pub struct Issued {
     pub certificate: Vec<u8>,
     /// The serial, lowercase hex, for the audit log.
     pub serial: String,
-    pub not_after: OffsetDateTime,
+    pub not_after: Timestamp,
 }
 
 /// The issuing CA, loaded: its version, certificate, and signing key.
@@ -157,8 +170,8 @@ impl IssuingCa {
         &self,
         csr: &[u8],
         identity: &SecretPath,
-        now: OffsetDateTime,
-        not_after: OffsetDateTime,
+        now: Timestamp,
+        not_after: Timestamp,
     ) -> Result<Issued, CaError> {
         let public_key = csr_public_key(csr)?;
         let mut params = CertificateParams::default();
@@ -170,8 +183,8 @@ impl IssuingCa {
         params.is_ca = IsCa::ExplicitNoCa;
         params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
         params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
-        params.not_before = now - BACKDATE;
-        params.not_after = not_after;
+        params.not_before = certificate_time(now.checked_sub(BACKDATE).ok())?.to_datetime();
+        params.not_after = certificate_time(Some(not_after))?.to_datetime();
         let serial = serial()?;
         let hex = serial.as_ref().iter().map(|b| format!("{b:02x}")).collect();
         params.serial_number = Some(serial);
@@ -236,8 +249,8 @@ mod tests {
 
     const RSA_2048_PKCS8: &[u8] = include_bytes!("../../tests/fixtures/jwt-test-rsa.pk8");
 
-    fn now() -> OffsetDateTime {
-        OffsetDateTime::from_unix_timestamp(1_800_000_000).unwrap()
+    fn now() -> Timestamp {
+        Timestamp::from_second(1_800_000_000).unwrap()
     }
 
     fn ca() -> IssuingCa {
@@ -268,7 +281,7 @@ mod tests {
             let key = KeyPair::generate_for(alg).unwrap();
             let request = csr(&key, &["ferritor://ops/alice", "ferritor://k8s/x/y"]);
             let identity = SecretPath::parse("k8s/billing/api").unwrap();
-            let end = now() + Duration::hours(1);
+            let end = now() + SignedDuration::from_hours(1);
             let issued = ca.issue(&request, &identity, now(), end).unwrap();
 
             let (_, cert) = X509Certificate::from_der(&issued.certificate).unwrap();
@@ -297,9 +310,9 @@ mod tests {
             );
             assert_eq!(
                 cert.validity().not_before.timestamp(),
-                (now() - BACKDATE).unix_timestamp()
+                (now() - BACKDATE).as_second()
             );
-            assert_eq!(cert.validity().not_after.timestamp(), end.unix_timestamp());
+            assert_eq!(cert.validity().not_after.timestamp(), end.as_second());
             assert_eq!(issued.serial.len(), 32);
         }
     }
@@ -310,7 +323,7 @@ mod tests {
     fn a_csr_must_prove_its_key_and_be_of_an_accepted_type() {
         let ca = ca();
         let identity = SecretPath::parse("k8s/a/b").unwrap();
-        let end = now() + Duration::hours(1);
+        let end = now() + SignedDuration::from_hours(1);
         let key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
         let mut tampered = csr(&key, &[]);
         let last = tampered.len() - 1;

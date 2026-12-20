@@ -30,7 +30,7 @@ ferritor-server = { path = "../crates/ferritor-server" }
 
 [dev-dependencies]
 # For the seeds example only (a throwaway CA for the CRL seeds).
-time = "0.3.55"
+jiff = { version = "1.1.1", default-features = false, features = ["std"] }
 ferritor-testkit = { path = "../crates/ferritor-testkit" }
 
 [[bin]]

@@ -21,7 +21,7 @@ use ferritor_server::secrets::{Secrets, SecretsError};
 use ferritor_server::tls;
 use ferritor_testkit::pki::{Ca, Pem};
 use ferritor_testkit::{TestDatabase, TestResult};
-use time::OffsetDateTime;
+use jiff::Timestamp;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio_rustls::TlsConnector;
@@ -54,7 +54,7 @@ async fn prometheus_scrapes_every_documented_metric_and_no_path() {
     let ca = Ca::new().unwrap();
     let server = ca.server().unwrap();
     let crl = ca
-        .crl(&[], OffsetDateTime::now_utc() + time::Duration::days(1))
+        .crl(&[], Timestamp::now() + jiff::SignedDuration::from_hours(24))
         .unwrap();
     let server_tls = tls::server_tls(
         server.cert.as_bytes(),
@@ -88,13 +88,13 @@ async fn prometheus_scrapes_every_documented_metric_and_no_path() {
     let schedule = Arc::new(ferritor_server::schedule::ScheduleStates::default());
     schedule.set(vec![ferritor_datastore::TaskState {
         task: ferritor_datastore::Task::Purge,
-        next_due: time::OffsetDateTime::UNIX_EPOCH,
+        next_due: jiff::Timestamp::UNIX_EPOCH,
         paused: false,
         running: false,
         last_started: None,
         last_finished: None,
         last_result: Some("ok".to_owned()),
-        last_success: Some(time::OffsetDateTime::UNIX_EPOCH + time::Duration::days(1)),
+        last_success: Some(jiff::Timestamp::UNIX_EPOCH + jiff::SignedDuration::from_hours(24)),
     }]);
     let _schedule_gauges = metrics::observe_schedule(schedule);
     env.gate

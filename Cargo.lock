@@ -1481,6 +1481,7 @@ dependencies = [
  "ferritor-testkit",
  "ferritor-winsec",
  "hyper-util",
+ "jiff 1.1.1",
  "opentelemetry",
  "prost",
  "rustix",
@@ -1488,7 +1489,6 @@ dependencies = [
  "serde_json",
  "sha2 0.11.3",
  "thiserror 2.0.21",
- "time",
  "tokio",
  "tokio-stream",
  "toml 1.2.3+spec-1.1.0",
@@ -1521,12 +1521,12 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
+ "jiff 1.1.1",
  "openidconnect",
  "rpassword",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
- "time",
  "tokio",
  "tokio-rustls",
  "tokio-stream",
@@ -1579,6 +1579,8 @@ version = "1.5.2"
 dependencies = [
  "ferritor-core",
  "ferritor-testkit",
+ "jiff 1.1.1",
+ "jiff-sqlx",
  "proptest",
  "sqlx",
  "thiserror 2.0.21",
@@ -1591,6 +1593,8 @@ version = "1.5.2"
 dependencies = [
  "ferritor-core",
  "ferritor-testkit",
+ "jiff 1.1.1",
+ "jiff-sqlx",
  "sqlx",
  "thiserror 2.0.21",
  "tokio",
@@ -1639,6 +1643,7 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
+ "jiff 1.1.1",
  "mimalloc",
  "opentelemetry",
  "opentelemetry-proto",
@@ -1656,7 +1661,6 @@ dependencies = [
  "sha2 0.11.3",
  "sqlx",
  "thiserror 2.0.21",
- "time",
  "tokio",
  "tokio-rustls",
  "tokio-stream",
@@ -1680,12 +1684,13 @@ version = "1.5.2"
 dependencies = [
  "base64 0.23.1",
  "dotenvy",
+ "jiff 1.1.1",
  "rcgen",
  "ring",
  "serde_json",
  "sqlx",
- "time",
  "tokio",
+ "x509-parser",
 ]
 
 [[package]]
@@ -2520,6 +2525,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b1f918f02a7e79250969f68b51dd20caaf737427f9d48d66067690338cbce62c"
 dependencies = [
  "log",
+]
+
+[[package]]
+name = "jiff-sqlx"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a4996ad290ff7f7081becdda47e28556fbebb81618c599eac5d09182b5a60e38"
+dependencies = [
+ "jiff 1.1.1",
+ "sqlx",
 ]
 
 [[package]]
@@ -4308,7 +4323,6 @@ dependencies = [
  "sha2 0.11.3",
  "smallvec",
  "thiserror 2.0.21",
- "time",
  "tokio",
  "tokio-stream",
  "toml 0.8.23",
@@ -4379,7 +4393,6 @@ dependencies = [
  "sha2 0.11.3",
  "sqlx-core",
  "thiserror 2.0.21",
- "time",
  "tracing",
  "uuid",
 ]
@@ -4415,7 +4428,6 @@ dependencies = [
  "sqlx-core",
  "stringprep",
  "thiserror 2.0.21",
- "time",
  "tracing",
  "uuid",
  "whoami",
@@ -4441,7 +4453,6 @@ dependencies = [
  "serde",
  "sqlx-core",
  "thiserror 2.0.21",
- "time",
  "tracing",
  "url",
  "uuid",

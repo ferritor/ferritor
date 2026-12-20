@@ -23,8 +23,8 @@ use ferritor_server::watch::Watch;
 use ferritor_server::{grpc, tls};
 use ferritor_testkit::pki::{Ca, Pem, uri};
 use ferritor_testkit::{Captured, TestDatabase, TestResult};
+use jiff::Timestamp;
 use rcgen::ExtendedKeyUsagePurpose;
-use time::OffsetDateTime;
 use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
 use tonic::service::Routes;
@@ -408,7 +408,7 @@ async fn a_watch_ends_when_its_certificate_expires() {
         .issue(
             vec![uri(&format!("ferritor://{APP}")).unwrap()],
             vec![ExtendedKeyUsagePurpose::ClientAuth],
-            Some(OffsetDateTime::now_utc() + time::Duration::seconds(3)),
+            Some(Timestamp::now() + jiff::SignedDuration::from_secs(3)),
         )
         .unwrap();
     let mut stream = env.watch(&short, &["app/db"], &[]).await.unwrap().unwrap();

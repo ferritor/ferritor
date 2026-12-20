@@ -372,9 +372,9 @@ impl AgeFilter {
     pub fn created_before(
         &self,
         policy: &crate::rotation::Policy,
-        now: time::OffsetDateTime,
+        now: jiff::Timestamp,
     ) -> Option<ferritor_datastore::CreatedBefore> {
-        let ago = |days: u32| now.saturating_sub(time::Duration::days(i64::from(days)));
+        let ago = |days: u32| crate::rotation::earlier(now, crate::rotation::days(days));
         match (self.overdue, self.older_than_days) {
             (_, Some(days)) => Some(ferritor_datastore::CreatedBefore {
                 by_class: Vec::new(),
@@ -499,7 +499,7 @@ impl Secrets {
     /// When the secret `metadata` describes is due for rotation: only with
     /// the rotation flag and a live version, from that version's creation,
     /// by its class's age (a class this server lacks: the shortest).
-    pub fn rotation_due(&self, metadata: &PathMetadata) -> Option<time::OffsetDateTime> {
+    pub fn rotation_due(&self, metadata: &PathMetadata) -> Option<jiff::Timestamp> {
         let class = ferritor_core::labels::rotation_class(&metadata.labels)?;
         let since = metadata.current_created_at?;
         Some(self.rotation.policy().secret_due(class, since))
@@ -1319,7 +1319,7 @@ impl Secrets {
         // One policy for the cutoffs and the due dates: a reload during the
         // listing mustn't pass a secret as overdue and give it a later date.
         let policy = self.rotation.policy();
-        let mut secrets = match age.created_before(&policy, time::OffsetDateTime::now_utc()) {
+        let mut secrets = match age.created_before(&policy, jiff::Timestamp::now()) {
             None => {
                 self.store
                     .list(prefix.as_ref(), after.as_ref(), size + 1, labels, flagged)
@@ -1526,7 +1526,7 @@ pub struct Page {
     /// When each listed secret with the rotation flag is due, by its
     /// class's age (as [`Secrets::rotation_due`]): one listing judges each
     /// by its own class.
-    pub rotation_due: std::collections::BTreeMap<SecretPath, time::OffsetDateTime>,
+    pub rotation_due: std::collections::BTreeMap<SecretPath, jiff::Timestamp>,
 }
 
 /// A page token is the last path of the previous page, hex-encoded so

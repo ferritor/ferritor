@@ -269,7 +269,7 @@ async fn a_rewrap_leaving_rows_behind_fails() {
     let rewrap = &states[1];
     assert_eq!(rewrap.last_result.as_deref(), Some("failed"));
     assert!(
-        rewrap.next_due - now <= time::Duration::seconds(61),
+        rewrap.next_due - now <= jiff::SignedDuration::from_secs(61),
         "{rewrap:?}"
     );
     env.destroy().await.unwrap();
@@ -390,7 +390,7 @@ async fn an_unaudited_run_never_starts() {
     for state in &states {
         assert_eq!(state.last_result.as_deref(), Some("failed"));
         assert!(
-            state.next_due - now <= time::Duration::seconds(61),
+            state.next_due - now <= jiff::SignedDuration::from_secs(61),
             "{state:?}"
         );
     }

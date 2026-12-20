@@ -580,5 +580,5 @@ fn csv_field(field: &str) -> String {
 }
 
 fn now_utc() -> String {
-    utc(time::OffsetDateTime::now_utc().unix_timestamp())
+    utc(jiff::Timestamp::now().as_second())
 }

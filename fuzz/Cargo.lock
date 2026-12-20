@@ -1403,6 +1403,7 @@ dependencies = [
  "ferritor-core",
  "ferritor-metrics",
  "ferritor-winsec",
+ "jiff 1.1.1",
  "opentelemetry",
  "prost",
  "rustix",
@@ -1410,7 +1411,6 @@ dependencies = [
  "serde_json",
  "sha2",
  "thiserror",
- "time",
  "tokio",
  "tokio-stream",
  "toml 1.2.3+spec-1.1.0",
@@ -1466,6 +1466,8 @@ name = "ferritor-datastore"
 version = "1.5.2"
 dependencies = [
  "ferritor-core",
+ "jiff 1.1.1",
+ "jiff-sqlx",
  "sqlx",
  "thiserror",
  "tokio",
@@ -1483,11 +1485,11 @@ dependencies = [
  "ferritor-core",
  "ferritor-server",
  "ferritor-testkit",
+ "jiff 1.1.1",
  "libfuzzer-sys",
  "rustls-pki-types",
  "serde",
  "serde_json",
- "time",
  "toml 1.2.3+spec-1.1.0",
 ]
 
@@ -1496,6 +1498,8 @@ name = "ferritor-keystore"
 version = "1.5.2"
 dependencies = [
  "ferritor-core",
+ "jiff 1.1.1",
+ "jiff-sqlx",
  "sqlx",
  "thiserror",
  "tokio",
@@ -1542,6 +1546,7 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
+ "jiff 1.1.1",
  "mimalloc",
  "opentelemetry",
  "opentelemetry-proto",
@@ -1557,7 +1562,6 @@ dependencies = [
  "sha2",
  "sqlx",
  "thiserror",
- "time",
  "tokio",
  "tokio-rustls",
  "tokio-stream",
@@ -1580,12 +1584,13 @@ version = "1.5.2"
 dependencies = [
  "base64 0.23.1",
  "dotenvy",
+ "jiff 1.1.1",
  "rcgen",
  "ring",
  "serde_json",
  "sqlx",
- "time",
  "tokio",
+ "x509-parser",
 ]
 
 [[package]]
@@ -2398,6 +2403,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b1f918f02a7e79250969f68b51dd20caaf737427f9d48d66067690338cbce62c"
 dependencies = [
  "log",
+]
+
+[[package]]
+name = "jiff-sqlx"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a4996ad290ff7f7081becdda47e28556fbebb81618c599eac5d09182b5a60e38"
+dependencies = [
+ "jiff 1.1.1",
+ "sqlx",
 ]
 
 [[package]]
@@ -3816,7 +3831,6 @@ dependencies = [
  "sha2",
  "smallvec",
  "thiserror",
- "time",
  "tokio",
  "tokio-stream",
  "toml 0.8.23",
@@ -3887,7 +3901,6 @@ dependencies = [
  "sha2",
  "sqlx-core",
  "thiserror",
- "time",
  "tracing",
  "uuid",
 ]
@@ -3923,7 +3936,6 @@ dependencies = [
  "sqlx-core",
  "stringprep",
  "thiserror",
- "time",
  "tracing",
  "uuid",
  "whoami",
@@ -3949,7 +3961,6 @@ dependencies = [
  "serde",
  "sqlx-core",
  "thiserror",
- "time",
  "tracing",
  "url",
  "uuid",

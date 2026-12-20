@@ -4,12 +4,12 @@
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use jiff::{SignedDuration, Timestamp};
 use rcgen::{
     BasicConstraints, CertificateParams, CertificateRevocationListParams, CrlDistributionPoint,
     CrlIssuingDistributionPoint, CrlScope, DnType, ExtendedKeyUsagePurpose, IsCa, Issuer,
     KeyIdMethod, KeyPair, KeyUsagePurpose, RevokedCertParams, SanType, SerialNumber,
 };
-use time::OffsetDateTime;
 
 use crate::TestResult;
 
@@ -81,13 +81,13 @@ impl Ca {
 
     /// A CRL (PEM) revoking `revoked`, valid until `next_update`, numbered
     /// one past this CA's previous CRL.
-    pub fn crl(&self, revoked: &[&Pem], next_update: OffsetDateTime) -> TestResult<String> {
+    pub fn crl(&self, revoked: &[&Pem], next_update: Timestamp) -> TestResult<String> {
         self.crl_with(revoked, next_update, None)
     }
 
     /// A CRL covering only user certificates from one distribution point:
     /// a partitioned CRL.
-    pub fn partitioned_crl(&self, next_update: OffsetDateTime) -> TestResult<String> {
+    pub fn partitioned_crl(&self, next_update: Timestamp) -> TestResult<String> {
         let idp = CrlIssuingDistributionPoint {
             distribution_point: CrlDistributionPoint {
                 uris: vec!["http://crl.example/users.crl".to_owned()],
@@ -100,24 +100,27 @@ impl Ca {
     fn crl_with(
         &self,
         revoked: &[&Pem],
-        next_update: OffsetDateTime,
+        next_update: Timestamp,
         issuing_distribution_point: Option<CrlIssuingDistributionPoint>,
     ) -> TestResult<String> {
-        let now = OffsetDateTime::now_utc();
+        let now = Timestamp::now();
         let params = CertificateRevocationListParams {
-            this_update: now.min(next_update) - time::Duration::days(1),
-            next_update,
+            this_update: rcgen_time(now.min(next_update) - SignedDuration::from_hours(24))?
+                .to_datetime(),
+            next_update: rcgen_time(next_update)?.to_datetime(),
             crl_number: SerialNumber::from(self.crl_numbers.fetch_add(1, Ordering::Relaxed) + 1),
             issuing_distribution_point,
             revoked_certs: revoked
                 .iter()
-                .map(|pem| RevokedCertParams {
-                    serial_number: pem.serial.clone(),
-                    revocation_time: now,
-                    reason_code: None,
-                    invalidity_date: None,
+                .map(|pem| {
+                    Ok(RevokedCertParams {
+                        serial_number: pem.serial.clone(),
+                        revocation_time: rcgen_time(now)?.to_datetime(),
+                        reason_code: None,
+                        invalidity_date: None,
+                    })
                 })
-                .collect(),
+                .collect::<TestResult<_>>()?,
             key_identifier_method: KeyIdMethod::Sha256,
         };
         Ok(params.signed_by(&self.issuer)?.pem()?)
@@ -129,7 +132,7 @@ impl Ca {
         &self,
         sans: Vec<SanType>,
         usages: Vec<ExtendedKeyUsagePurpose>,
-        not_after: Option<OffsetDateTime>,
+        not_after: Option<Timestamp>,
     ) -> TestResult<Pem> {
         let mut params = CertificateParams::default();
         params.subject_alt_names = sans;
@@ -139,7 +142,7 @@ impl Ca {
         let serial = SerialNumber::from(self.serials.fetch_add(1, Ordering::Relaxed) + 1);
         params.serial_number = Some(serial.clone());
         if let Some(not_after) = not_after {
-            params.not_after = not_after;
+            params.not_after = rcgen_time(not_after)?.to_datetime();
         }
         let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)?;
         let cert = params.signed_by(&key, &self.issuer)?.pem();
@@ -174,4 +177,13 @@ impl Ca {
 
 pub fn uri(uri: &str) -> TestResult<SanType> {
     Ok(SanType::URI(uri.try_into()?))
+}
+
+/// A time as rcgen takes it once `to_datetime`d (the `time` crate's
+/// type, which x509-parser uses too), to the second: a certificate holds no
+/// finer, rounded down as rcgen did (`as_second` rounds toward zero, up
+/// before 1970).
+fn rcgen_time(at: Timestamp) -> TestResult<x509_parser::time::ASN1Time> {
+    let second = at.as_second() - i64::from(at.subsec_nanosecond() < 0);
+    Ok(x509_parser::time::ASN1Time::from_timestamp(second)?)
 }

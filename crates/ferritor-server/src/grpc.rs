@@ -384,7 +384,7 @@ impl From<Refused> for Status {
 
 /// A scheduled task's row, as `StatusResponse` carries it.
 fn scheduled_task(state: TaskState) -> pb::ScheduledTask {
-    let unix = |t: time::OffsetDateTime| t.unix_timestamp();
+    let unix = |t: jiff::Timestamp| t.as_second();
     pb::ScheduledTask {
         task: state.task.name().to_owned(),
         next_due_unix: unix(state.next_due),
@@ -849,11 +849,11 @@ impl SystemService for System {
         // totals for everyone, the KEKs by name only with `namespace`.
         let (root_key_rotation, keks_tally, active_keks) = if status.initialized {
             let policy = self.rotation.policy();
-            let now = time::OffsetDateTime::now_utc();
+            let now = jiff::Timestamp::now();
             let ages = self.seal.rotation_ages().await?;
-            let due = |kind, since: time::OffsetDateTime| pb::RotationDue {
-                since_unix: since.unix_timestamp(),
-                due_unix: policy.due(kind, since).unix_timestamp(),
+            let due = |kind, since: jiff::Timestamp| pb::RotationDue {
+                since_unix: since.as_second(),
+                due_unix: policy.due(kind, since).as_second(),
             };
             let tally = crate::rotation::Tally::of(
                 &policy,
@@ -1573,8 +1573,8 @@ fn issuing_key(key: &seal::IssuingKeyInfo) -> pb::IssuingKey {
         .into(),
         certificate: key.certificate.clone(),
         fingerprint: crate::fingerprint(&key.certificate),
-        created_at_unix: key.created_at.unix_timestamp(),
-        retired_at_unix: key.retired_at.map(|t| t.unix_timestamp()),
+        created_at_unix: key.created_at.as_second(),
+        retired_at_unix: key.retired_at.map(|t| t.as_second()),
         not_after_unix: not_after,
     }
 }
@@ -1592,10 +1592,10 @@ fn namespace_info(info: NamespaceInfo) -> pb::NamespaceInfo {
     pb::NamespaceInfo {
         name: info.name.to_string(),
         deleted: info.state == NamespaceState::Deleted,
-        created_at_unix: info.created_at.unix_timestamp(),
-        deleted_at_unix: info.deleted_at.map(|at| at.unix_timestamp()),
+        created_at_unix: info.created_at.as_second(),
+        deleted_at_unix: info.deleted_at.map(|at| at.as_second()),
         labels: info.labels.into_iter().collect(),
-        labels_updated_at_unix: info.labels_updated_at.map(|at| at.unix_timestamp()),
+        labels_updated_at_unix: info.labels_updated_at.map(|at| at.as_second()),
         keks: info
             .keks
             .into_iter()
@@ -1640,8 +1640,7 @@ fn certificate_deadline(
     use x509_parser::prelude::{FromDer, X509Certificate};
     let leaf = certs?.first()?;
     let (_, cert) = X509Certificate::from_der(leaf.as_ref()).ok()?;
-    let left =
-        cert.validity().not_after.timestamp() - time::OffsetDateTime::now_utc().unix_timestamp();
+    let left = cert.validity().not_after.timestamp() - jiff::Timestamp::now().as_second();
     let left = Duration::from_secs(u64::try_from(left).unwrap_or(0));
     Some(tokio::time::Instant::now() + left)
 }
@@ -1795,7 +1794,7 @@ impl pb::identity_service_server::IdentityService for Identity {
             Ok(issued) => Ok(Response::new(pb::ExchangeTokenResponse {
                 certificate: issued.certificate,
                 identity: issued.identity,
-                not_after_unix: issued.not_after.unix_timestamp(),
+                not_after_unix: issued.not_after.as_second(),
             })),
             Err(e @ (E::Token(_) | E::Map(_) | E::Cutoff)) => Err(with_reason(
                 Code::Unauthenticated,
@@ -1977,7 +1976,7 @@ fn secret_metadata(m: SecretMetadata) -> pb::SecretMetadata {
     pb::SecretMetadata {
         path: m.path.to_string(),
         version: m.version,
-        created_at_unix: m.created_at.unix_timestamp(),
+        created_at_unix: m.created_at.as_second(),
         rotation_due_unix: None,
     }
 }
@@ -2138,7 +2137,7 @@ impl SecretsService for Secrets {
                 .secrets
                 .into_iter()
                 .map(|m| {
-                    let due = page.rotation_due.get(&m.path).map(|d| d.unix_timestamp());
+                    let due = page.rotation_due.get(&m.path).map(|d| d.as_second());
                     pb::SecretMetadata {
                         rotation_due_unix: due,
                         ..secret_metadata(m)
@@ -2164,7 +2163,7 @@ impl SecretsService for Secrets {
                 .versions
                 .into_iter()
                 .map(|v| pb::SecretVersion {
-                    deleted_at_unix: v.deleted_at.map(|at| at.unix_timestamp()),
+                    deleted_at_unix: v.deleted_at.map(|at| at.as_second()),
                     metadata: Some(secret_metadata(v.metadata)),
                 })
                 .collect(),
@@ -2204,18 +2203,18 @@ impl SecretsService for Secrets {
 }
 
 fn path_metadata(secrets: &crate::secrets::Secrets, m: PathMetadata) -> pb::PathMetadata {
-    let rotation_due_unix = secrets.rotation_due(&m).map(|at| at.unix_timestamp());
+    let rotation_due_unix = secrets.rotation_due(&m).map(|at| at.as_second());
     pb::PathMetadata {
         rotation_due_unix,
-        current_created_at_unix: m.current_created_at.map(|at| at.unix_timestamp()),
+        current_created_at_unix: m.current_created_at.map(|at| at.as_second()),
         path: m.path.to_string(),
-        created_at_unix: m.created_at.unix_timestamp(),
-        updated_at_unix: m.updated_at.unix_timestamp(),
+        created_at_unix: m.created_at.as_second(),
+        updated_at_unix: m.updated_at.as_second(),
         current_version: m.current_version,
         oldest_version: m.oldest_version,
         versions: m.versions,
         labels: m.labels.into_iter().collect(),
-        labels_updated_at_unix: m.labels_updated_at.map(|at| at.unix_timestamp()),
+        labels_updated_at_unix: m.labels_updated_at.map(|at| at.as_second()),
     }
 }
 
@@ -2372,8 +2371,8 @@ fn policy_entry(entry: policies::Entry) -> pb::PolicyEntry {
         all_paths: entry.all_paths,
         description: entry.description,
         version: entry.version,
-        created_at_unix: entry.created_at.map(|t| t.unix_timestamp()),
-        updated_at_unix: entry.updated_at.map(|t| t.unix_timestamp()),
+        created_at_unix: entry.created_at.map(|t| t.as_second()),
+        updated_at_unix: entry.updated_at.map(|t| t.as_second()),
     }
 }
 

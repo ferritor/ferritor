@@ -11,7 +11,7 @@ edit it by hand.
 
 Licenses
 --------
-- MIT License: 349
+- MIT License: 350
 - Apache License 2.0: 38
 - Unicode License v3: 21
 - BSD 3-Clause "New" or "Revised" License: 6
@@ -7391,6 +7391,7 @@ MIT License
 Used by:
 - byteorder 1.5.1
 - jiff-core 1.1.1
+- jiff-sqlx 1.0.0
 - jiff 1.1.1
 - memchr 2.8.4
 - ucd-trie 0.1.8

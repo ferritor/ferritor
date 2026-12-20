@@ -11,8 +11,8 @@
 use std::fmt;
 use std::time::Duration;
 
+use jiff::Timestamp;
 use sqlx::types::Uuid;
-use sqlx::types::time::OffsetDateTime;
 
 use crate::{Datastore, DatastoreError, Result, bounded};
 
@@ -106,15 +106,15 @@ impl RunEnd {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TaskState {
     pub task: Task,
-    pub next_due: OffsetDateTime,
+    pub next_due: Timestamp,
     pub paused: bool,
     /// A run holds a lease that hasn't run out.
     pub running: bool,
-    pub last_started: Option<OffsetDateTime>,
-    pub last_finished: Option<OffsetDateTime>,
+    pub last_started: Option<Timestamp>,
+    pub last_finished: Option<Timestamp>,
     /// `ok`, `failed` or `interrupted`; `None` before the first run ends.
     pub last_result: Option<String>,
-    pub last_success: Option<OffsetDateTime>,
+    pub last_success: Option<Timestamp>,
 }
 
 fn seconds(d: Duration) -> f64 {
@@ -277,7 +277,7 @@ impl Datastore {
 
     /// Every task's row, in [`Task::ALL`]'s order, and the database's time
     /// now (what `next_due` and the lease are compared with).
-    pub async fn scheduled_tasks(&self) -> Result<(Vec<TaskState>, OffsetDateTime)> {
+    pub async fn scheduled_tasks(&self) -> Result<(Vec<TaskState>, Timestamp)> {
         bounded(self.timeout, async move {
             let rows = sqlx::query!(
                 r#"SELECT task, next_due, paused,
@@ -290,7 +290,7 @@ impl Datastore {
             .await?;
             let now = rows
                 .first()
-                .map_or(OffsetDateTime::UNIX_EPOCH, |row| row.now);
+                .map_or(Timestamp::UNIX_EPOCH, |row| row.now.to_jiff());
             let mut states: Vec<TaskState> = rows
                 .into_iter()
                 // A name this server doesn't know (a newer server's task)
@@ -298,13 +298,13 @@ impl Datastore {
                 .filter_map(|row| {
                     Some(TaskState {
                         task: Task::from_name(&row.task)?,
-                        next_due: row.next_due,
+                        next_due: row.next_due.to_jiff(),
                         paused: row.paused,
                         running: row.running,
-                        last_started: row.last_started,
-                        last_finished: row.last_finished,
+                        last_started: row.last_started.map(|t| t.to_jiff()),
+                        last_finished: row.last_finished.map(|t| t.to_jiff()),
                         last_result: row.last_result,
-                        last_success: row.last_success,
+                        last_success: row.last_success.map(|t| t.to_jiff()),
                     })
                 })
                 .collect();

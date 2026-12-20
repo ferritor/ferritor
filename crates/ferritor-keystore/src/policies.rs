@@ -4,7 +4,7 @@
 
 use std::time::Duration;
 
-use sqlx::types::time::OffsetDateTime;
+use jiff::Timestamp;
 use sqlx::{PgConnection, Postgres, Transaction};
 
 use super::{Keystore, KeystoreError, Lock, Result, bounded, lock_generation, to_db, u32_from_db};
@@ -21,8 +21,8 @@ pub struct StoredPolicy {
     pub description: String,
     pub version: u32,
     pub mac: Vec<u8>,
-    pub created_at: OffsetDateTime,
-    pub updated_at: OffsetDateTime,
+    pub created_at: Timestamp,
+    pub updated_at: Timestamp,
 }
 
 /// The set's state: its revision, and its MAC (`None` while no policy was
@@ -125,8 +125,8 @@ async fn snapshot_in(conn: &mut PgConnection, lock_state: bool) -> Result<Policy
             description: row.description,
             version: u32_from_db("version", row.version)?,
             mac: row.mac,
-            created_at: row.created_at,
-            updated_at: row.updated_at,
+            created_at: row.created_at.to_jiff(),
+            updated_at: row.updated_at.to_jiff(),
         })
     })
     .collect::<Result<_>>()?;

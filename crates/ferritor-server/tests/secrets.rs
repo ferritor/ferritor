@@ -1672,7 +1672,7 @@ async fn a_secrets_rotation_class_is_the_configs_and_can_change() {
     let created = card.current_created_at.unwrap();
     assert_eq!(
         secrets.rotation_due(&card),
-        Some(created + time::Duration::days(30))
+        Some(created + jiff::SignedDuration::from_hours(30 * 24))
     );
 
     let list = |filter: Labels, age: AgeFilter| {
@@ -1688,7 +1688,7 @@ async fn a_secrets_rotation_class_is_the_configs_and_can_change() {
                     let due = page
                         .rotation_due
                         .get(&m.path)
-                        .map(|due| (*due - m.created_at).whole_days());
+                        .map(|due| (*due - m.created_at).as_hours() / 24);
                     (m.path.to_string(), due)
                 })
                 .collect::<Vec<_>>()
@@ -1821,7 +1821,7 @@ async fn the_rotation_due_date_follows_the_live_version() {
     let v1_created = v1.current_created_at.unwrap();
     assert_eq!(
         env.secrets.rotation_due(&v1),
-        Some(v1_created + time::Duration::days(90))
+        Some(v1_created + jiff::SignedDuration::from_hours(90 * 24))
     );
     tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     env.secrets.put(&ANON, "app/db", b"two").await.unwrap();
@@ -1875,7 +1875,7 @@ async fn the_rotation_counts_come_from_both_databases() {
     env.secrets.put(&ANON, "app/plain", b"x").await.unwrap();
     env.secrets.delete(&ANON, "app/gone").await.unwrap();
     let store = Datastore::new(env.data.pool().clone());
-    let now = time::OffsetDateTime::now_utc();
+    let now = jiff::Timestamp::now();
     // Two more flagged by class: one the counts know (`pci`), one they
     // don't (`old`: a class taken out of the config; the store doesn't
     // check, only `Secrets` does).
@@ -1897,7 +1897,7 @@ async fn the_rotation_counts_come_from_both_databases() {
     let counts = |known: Vec<(&'static str, i64, i64)>, unknown: (i64, i64)| {
         let store = store.clone();
         async move {
-            let at = |hours: i64| now + time::Duration::hours(hours);
+            let at = |hours: i64| now + jiff::SignedDuration::from_hours(hours);
             let known: Vec<_> = known
                 .into_iter()
                 .map(|(class, overdue, soon)| (class.to_owned(), at(overdue), at(soon)))
@@ -1966,7 +1966,10 @@ async fn the_rotation_counts_come_from_both_databases() {
         .map(|kek| &kek.created_at)
         .chain(&ages.root_key)
     {
-        assert!((now - *made).abs() < time::Duration::minutes(5), "{made}");
+        assert!(
+            (now - *made).abs() < jiff::SignedDuration::from_mins(5),
+            "{made}"
+        );
     }
     assert!(ages.root_key.is_some(), "initialized");
     env.destroy().await.unwrap();

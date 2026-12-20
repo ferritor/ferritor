@@ -22,7 +22,7 @@ use ferritor_core::path::SecretPath;
 use ferritor_core::policy::{self, IdentityPattern, RowFields, Scope, SecretAction, SetEntry};
 use ferritor_datastore::Datastore;
 use ferritor_keystore::{PolicySnapshot, StoredPolicy};
-use time::OffsetDateTime;
+use jiff::Timestamp;
 
 use crate::authz::Target;
 
@@ -160,8 +160,8 @@ pub struct Verified {
     pub scope: Scope,
     pub description: String,
     pub version: u32,
-    pub created_at: OffsetDateTime,
-    pub updated_at: OffsetDateTime,
+    pub created_at: Timestamp,
+    pub updated_at: Timestamp,
 }
 
 /// A verified set: what the stored policies grant, by identity.
@@ -431,8 +431,8 @@ mod tests {
             ),
             description: String::new(),
             version: 1,
-            created_at: OffsetDateTime::UNIX_EPOCH,
-            updated_at: OffsetDateTime::UNIX_EPOCH,
+            created_at: Timestamp::UNIX_EPOCH,
+            updated_at: Timestamp::UNIX_EPOCH,
         }
     }
 

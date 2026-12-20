@@ -159,9 +159,8 @@ async fn login(
         .with_context(|| format!("writing {}", key_out.display()))?;
     std::fs::write(cert_out, &issued.certificate)
         .with_context(|| format!("writing {}", cert_out.display()))?;
-    let expires = time::OffsetDateTime::from(issued.not_after)
-        .format(&time::format_description::well_known::Rfc3339)
-        .unwrap_or_else(|_| "?".to_owned());
+    let expires = jiff::Timestamp::try_from(issued.not_after)
+        .map_or_else(|_| "?".to_owned(), |at| at.to_string());
     writeln!(out, "identity: {}\nexpires: {expires}", issued.identity)?;
     eprintln!(
         "Use it with --cert {} --key {} (or FERRITOR_CERT and FERRITOR_KEY) until it expires.",
@@ -623,7 +622,7 @@ async fn status(mut client: SystemClient, out: &mut impl Write) -> anyhow::Resul
     let status = reply.status.context("no status in the reply")?;
     print_status(out, &status)?;
     if status.initialized {
-        let now = time::OffsetDateTime::now_utc().unix_timestamp();
+        let now = jiff::Timestamp::now().as_second();
         let overdue = |due: i64| if now >= due { " (overdue)" } else { "" };
         if let Some(root) = &reply.root_key_rotation {
             writeln!(
@@ -1593,7 +1592,7 @@ async fn metadata(
         (None, _) => writeln!(out, "current version: none (every version is deleted)")?,
     }
     if let Some(due) = m.rotation_due_unix {
-        let overdue = time::OffsetDateTime::now_utc().unix_timestamp() >= due;
+        let overdue = jiff::Timestamp::now().as_second() >= due;
         let state = if overdue { " (overdue)" } else { "" };
         writeln!(out, "rotation due: {}{state}", utc(due))?;
     }
@@ -1640,15 +1639,15 @@ fn print_labels(out: &mut impl Write, labels: BTreeMap<String, String>) -> io::R
     Ok(())
 }
 
-/// A Unix time as RFC 3339, UTC; the raw number if it's out of range.
+/// A Unix time as RFC 3339, UTC; the raw number if it's out of range
+/// (RFC 3339's years are 0 to 9999: jiff would write an earlier one with a
+/// sign).
 pub(crate) fn utc(unix: i64) -> String {
-    time::OffsetDateTime::from_unix_timestamp(unix)
-        .ok()
-        .and_then(|t| {
-            t.format(&time::format_description::well_known::Rfc3339)
-                .ok()
-        })
-        .unwrap_or_else(|| unix.to_string())
+    const YEAR_0: i64 = -62_167_219_200;
+    (unix >= YEAR_0)
+        .then(|| jiff::Timestamp::from_second(unix).ok())
+        .flatten()
+        .map_or_else(|| unix.to_string(), |at| at.to_string())
 }
 
 /// `ferritor audit verify` found nothing broken, but not every entry is

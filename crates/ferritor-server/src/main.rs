@@ -37,11 +37,11 @@ use ferritor_server::tls;
 use ferritor_server::tls::{CrlChange, PreparedCertificate, PreparedCrls, ServerTls};
 use ferritor_server::watch::Watch;
 use ferritor_server::{error_chain, grpc, http, keyring, metrics};
+use jiff::Timestamp;
 use secrecy::{ExposeSecret, SecretString};
 use sqlx::migrate::Migrator;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use sqlx::{Connection, PgConnection, PgPool};
-use time::OffsetDateTime;
 use tokio::net::TcpListener;
 use tokio::signal::unix::{Signal, SignalKind, signal};
 use tokio::sync::oneshot;
@@ -1225,7 +1225,7 @@ async fn warn_when_crls_go_stale(tls: ServerTls) {
     loop {
         ticks.tick().await;
         let crls = tls.crls().unwrap_or_default();
-        let now = OffsetDateTime::now_utc().unix_timestamp();
+        let now = Timestamp::now().as_second();
         for stale in watch.check(&crls, now) {
             tracing::warn!(
                 issuer = stale.issuer,
@@ -1324,7 +1324,7 @@ async fn count_rotation_periodically(
     loop {
         every.tick().await;
         let policy = rotation.policy();
-        let now = time::OffsetDateTime::now_utc();
+        let now = jiff::Timestamp::now();
         match count_secrets(&store, &policy, now).await {
             Ok(tallies) => {
                 if tallies.unknown_class != unknown_before && tallies.unknown_class > 0 {
@@ -1367,7 +1367,7 @@ async fn count_rotation_periodically(
 async fn count_secrets(
     store: &Datastore,
     policy: &ferritor_server::rotation::Policy,
-    now: time::OffsetDateTime,
+    now: jiff::Timestamp,
 ) -> Result<SecretTallies, ferritor_datastore::DatastoreError> {
     let cutoffs = ferritor_server::rotation::secret_cutoffs(policy, now);
     let known: Vec<_> = cutoffs

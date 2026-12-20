@@ -171,12 +171,12 @@ pub fn identity(
     if let (Some(true), Some(trust)) = (workload_issued, workload) {
         let validity = cert.validity();
         let not_before = validity.not_before.timestamp();
-        let issued_at = not_before.saturating_add(crate::identity::ca::BACKDATE.whole_seconds());
+        let issued_at = not_before.saturating_add(crate::identity::ca::BACKDATE.as_secs());
         // Never longer than ferritor issues: one that is was signed by a key
         // that left ferritor (stolen before it was revoked or retired).
         let longest = i64::try_from(crate::identity::MAX_LIFETIME.as_secs())
             .unwrap_or(i64::MAX)
-            .saturating_add(crate::identity::ca::BACKDATE.whole_seconds());
+            .saturating_add(crate::identity::ca::BACKDATE.as_secs());
         let lifetime = validity.not_after.timestamp().saturating_sub(not_before);
         if lifetime > longest || !trust.admits(&identity, issued_at) {
             return Err(IdentityError::Revoked);

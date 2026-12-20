@@ -6,10 +6,10 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use jiff::Timestamp;
 use ring::rand::SystemRandom;
 use ring::signature::{Ed25519KeyPair, KeyPair as _};
 use serde_json::{Value, json};
-use time::OffsetDateTime;
 
 use crate::TestResult;
 
@@ -47,7 +47,7 @@ impl TokenIssuer {
     /// A token with `claims` on top of valid `iss`, `aud`, `iat` and `exp`
     /// (ten minutes).
     pub fn token(&self, claims: &Value) -> TestResult<String> {
-        let now = OffsetDateTime::now_utc().unix_timestamp();
+        let now = Timestamp::now().as_second();
         let mut body = json!({"iss": ISS, "aud": AUDIENCE, "iat": now, "exp": now + 600});
         if let (Some(body), Some(extra)) = (body.as_object_mut(), claims.as_object()) {
             body.extend(extra.clone());

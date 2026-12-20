@@ -31,8 +31,8 @@ use ferritor_core::messages::reason;
 use ferritor_core::path::SecretPath;
 use ferritor_core::proto::v1 as pb;
 use ferritor_core::proto::v1::secrets_service_client::SecretsServiceClient;
+use jiff::Timestamp;
 use sha2::{Digest as _, Sha256};
-use time::OffsetDateTime;
 use tonic::{Code, Request, Response, Status};
 use zeroize::Zeroizing;
 
@@ -500,7 +500,7 @@ impl Provider {
     async fn mount_volume(
         &self,
         volume: &Volume,
-        expires: Option<OffsetDateTime>,
+        expires: Option<Timestamp>,
         now: Instant,
     ) -> Result<proto::MountResponse, Failed> {
         // The identity and the client from the same server settings: a
@@ -905,7 +905,7 @@ impl Provider {
     async fn identity(
         &self,
         volume: &Volume,
-        expires: Option<OffsetDateTime>,
+        expires: Option<Timestamp>,
         now: Instant,
     ) -> Result<(String, u64), Failed> {
         let key = hash(&volume.token);
@@ -937,7 +937,7 @@ impl Provider {
         &self,
         volume: &Volume,
         key: TokenHash,
-        expires: Option<OffsetDateTime>,
+        expires: Option<Timestamp>,
         now: Instant,
     ) -> Result<(String, u64), Failed> {
         let previous = {
@@ -960,7 +960,7 @@ impl Provider {
                 metrics::provider().exchange("issued");
                 let identity = issued.identity.clone();
                 let until = expires
-                    .map(SystemTime::from)
+                    .and_then(|at| SystemTime::try_from(at).ok())
                     .unwrap_or(issued.not_after)
                     .min(issued.not_after.max(SystemTime::now()));
                 tracing::info!(pod = volume.pod, identity, "the pod's token exchanged");

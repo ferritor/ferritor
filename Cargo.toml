@@ -73,6 +73,11 @@ hmac = "0.13.0"
 http-body-util = "0.1.5"
 hyper = { version = "1.13.1", features = ["client", "http1", "http2"] }
 hyper-util = { version = "0.1.22", features = ["tokio"] }
+# Times everywhere ferritor computes or prints one, in UTC only: no time
+# zone database. Postgres's `timestamptz` through jiff-sqlx (each store
+# crate's sqlx.toml maps it).
+jiff = { version = "1.1.1", default-features = false, features = ["std"] }
+jiff-sqlx = { version = "1.0.0", features = ["postgres"] }
 # The public CA roots for fetching a token issuer's keys (identity), unless a
 # private CA is configured; the same crate the metrics exporter uses.
 webpki-roots = "1.0.12"
@@ -103,9 +108,8 @@ serde_json = "1.0.157"
 # Query strings with a repeated parameter (`?label=…&label=…`).
 serde_urlencoded = "0.7.1"
 sha2 = "0.11.3"
-sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "postgres", "macros", "migrate", "sqlx-toml", "uuid", "time", "json"] }
+sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "postgres", "macros", "migrate", "sqlx-toml", "uuid", "json"] }
 thiserror = "2.0.21"
-time = "0.3.55"
 tokio = { version = "1.54.2", features = ["full"] }
 # The same crate and crypto provider tonic uses (aws-lc-rs: ring has no
 # post-quantum key exchange, X25519MLKEM768), so its connection info works on

@@ -31,8 +31,7 @@ use ferritor_core::messages::reason;
 use ferritor_core::path::SecretPath;
 use ferritor_core::proto::v1 as pb;
 use ferritor_core::proto::v1::secrets_service_client::SecretsServiceClient;
-use time::OffsetDateTime;
-use time::format_description::well_known::Rfc3339;
+use jiff::Timestamp;
 use tonic::Code;
 use zeroize::Zeroizing;
 
@@ -671,7 +670,7 @@ pub struct Agent {
     retry: Option<(Instant, Duration)>,
     /// When the next regular round is due.
     next_round: Option<Instant>,
-    last_success: Option<OffsetDateTime>,
+    last_success: Option<Timestamp>,
     last_error: Option<String>,
     jitter: Jitter,
     /// `[metrics]` as the agent started: a reload can't change it.
@@ -1015,7 +1014,7 @@ impl Agent {
         match self.fetch(now, &mut round).await {
             Ok(()) => {
                 self.retry = None;
-                self.last_success = Some(OffsetDateTime::now_utc());
+                self.last_success = Some(Timestamp::now());
                 self.last_error = None;
             }
             Err(failure) => {
@@ -1606,11 +1605,7 @@ struct InputStatus<'a> {
     refused: Option<Revoked>,
 }
 
-fn write_status(
-    output: &OutputState,
-    last_success: Option<OffsetDateTime>,
-    last_error: Option<&str>,
-) {
+fn write_status(output: &OutputState, last_success: Option<Timestamp>, last_error: Option<&str>) {
     let reads = |file: &'_ FileState| {
         file.reads
             .iter()
@@ -1652,7 +1647,7 @@ fn write_status(
         }
     }
     let status = Status {
-        last_success: last_success.and_then(|t| t.format(&Rfc3339).ok()),
+        last_success: last_success.map(|t| t.to_string()),
         last_error,
         rendered: output.written,
         secrets,

@@ -24,7 +24,7 @@ use std::time::{Duration, Instant};
 use http_body_util::{BodyExt as _, Empty, Limited};
 use hyper::body::Bytes;
 use hyper_util::rt::TokioIo;
-use time::OffsetDateTime;
+use jiff::Timestamp;
 use tokio_rustls::TlsConnector;
 use tokio_rustls::rustls::pki_types::pem::PemObject as _;
 use tokio_rustls::rustls::pki_types::{CertificateDer, ServerName};
@@ -399,7 +399,7 @@ pub struct Exchange {
 pub struct Issued {
     pub certificate: Vec<u8>,
     pub identity: String,
-    pub not_after: OffsetDateTime,
+    pub not_after: Timestamp,
 }
 
 /// Every issuer's keys (`all`, in order), and the URL issuers' caches kept
@@ -717,8 +717,8 @@ impl Exchange {
         token: &str,
         csr: &[u8],
     ) -> Result<(String, Issued), (Option<String>, ExchangeError)> {
-        let now = OffsetDateTime::now_utc();
-        let verified = verify_refetching(state, token, now.unix_timestamp()).await?;
+        let now = Timestamp::now();
+        let verified = verify_refetching(state, token, now.as_second()).await?;
         let issuer = &state.identity.issuers[verified.issuer];
         let name = Some(issuer.name.clone());
         let mapped = mapping::map(&issuer.mappings, &verified.claims)
@@ -753,18 +753,19 @@ impl Exchange {
             .active
             .clone()
             .ok_or((name.clone(), ExchangeError::NoIssuingKey))?;
-        let lifetime = time::Duration::try_from(issuer.lifetime(state.identity.lifetime))
-            .unwrap_or(time::Duration::HOUR);
-        let expires = OffsetDateTime::from_unix_timestamp(verified.expires)
+        let lifetime = jiff::SignedDuration::try_from(issuer.lifetime(state.identity.lifetime))
+            .unwrap_or(jiff::SignedDuration::from_hours(1));
+        let expires = Timestamp::from_second(verified.expires)
             .map_err(|_| (name.clone(), ExchangeError::Token(TokenError::Expired)))?;
         // A workload's certificate never outlives its token; a person's
         // (a `login` issuer's) does: an ID token lives minutes, a working
         // session hours. The token was valid just now (`verify`), and the
         // revocations below apply to it as to any other.
+        let lived = now.checked_add(lifetime).unwrap_or(Timestamp::MAX);
         let not_after = if issuer.login {
-            now + lifetime
+            lived
         } else {
-            (now + lifetime).min(expires)
+            lived.min(expires)
         };
         if not_after <= now {
             return Err((name, ExchangeError::Token(TokenError::Expired)));
@@ -1191,7 +1192,7 @@ mod tests {
             keys: vec![Arc::clone(&keys)],
         };
         let token = issuing.token(&serde_json::json!({"sub": "x"})).unwrap();
-        let now = OffsetDateTime::now_utc().unix_timestamp();
+        let now = Timestamp::now().as_second();
         // Keys without the token's, the last fetch long enough ago.
         let none_of_its = |keys: &IssuerKeys| {
             keys.publish(keys.start(), loaded(&Arc::new(Jwks::default()), b"ca 1"));

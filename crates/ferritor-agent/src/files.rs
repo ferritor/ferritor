@@ -454,16 +454,16 @@ impl Writer {
     /// repeats a value.
     fn generation_name(&mut self) -> String {
         self.sequence += 1;
-        let now = time::OffsetDateTime::now_utc();
+        let now = jiff::tz::Offset::UTC.to_datetime(jiff::Timestamp::now());
         format!(
             "..{:04}_{:02}_{:02}_{:02}_{:02}_{:02}.{:09}.{}",
             now.year(),
-            u8::from(now.month()),
+            now.month(),
             now.day(),
             now.hour(),
             now.minute(),
             now.second(),
-            now.nanosecond(),
+            now.subsec_nanosecond(),
             self.sequence
         )
     }

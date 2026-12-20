@@ -9,7 +9,7 @@ use std::sync::{Arc, PoisonError, RwLock};
 
 use ferritor_core::path::SecretPath;
 use ferritor_keystore::IssuingKeyState;
-use time::OffsetDateTime;
+use jiff::Timestamp;
 use x509_parser::prelude::{FromDer, X509Certificate};
 
 use super::{Identity, MAX_LIFETIME};
@@ -96,8 +96,9 @@ impl WorkloadTrust for Trust {
             }
             return seen;
         };
-        let now = OffsetDateTime::now_utc();
-        let window = time::Duration::try_from(MAX_LIFETIME).unwrap_or(time::Duration::DAY);
+        let now = Timestamp::now();
+        let window = jiff::SignedDuration::try_from(MAX_LIFETIME)
+            .unwrap_or(jiff::SignedDuration::from_hours(24));
         let cas = keyring
             .issuing()
             .stored
@@ -109,7 +110,9 @@ impl WorkloadTrust for Trust {
                 // valid anyway.
                 let trusted = match key.state {
                     IssuingKeyState::Active => true,
-                    IssuingKeyState::Retired => key.retired_at.is_some_and(|at| now < at + window),
+                    IssuingKeyState::Retired => key
+                        .retired_at
+                        .is_some_and(|at| now < at.checked_add(window).unwrap_or(Timestamp::MAX)),
                     IssuingKeyState::Revoked => false,
                 };
                 Some(WorkloadCa {

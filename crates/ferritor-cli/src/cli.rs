@@ -213,11 +213,11 @@ pub enum Command {
         /// The period's start: `2026-10-01` (midnight UTC) or an RFC 3339
         /// time.
         #[arg(long, value_parser = parse_time)]
-        since: time::OffsetDateTime,
+        since: crate::report::Given,
         /// The period's end, excluded (same forms). Default: the logs' last
         /// entry.
         #[arg(long, value_parser = parse_time)]
-        until: Option<time::OffsetDateTime>,
+        until: Option<crate::report::Given>,
         /// An audit log file (repeatable: every server's, every rotated
         /// file of the period; `.gz` not read, decompress first).
         #[arg(long = "audit-log", required = true, value_name = "FILE")]
@@ -564,15 +564,9 @@ pub enum ReportFormat {
 }
 
 /// `2026-10-01` (midnight UTC) or an RFC 3339 time.
-fn parse_time(arg: &str) -> Result<time::OffsetDateTime, String> {
-    use time::format_description::well_known::Rfc3339;
-    if let Ok(at) = time::OffsetDateTime::parse(arg, &Rfc3339) {
-        return Ok(at);
-    }
-    let format = time::macros::format_description!("[year]-[month]-[day]");
-    time::Date::parse(arg, &format)
-        .map(|day| day.midnight().assume_utc())
-        .map_err(|_| format!("`{arg}` is neither a date (2026-10-01) nor an RFC 3339 time"))
+fn parse_time(arg: &str) -> Result<crate::report::Given, String> {
+    crate::report::Given::parse(arg)
+        .ok_or_else(|| format!("`{arg}` is neither a date (2026-10-01) nor an RFC 3339 time"))
 }
 
 /// `ferritor policy review`'s output.

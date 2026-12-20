@@ -36,8 +36,8 @@ use ferritor_server::{grpc, tls};
 use ferritor_testkit::jwt::{AUDIENCE, ISS, TokenIssuer};
 use ferritor_testkit::pki::Ca;
 use ferritor_testkit::{Captured, TestDatabase, TestResult};
+use jiff::Timestamp;
 use serde_json::{Value, json};
-use time::OffsetDateTime;
 use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
 use tonic::Code;
@@ -537,7 +537,7 @@ async fn a_prepared_identity_changes_nothing_until_applied() {
     env.put(&acme).await.unwrap();
     let mut acme_open = env.secrets(Some(&acme)).unwrap();
     Env::get(&mut acme_open).await.unwrap();
-    let issued = OffsetDateTime::now_utc().unix_timestamp();
+    let issued = Timestamp::now().as_second();
 
     let mut config = identity(&env.issuing, env.exchange_addr).unwrap();
     config.issuers[0].not_before = Some(issued + 5);
@@ -605,7 +605,7 @@ async fn removing_an_issuer_or_a_cutoff_refuses_what_it_issued() {
     let mut other_open = env.secrets(Some(&other)).unwrap();
     Env::get(&mut acme_open).await.unwrap();
     Env::get(&mut other_open).await.unwrap();
-    let issued = OffsetDateTime::now_utc().unix_timestamp();
+    let issued = Timestamp::now().as_second();
 
     // One identity's cutoff: only its certificates issued before it.
     let mut config = identity(&env.issuing, env.exchange_addr).unwrap();
@@ -698,7 +698,7 @@ async fn a_ca_written_into_the_keys_database_is_never_trusted() {
     use ferritor_server::identity::ca::{self, IssuingCa};
 
     let env = Env::start().await.unwrap();
-    let now = OffsetDateTime::now_utc();
+    let now = Timestamp::now();
     let (pkcs8, certificate) = ca::generate(9, now).unwrap();
     let forged = IssuingCa::load(9, &pkcs8, &certificate).unwrap();
     sqlx::query(
@@ -716,7 +716,12 @@ async fn a_ca_written_into_the_keys_database_is_never_trusted() {
         .unwrap();
     let identity = SecretPath::parse("ci/acme/deploy").unwrap();
     let issued = forged
-        .issue(csr.der(), &identity, now, now + time::Duration::hours(1))
+        .issue(
+            csr.der(),
+            &identity,
+            now,
+            now + jiff::SignedDuration::from_hours(1),
+        )
         .unwrap();
     let workload = Workload {
         cert: certificate_pem(&issued.certificate),
@@ -762,7 +767,7 @@ async fn a_certificate_longer_than_any_ferritor_issues_is_refused() {
         .active
         .clone()
         .unwrap();
-    let now = OffsetDateTime::now_utc();
+    let now = Timestamp::now();
     let identity = SecretPath::parse("ci/acme/deploy").unwrap();
     let workload = |days: i64| {
         let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
@@ -770,7 +775,12 @@ async fn a_certificate_longer_than_any_ferritor_issues_is_refused() {
             .serialize_request(&key)
             .unwrap();
         let issued = ca
-            .issue(csr.der(), &identity, now, now + time::Duration::days(days))
+            .issue(
+                csr.der(),
+                &identity,
+                now,
+                now + jiff::SignedDuration::from_hours(days * 24),
+            )
             .unwrap();
         Workload {
             cert: certificate_pem(&issued.certificate),
@@ -950,7 +960,7 @@ async fn an_issuers_exchange_burst_is_configurable() {
 fn lasts(workload: &Workload) -> TestResult<i64> {
     let (_, pem) = x509_parser::pem::parse_x509_pem(workload.cert.as_bytes())?;
     let cert = pem.parse_x509()?;
-    Ok(cert.validity().not_after.timestamp() - OffsetDateTime::now_utc().unix_timestamp())
+    Ok(cert.validity().not_after.timestamp() - Timestamp::now().as_second())
 }
 
 /// A workload's certificate never outlives its token; a person's (a
@@ -960,7 +970,7 @@ fn lasts(workload: &Workload) -> TestResult<i64> {
 #[tokio::test]
 async fn a_login_issuers_certificate_outlives_the_token() {
     let env = Env::start().await.unwrap();
-    let now = OffsetDateTime::now_utc().unix_timestamp();
+    let now = Timestamp::now().as_second();
     let token = env
         .issuing
         .token(&json!({"repository_owner": "acme", "exp": now + 300}))
@@ -1058,7 +1068,7 @@ async fn a_group_maps_a_person_to_an_identity_of_their_own() {
 #[tokio::test]
 async fn a_cutoff_refuses_a_persons_earlier_token() {
     let env = Env::start().await.unwrap();
-    let now = OffsetDateTime::now_utc().unix_timestamp();
+    let now = Timestamp::now().as_second();
     let before = env
         .issuing
         .token(&json!({"repository_owner": "acme", "iat": now - 120}))

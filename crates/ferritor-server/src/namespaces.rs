@@ -50,7 +50,7 @@ use ferritor_core::messages::SEALED;
 use ferritor_core::path::{self, Namespace};
 use ferritor_datastore::{Datastore, DatastoreError, Reclaimed};
 use ferritor_keystore::{DeletedNamespace, KekState, KeystoreError, NamespaceState};
-use time::OffsetDateTime;
+use jiff::Timestamp;
 
 use crate::keyring::{self, MismatchError};
 use crate::seal::{Seal, SealError};
@@ -142,10 +142,10 @@ impl From<MismatchError> for NamespaceError {
 pub struct NamespaceInfo {
     pub name: Namespace,
     pub state: NamespaceState,
-    pub created_at: OffsetDateTime,
-    pub deleted_at: Option<OffsetDateTime>,
+    pub created_at: Timestamp,
+    pub deleted_at: Option<Timestamp>,
     pub labels: Labels,
-    pub labels_updated_at: Option<OffsetDateTime>,
+    pub labels_updated_at: Option<Timestamp>,
     /// Its KEKs and their states, by version.
     pub keks: Vec<(u32, KekState)>,
     /// Its KEK floor in the data database.
