@@ -465,7 +465,9 @@ refuse now while a reload's `[[policy]]` waits (below).
 
 A table's certificate and CRLs are read and checked first, then put in
 force. A new table goes in whole, its certificate first, so one expiring
-as it goes in leaves the table in force, CRLs included: one whose
+as it goes in leaves the table in force, CRLs included, its files read
+again (a revocation published in a CRL file both tables name still goes
+in): one whose
 certificate or CRL file doesn't load (a CRL from another CA, a key that
 isn't the certificate's) leaves the one in force too, each logged and
 audited. Of the table in force, each part goes in on its own, the CRLs
@@ -489,7 +491,11 @@ waits, and so does a new `[tls]` table it came with. Change them in two
 reloads, narrowing first: a `[[policy]]` with only the grants both the old
 and the new give, and CRLs refusing every certificate either the old or the
 new refuses; then the new `[[policy]]` and CRLs, which from there only widen,
-so neither order lets in what the new pair refuses. While a reload's `[[policy]]` doesn't go in, its CRLs go
+so neither order lets in what the new pair refuses. Leave the first in force
+longer than a request takes before the second: a request is checked against
+the CRLs when it arrives and decided by the rules a moment later, so one in
+flight across both could pair the old CRLs with the new rules
+([known gaps](/concepts/security#known-gaps)). While a reload's `[[policy]]` doesn't go in, its CRLs go
 in only if they let in nothing they refuse now: the grants it took away may
 be what made that safe. A `[[policy]]` that only gives grants took none, so
 its CRLs go in either way; one that didn't load at all counts as taking
@@ -500,10 +506,10 @@ still be checked against one and decided by the other
 This order is the server's own: until a rolling upgrade has replaced every
 server, an older one may put a `[[policy]]` in before the CRLs it came
 with. The same two reloads are safe there too, each in force on every
-server before the next: in either order, while the first lands nothing is
+server (and for longer than a request takes) before the next: in either order, while the first lands nothing is
 let in that the pair before it refused, and while the second lands nothing
-that the new pair refuses, so nothing either the old or the new pair
-refuses.
+that the new pair refuses, so nothing that both the old and the new pair
+refuse.
 
 What the server refused (a `[[policy]]` or `[identity]` held back, a
 `[tls]` left as it was, a `[quota]` that didn't check out) stays as it was

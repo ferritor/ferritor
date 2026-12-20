@@ -493,7 +493,7 @@ async fn fetch_urls(identity: &Identity, keys: &[Arc<IssuerKeys>]) {
 
 /// The cache `state` holds for `issuer`, to keep over a reload: its own
 /// (never another issuer's at the same URL, which may have none), with
-/// keys verified with the CA as it is now or none yet, only if the issuer is unchanged (its `iss` and source, and
+/// keys verified with the CA as it is now, only if the issuer is unchanged (its `iss` and source, and
 /// what its tokens may buy: keys the platform just removed mustn't get a
 /// certificate under a new mapping or audience before the fetch), and the
 /// CA file's content is what they were fetched with; with the digest of
@@ -522,11 +522,12 @@ fn keys_to_keep(
         Some(loaded) => {
             (loaded.ca == ca_now || loaded.seen > seen).then(|| (Arc::clone(keys), ca_now, seen))
         }
-        // None yet: kept all the same, so a first fetch still running
-        // lands where the tokens are verified (and keeps its keys only if
-        // the CA it verified them with is this one, or one it found in
-        // place after this look: [`IssuerKeys::keep_only`]).
-        None => Some((Arc::clone(keys), ca_now, seen)),
+        // None yet: nothing to keep, so a new cache, filled by the
+        // reload's own fetch under the CA as it is then. A first fetch
+        // still running lands in the old one: its CA file may be replaced
+        // after its last look and this one, and nothing it verified may
+        // come into the reload's cache.
+        None => None,
     }
 }
 

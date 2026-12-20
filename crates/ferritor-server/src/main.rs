@@ -597,24 +597,6 @@ async fn keep_reloading(
                 }
             }
         }
-        // While this reload's [[policy]] doesn't go in, its CRLs never let
-        // in a certificate refused now: the grants it took away may be what
-        // made that safe (one only giving grants took none). Refusing more
-        // goes in whatever the policy does.
-        if (!policy_goes_in || policy.is_err())
-            && !policy_only_gives
-            && let (Some(tls), Some(plan)) = (&tls, &mut tls_plan)
-            && plan
-                .crls
-                .take_if(|crls| crls.change_from(tls) != CrlChange::Tightens)
-                .is_some()
-        {
-            let error = "not reloaded: it would let in client certificates refused now, and \
-                         the [[policy]] it came with didn't go in"
-                .to_owned();
-            tracing::error!(%error, "CRL NOT RELOADED: still checking against the previous one");
-            gate.revocation_reloaded(Err(error));
-        }
         // A new table's certificate first, before anything else of this
         // reload, whichever order the CRLs and the grants take: one that
         // expired as it went in leaves the table in force, its CRLs too,
@@ -638,6 +620,30 @@ async fn keep_reloading(
                         .to_owned(),
                 );
             }
+            // The table in force stays: its files read again, so a
+            // revocation published there (a CRL file both tables name, say)
+            // still goes in, under the hold below.
+            if let (Some(tls), Some(plan)) = (&tls, &mut tls_plan) {
+                *plan = stage_in_force(tls_in_force.as_ref(), tls, &gate, &mut read);
+            }
+        }
+        // While this reload's [[policy]] doesn't go in, its CRLs never let
+        // in a certificate refused now: the grants it took away may be what
+        // made that safe (one only giving grants took none). Refusing more
+        // goes in whatever the policy does.
+        if (!policy_goes_in || policy.is_err())
+            && !policy_only_gives
+            && let (Some(tls), Some(plan)) = (&tls, &mut tls_plan)
+            && plan
+                .crls
+                .take_if(|crls| crls.change_from(tls) != CrlChange::Tightens)
+                .is_some()
+        {
+            let error = "not reloaded: it would let in client certificates refused now, and \
+                         the [[policy]] it came with didn't go in"
+                .to_owned();
+            tracing::error!(%error, "CRL NOT RELOADED: still checking against the previous one");
+            gate.revocation_reloaded(Err(error));
         }
         let commit_rest = |plan: &mut Option<TlsPlan>| {
             if let (Some(tls), Some(plan)) = (&tls, plan) {
@@ -951,7 +957,8 @@ fn stage_tls(table: &TlsSettings, tls: &ServerTls, files: &mut WatchedFiles) -> 
 
 /// Presents a new table's certificate, before the rest of the reload:
 /// whether it went in. One that expired since it was read takes nothing of
-/// the table in (its CRLs dropped from the plan, audited as not reloaded).
+/// the table in (its CRLs dropped from the plan, audited as not reloaded):
+/// the caller stages the table in force again in its place.
 fn commit_new_certificate(plan: &mut TlsPlan, tls: &ServerTls, gate: &Gate) -> bool {
     let Some(certificate) = plan.certificate.take() else {
         plan.crls = None;
