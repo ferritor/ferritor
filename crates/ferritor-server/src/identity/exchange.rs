@@ -127,6 +127,11 @@ struct Published {
     /// after (`None`: unreadable). A load that started before it publishes
     /// keys only if that CA verified them.
     failed: Option<(u64, Option<Option<[u8; 32]>>)>,
+    /// The CA a reload kept this cache with ([`IssuerKeys::keep_only`]),
+    /// and the last load started by then: such a load publishes keys only
+    /// if that CA verified them (a fetch still running under a CA replaced
+    /// since mustn't land after the reload).
+    accepted: Option<(u64, Option<[u8; 32]>)>,
 }
 
 /// One issuer's keys, as currently loaded. Shared by a reload that keeps
@@ -146,6 +151,7 @@ impl IssuerKeys {
                 started: 0,
                 loaded: None,
                 failed: None,
+                accepted: None,
             }),
             loads: AtomicU64::new(0),
             fetched: Mutex::new(None),
@@ -172,6 +178,8 @@ impl IssuerKeys {
         let mut current = self.current.write().unwrap_or_else(PoisonError::into_inner);
         let shut_out = current.failed.is_some_and(|(failed, ca)| {
             started < failed && loaded.as_ref().is_some_and(|loaded| Some(loaded.ca) != ca)
+        }) || current.accepted.is_some_and(|(by, ca)| {
+            started <= by && loaded.as_ref().is_some_and(|loaded| loaded.ca != ca)
         });
         if current.started < started && !shut_out {
             current.started = started;
@@ -179,11 +187,13 @@ impl IssuerKeys {
         }
     }
 
-    /// Drops the keys unless the CA with digest `ca` verified them: a
-    /// reload kept this cache having checked that CA, and a load under
-    /// another may have published since.
+    /// Drops the keys unless the CA with digest `ca` verified them, and
+    /// shuts out any load already started that would publish keys another
+    /// verified: a reload kept this cache having checked that CA, and a
+    /// load under another may have published since, or be about to.
     fn keep_only(&self, ca: Option<[u8; 32]>) {
         let mut current = self.current.write().unwrap_or_else(PoisonError::into_inner);
+        current.accepted = Some((self.loads.load(Ordering::SeqCst), ca));
         if current
             .loaded
             .as_ref()
@@ -195,7 +205,7 @@ impl IssuerKeys {
 
     /// The order of a load starting now, from 1.
     fn start(&self) -> u64 {
-        self.loads.fetch_add(1, Ordering::Relaxed).saturating_add(1)
+        self.loads.fetch_add(1, Ordering::SeqCst).saturating_add(1)
     }
 
     /// Loads the keys from their file, read through `files`; on failure
@@ -447,8 +457,8 @@ async fn fetch_urls(identity: &Identity, keys: &[Arc<IssuerKeys>]) {
 }
 
 /// The cache `state` holds for `issuer`, to keep over a reload: its own
-/// (never another issuer's at the same URL, which may have none), only
-/// with keys, only if the issuer is unchanged (its `iss` and source, and
+/// (never another issuer's at the same URL, which may have none), with
+/// keys verified with the CA as it is now or none yet, only if the issuer is unchanged (its `iss` and source, and
 /// what its tokens may buy: keys the platform just removed mustn't get a
 /// certificate under a new mapping or audience before the fetch), and the
 /// CA file's content is what they were fetched with; with the digest of
@@ -464,12 +474,17 @@ fn keys_to_keep(
         .iter()
         .zip(&state.keys)
         .find(|(before, _)| *before == issuer)?;
-    let loaded = keys.loaded()?;
     let ca_now = match ca {
         Some(path) => Some(digest(&read_regular_within_limit(path).ok()?)),
         None => None,
     };
-    (loaded.ca == ca_now).then(|| (Arc::clone(keys), ca_now))
+    match keys.loaded() {
+        Some(loaded) => (loaded.ca == ca_now).then(|| (Arc::clone(keys), ca_now)),
+        // None yet: kept all the same, so a first fetch still running
+        // lands where the tokens are verified (and keeps its keys only if
+        // the CA it verified them with is this one, [`PreparedKeys`]).
+        None => Some((Arc::clone(keys), ca_now)),
+    }
 }
 
 impl Exchange {
@@ -1215,5 +1230,24 @@ mod tests {
         keys.failed(11, ca(b"b"));
         keys.failed(10, ca(b"a"));
         assert!(keys.current().is_some());
+    }
+
+    /// A reload keeping a cache with no keys yet keeps it for the CA it
+    /// checked: a first fetch already running publishes into it only keys
+    /// that CA verified; one started after the reload is judged as ever.
+    #[test]
+    fn a_kept_cache_takes_late_keys_only_from_the_ca_it_was_kept_with() {
+        let keys = IssuerKeys::new(JwksSource::File("unused".into()));
+        let jwks = Arc::new(Jwks::default());
+        let running = keys.start();
+        keys.keep_only(Some(digest(b"b")));
+        keys.publish(running, loaded(&jwks, b"a"));
+        assert!(keys.current().is_none(), "verified with the CA replaced");
+        keys.publish(running, loaded(&jwks, b"b"));
+        assert!(Arc::ptr_eq(&keys.current().unwrap(), &jwks));
+        let after = keys.start();
+        let newer = Arc::new(Jwks::default());
+        keys.publish(after, loaded(&newer, b"c"));
+        assert!(Arc::ptr_eq(&keys.current().unwrap(), &newer));
     }
 }

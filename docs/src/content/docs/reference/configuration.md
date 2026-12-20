@@ -463,10 +463,12 @@ A certificate or CRL file rewritten in place isn't a change to `[tls]`:
 it's reloaded whatever the policy does.
 
 A table's certificate and CRLs are read and checked first, then put in
-force (the CRLs first). A new table goes in whole: one whose certificate
-or CRL file doesn't load (a CRL from another CA, a key that isn't the
-certificate's) leaves the one in force, each logged and audited. Of the
-table in force, each part goes in on its own: a renewed certificate never
+force. A new table goes in whole, its certificate first, so one expiring
+as it goes in leaves the table in force, CRLs included: one whose
+certificate or CRL file doesn't load (a CRL from another CA, a key that
+isn't the certificate's) leaves the one in force too, each logged and
+audited. Of the table in force, each part goes in on its own, the CRLs
+first: a renewed certificate never
 waits for a broken CRL file, nor a revocation for a broken certificate
 file. Every file is read before anything is checked, and the certificate's
 validity checked again as it goes in, so one that expires during a reload

@@ -615,32 +615,37 @@ async fn keep_reloading(
             tracing::error!(%error, "CRL NOT RELOADED: still checking against the previous one");
             gate.revocation_reloaded(Err(error));
         }
-        // Whether the table the plan asked for went in (or none was asked).
-        let mut commit_staged = |plan: &mut Option<TlsPlan>| {
-            let (Some(tls), Some(plan)) = (&tls, plan) else {
-                return true;
-            };
-            let whole = plan.table != tls_in_force;
-            let committed = commit_tls(plan, whole, tls, &gate);
-            if committed {
-                tls_in_force = plan.table.clone();
-            }
-            committed
+        // A new table's certificate first, before anything else of this
+        // reload, whichever order the CRLs and the grants take: one that
+        // expired as it went in leaves the table in force, its CRLs too,
+        // and a [[policy]] giving grants waits for them, as above.
+        let whole = tls.is_some()
+            && tls_plan
+                .as_ref()
+                .is_some_and(|plan| plan.table != tls_in_force);
+        let table_in = match (&tls, &mut tls_plan) {
+            (Some(tls), Some(plan)) if whole => commit_new_certificate(plan, tls, &gate),
+            _ => true,
         };
-        // A new table that didn't go in after all (its certificate expired
-        // as it went in) took its CRLs with it: a [[policy]] giving grants
-        // waits for them, as above. (One going in first only gave its CRLs
-        // the chance to refuse less: they still refuse as they did.)
-        if !policy_first
-            && !commit_staged(&mut tls_plan)
-            && let Ok(PolicyStep::Pending(Some(reloaded))) = &policy
-            && !in_force(reloaded, &gate)
-        {
-            policy = Err(
-                "not reloaded: this reload's [tls] didn't go in whole, and it allows what the \
-                 [[policy]] in force doesn't"
-                    .to_owned(),
-            );
+        if !table_in {
+            policy_first = false;
+            if let Ok(PolicyStep::Pending(Some(reloaded))) = &policy
+                && !in_force(reloaded, &gate)
+            {
+                policy = Err(
+                    "not reloaded: this reload's [tls] didn't go in whole, and it allows what \
+                     the [[policy]] in force doesn't"
+                        .to_owned(),
+                );
+            }
+        }
+        let commit_rest = |plan: &mut Option<TlsPlan>| {
+            if let (Some(tls), Some(plan)) = (&tls, plan) {
+                commit_tls(plan, tls, &gate);
+            }
+        };
+        if !policy_first {
+            commit_rest(&mut tls_plan);
         }
         // What went in: the [[policy]] (or was in already), and [identity].
         let (fetch, policy_in, identity_in) = match (policy, identity) {
@@ -726,7 +731,10 @@ async fn keep_reloading(
             }
         };
         if policy_first {
-            commit_staged(&mut tls_plan);
+            commit_rest(&mut tls_plan);
+        }
+        if table_in && let Some(plan) = &tls_plan {
+            tls_in_force = plan.table.clone();
         }
         // In a task of its own: a slow issuer holds up neither this
         // reload nor the next.
@@ -941,41 +949,50 @@ fn stage_tls(table: &TlsSettings, tls: &ServerTls, files: &mut WatchedFiles) -> 
     StagedTls { certificate, crls }
 }
 
-/// Puts a plan's staged parts in force, and logs and audits each; whether
-/// its table is the one in force now. A new table (`whole`) goes in whole:
-/// its certificate first, and if that expired since it was read, nothing
-/// (the table in force stays, its files as they were). The table in force,
-/// each part on its own, the CRLs first.
-fn commit_tls(plan: &mut TlsPlan, whole: bool, tls: &ServerTls, gate: &Gate) -> bool {
-    let expired = |e: tls::TlsSetupError| format!("expired since it was read: {}", error_chain(&e));
-    if whole {
-        let (Some(certificate), Some(crls)) = (plan.certificate.take(), plan.crls.take()) else {
-            return false;
-        };
-        match tls.commit_certificate(certificate).map_err(expired) {
-            Ok(fingerprint) => {
-                report_crls(Ok(tls.commit_crls(crls)), gate);
-                report_certificate(Ok(fingerprint), gate);
-                true
-            }
-            Err(error) => {
-                tracing::error!("[tls] NOT RELOADED: its certificate expired as it went in");
-                report_certificate(Err(error), gate);
-                report_crls(
-                    Err("not reloaded: the new [tls] table's certificate expired".to_owned()),
-                    gate,
-                );
-                false
-            }
+/// Presents a new table's certificate, before the rest of the reload:
+/// whether it went in. One that expired since it was read takes nothing of
+/// the table in (its CRLs dropped from the plan, audited as not reloaded).
+fn commit_new_certificate(plan: &mut TlsPlan, tls: &ServerTls, gate: &Gate) -> bool {
+    let Some(certificate) = plan.certificate.take() else {
+        plan.crls = None;
+        return false;
+    };
+    match tls.commit_certificate(certificate) {
+        Ok(fingerprint) => {
+            report_certificate(Ok(fingerprint), gate);
+            true
         }
-    } else {
-        if let Some(crls) = plan.crls.take() {
-            report_crls(Ok(tls.commit_crls(crls)), gate);
+        Err(error) => {
+            tracing::error!("[tls] NOT RELOADED: its certificate expired as it went in");
+            report_certificate(
+                Err(format!(
+                    "expired since it was read: {}",
+                    error_chain(&error)
+                )),
+                gate,
+            );
+            plan.crls = None;
+            report_crls(
+                Err("not reloaded: the new [tls] table's certificate expired".to_owned()),
+                gate,
+            );
+            false
         }
-        if let Some(certificate) = plan.certificate.take() {
-            report_certificate(tls.commit_certificate(certificate).map_err(expired), gate);
-        }
-        true
+    }
+}
+
+/// Puts a plan's staged parts left in force (the CRLs first), and logs and
+/// audits each.
+fn commit_tls(plan: &mut TlsPlan, tls: &ServerTls, gate: &Gate) {
+    if let Some(crls) = plan.crls.take() {
+        report_crls(Ok(tls.commit_crls(crls)), gate);
+    }
+    if let Some(certificate) = plan.certificate.take() {
+        report_certificate(
+            tls.commit_certificate(certificate)
+                .map_err(|e| format!("expired since it was read: {}", error_chain(&e))),
+            gate,
+        );
     }
 }
 
