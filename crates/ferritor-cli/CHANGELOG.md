@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.5.4](https://github.com/ferritor/ferritor/compare/ferritor-cli-v1.5.3...ferritor-cli-v1.5.4) - 2026-12-25
+
+### Other
+
+- update Cargo.toml dependencies
+
 ## [1.5.3](https://github.com/ferritor/ferritor/compare/ferritor-cli-v1.5.2...ferritor-cli-v1.5.3) - 2026-12-20
 
 ### Changed
