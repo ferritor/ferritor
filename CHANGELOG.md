@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.5.4](https://github.com/ferritor/ferritor/compare/v1.5.3...v1.5.4) - 2026-12-25
+
+### Fixed
+
+- dependencies updated
+
+### Other
+
+- update Cargo.toml dependencies
+- bump taiki-e/install-action
+
 ## [1.5.3](https://github.com/ferritor/ferritor/compare/v1.5.2...v1.5.3) - 2026-12-20
 
 ### Changed

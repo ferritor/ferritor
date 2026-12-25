@@ -29,8 +29,8 @@ a token request for your issuer's audience), init and unsealing.
 
 ```sh
 helm install ferritor deploy/helm/ferritor --namespace ferritor-system \
-  --set server.image.tag=1.5.3 \
-  --set csiProvider.image.tag=1.5.3 \
+  --set server.image.tag=1.5.4 \
+  --set csiProvider.image.tag=1.5.4 \
   --set-file csiProvider.ca=ca.pem
 ```
 
