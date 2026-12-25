@@ -11,7 +11,7 @@ edit it by hand.
 
 Licenses
 --------
-- MIT License: 350
+- MIT License: 349
 - Apache License 2.0: 38
 - Unicode License v3: 21
 - BSD 3-Clause "New" or "Revised" License: 6
@@ -233,10 +233,10 @@ Used by:
 Apache License 2.0
 
 Used by:
-- aws-sdk-kms 1.137.0
-- aws-sdk-sso 1.126.0
-- aws-sdk-ssooidc 1.128.0
-- aws-sdk-sts 1.134.0
+- aws-sdk-kms 1.139.0
+- aws-sdk-sso 1.127.0
+- aws-sdk-ssooidc 1.129.0
+- aws-sdk-sts 1.135.0
 
                                 Apache License
                            Version 2.0, January 2004
@@ -985,18 +985,18 @@ Used by:
 - aws-config 1.15.0
 - aws-credential-types 1.4.0
 - aws-runtime 1.12.0
-- aws-sigv4 1.7.1
+- aws-sigv4 1.7.2
 - aws-smithy-async 1.3.1
-- aws-smithy-http-client 1.6.1
-- aws-smithy-http 0.64.3
-- aws-smithy-json 0.65.2
-- aws-smithy-observability 0.3.1
+- aws-smithy-http-client 1.6.2
+- aws-smithy-http 0.64.4
+- aws-smithy-json 0.65.3
+- aws-smithy-observability 0.3.2
 - aws-smithy-query 0.64.1
 - aws-smithy-runtime-api-macros 1.2.0
-- aws-smithy-runtime-api 1.23.0
-- aws-smithy-runtime 1.17.1
-- aws-smithy-schema 1.3.1
-- aws-smithy-types 1.10.0
+- aws-smithy-runtime-api 1.23.1
+- aws-smithy-runtime 1.17.2
+- aws-smithy-schema 1.4.0
+- aws-smithy-types 1.10.1
 - aws-smithy-xml 0.64.3
 - aws-types 1.8.0
 - google-cloud-auth 1.20.0
@@ -1006,8 +1006,8 @@ Used by:
 - opentelemetry-otlp 0.33.1
 - opentelemetry 0.33.1
 - opentelemetry_sdk 0.33.1
-- rpassword 7.5.5
-- rtoolbox 0.0.6
+- rpassword 8.0.0
+- rtoolbox 0.0.8
 - ryu 1.0.23
 - sync_wrapper 1.0.3
 
@@ -3251,7 +3251,7 @@ DEALINGS IN THE SOFTWARE.
 MIT License
 
 Used by:
-- uuid 1.29.3
+- uuid 1.30.0
 
 Copyright (c) 2014 The Rust Project Developers
 Copyright (c) 2018 Ashley Mannix, Christopher Armstrong, Dylan DPC, Hunar Roop Kahlon
@@ -3909,7 +3909,7 @@ DEALINGS IN THE SOFTWARE.
 MIT License
 
 Used by:
-- cipher 0.5.2
+- cipher 0.5.3
 
 Copyright (c) 2016-2025 RustCrypto Developers
 
@@ -4504,7 +4504,7 @@ DEALINGS IN THE SOFTWARE.
 MIT License
 
 Used by:
-- smallvec 1.16.6
+- smallvec 1.16.7
 
 Copyright (c) 2018 The Servo Project Developers
 
@@ -6250,7 +6250,7 @@ SOFTWARE.
 MIT License
 
 Used by:
-- libc 0.2.191
+- libc 0.2.192
 
 Copyright (c) The Rust Project Developers
 
@@ -6379,39 +6379,6 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
-
---------------------------------------------------------------------------------
-MIT License
-
-Used by:
-- libmimalloc-sys 0.1.49
-- mimalloc 0.1.52
-
-Copyright 2019 Octavian Oncescu
-
-Permission is hereby granted, free of charge, to any
-person obtaining a copy of this software and associated
-documentation files (the "Software"), to deal in the
-Software without restriction, including without
-limitation the rights to use, copy, modify, merge,
-publish, distribute, sublicense, and/or sell copies of
-the Software, and to permit persons to whom the Software
-is furnished to do so, subject to the following
-conditions:
-
-The above copyright notice and this permission notice
-shall be included in all copies or substantial portions
-of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
-ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
-TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
-PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
-SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
-CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
-OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
-IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
-DEALINGS IN THE SOFTWARE.
 
 --------------------------------------------------------------------------------
 MIT License
@@ -6663,7 +6630,7 @@ SOFTWARE.
 MIT License
 
 Used by:
-- libmimalloc-sys 0.1.49
+- libmimalloc-sys 3.7.3
 
 MIT License
 
@@ -6990,6 +6957,7 @@ Used by:
 - base64-simd 0.8.0
 - chrono 0.4.46
 - libm 0.2.16
+- mimalloc 3.7.3
 - objc2-core-foundation 0.3.2
 - objc2-system-configuration 0.3.2
 - rcgen 0.14.12
@@ -7031,7 +6999,7 @@ MIT License
 Used by:
 - tokio-stream 0.1.19
 - tokio-util 0.7.20
-- tokio 1.54.2
+- tokio 1.55.0
 
 MIT License
 
@@ -7167,7 +7135,7 @@ Used by:
 - pin-project 1.2.0
 - proc-macro2 1.0.107
 - quote 1.0.47
-- rustix 1.1.6
+- rustix 1.1.7
 - rustversion 1.0.23
 - serde-untagged 0.1.9
 - serde 1.0.230
@@ -7178,9 +7146,9 @@ Used by:
 - syn 2.0.119
 - syn 3.0.10
 - thiserror-impl 1.0.69
-- thiserror-impl 2.0.21
+- thiserror-impl 2.0.24
 - thiserror 1.0.69
-- thiserror 2.0.21
+- thiserror 2.0.24
 - typeid 1.0.3
 - unicode-ident 1.0.27
 - vsss-rs 6.0.1
