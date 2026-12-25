@@ -314,6 +314,11 @@ So the server's static build allocates with mimalloc: reads within a few
 percent of glibc's, puts within the runs' spread (the second musl run's
 puts had a 28 ms p99 the others didn't).
 
+mimalloc 3.7.3 (from 0.1.52, the crate now Microsoft's own) measured the
+same (each static build, alternating, 50 connections for
+10 s, three runs each): `get_100` 80,840 to 81,130/s for both,
+`put_distinct` 10,640 to 10,850/s for both, p99 14 to 15 ms.
+
 ## Running them again
 
 Write the results here with the hardware and settings; numbers from another
