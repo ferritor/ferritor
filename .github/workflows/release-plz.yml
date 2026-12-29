@@ -48,7 +48,7 @@ jobs:
       && github.event_name == 'workflow_run'
       && github.event.workflow_run.event == 'push'
       && github.event.workflow_run.conclusion == 'success'
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 15
     environment: release-plz
     # GITHUB_TOKEN writes nothing here: the App's token tags and releases.
@@ -102,7 +102,7 @@ jobs:
       github.repository_owner == 'ferritor'
       && github.event_name == 'workflow_dispatch'
       && github.ref == 'refs/heads/main'
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 15
     environment: release-plz
     # GITHUB_TOKEN writes nothing here: the App's token pushes the branch
@@ -243,9 +243,9 @@ jobs:
       matrix:
         include:
           - arch: amd64
-            runner: ubuntu-24.04
+            runner: ubuntu-26.04
           - arch: arm64
-            runner: ubuntu-24.04-arm
+            runner: ubuntu-26.04-arm
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
     permissions:
@@ -386,7 +386,7 @@ jobs:
     name: CLI and agent archives (Windows)
     needs: [release, windows-binaries]
     if: needs.release.outputs.version != ''
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 15
     permissions:
       contents: read
@@ -437,7 +437,7 @@ jobs:
     name: CLI archives (macOS)
     needs: release
     if: needs.release.outputs.version != ''
-    runs-on: macos-15
+    runs-on: macos-26
     timeout-minutes: 30
     permissions:
       contents: read
@@ -485,7 +485,7 @@ jobs:
   image-tags:
     name: image tags
     needs: [release, images]
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 10
     permissions:
       packages: write # tag and sign on ghcr.io
@@ -552,7 +552,7 @@ jobs:
   release-assets:
     name: release assets, publish
     needs: [release, images, image-tags, cli-archives, cli-macos]
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 15
     permissions:
       contents: write # upload to the draft release, and publish it
