@@ -25,7 +25,7 @@
 # The base image is pinned by digest (the tag says what it was), like the
 # images in e2e/cluster.sh; its Rust version is CI's (.github/workflows/ci.yml).
 
-FROM docker.io/library/rust:1.100.0-slim-trixie@sha256:e9d95b74296f7126a83ae3d041aeaba1ff4c478f13abc5cc034fcf7c131c3d4a AS build
+FROM docker.io/library/rust:1.101.0-slim-trixie@sha256:dd77d35fe86fff5409f650e7af7a216f5d9aa7b13ce1f28d2c964335b6aacb4c AS build
 RUN apt-get update \
  && apt-get install -y --no-install-recommends musl-tools protobuf-compiler \
  && rm -rf /var/lib/apt/lists/*
