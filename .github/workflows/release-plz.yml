@@ -75,7 +75,7 @@ jobs:
           ref: ${{ github.event.workflow_run.head_sha }}
           fetch-depth: 0 # the whole history: tags and the commits since them
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@9522411a9bce8484da960823fc2f46e52f981f71 # 1.100.0
+      - uses: dtolnay/rust-toolchain@4c1076c8ca0c844a9e464ff36e47574445b0b40a # 1.101.0
       - id: release-plz
         uses: release-plz/action@9e6a522cd311cdbedafbbb111a9aa82d2f97f90b # v0.5.149
         with:
@@ -141,7 +141,7 @@ jobs:
               fi
               ;;
           esac
-      - uses: dtolnay/rust-toolchain@9522411a9bce8484da960823fc2f46e52f981f71 # 1.100.0
+      - uses: dtolnay/rust-toolchain@4c1076c8ca0c844a9e464ff36e47574445b0b40a # 1.101.0
       - id: release-plz
         uses: release-plz/action@9e6a522cd311cdbedafbbb111a9aa82d2f97f90b # v0.5.149
         with:
@@ -354,7 +354,7 @@ jobs:
           "$(cygpath -S)/tar.exe" -xf "$(cygpath -w "$RUNNER_TEMP/protoc.zip")" \
             -C "$(cygpath -w "$RUNNER_TEMP/protoc")"
           cygpath -w "$RUNNER_TEMP/protoc/bin" >>"$GITHUB_PATH"
-      - uses: dtolnay/rust-toolchain@9522411a9bce8484da960823fc2f46e52f981f71 # 1.100.0
+      - uses: dtolnay/rust-toolchain@4c1076c8ca0c844a9e464ff36e47574445b0b40a # 1.101.0
       - name: Build
         run: |
           cargo build --release --locked -p ferritor-cli -p ferritor-agent
@@ -452,7 +452,7 @@ jobs:
       # Linux ones (macOS's own tar has no --sort or --mtime).
       - name: Install protoc and GNU tar
         run: brew install protobuf gnu-tar
-      - uses: dtolnay/rust-toolchain@9522411a9bce8484da960823fc2f46e52f981f71 # 1.100.0
+      - uses: dtolnay/rust-toolchain@4c1076c8ca0c844a9e464ff36e47574445b0b40a # 1.101.0
         with:
           targets: aarch64-apple-darwin, x86_64-apple-darwin
       - name: Build, and archive each platform's

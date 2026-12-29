@@ -48,7 +48,7 @@ jobs:
       # installs that version (it takes no `toolchain` input; the comment
       # says which). Bump every job together, deliberately, and the local
       # toolchain with them.
-      - uses: dtolnay/rust-toolchain@9522411a9bce8484da960823fc2f46e52f981f71 # 1.100.0
+      - uses: dtolnay/rust-toolchain@4c1076c8ca0c844a9e464ff36e47574445b0b40a # 1.101.0
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -148,7 +148,7 @@ jobs:
           persist-credentials: false
       - name: Install protoc
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends protobuf-compiler
-      - uses: dtolnay/rust-toolchain@9522411a9bce8484da960823fc2f46e52f981f71 # 1.100.0
+      - uses: dtolnay/rust-toolchain@4c1076c8ca0c844a9e464ff36e47574445b0b40a # 1.101.0
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       # Cached with ~/.cargo/bin; a no-op when this version is there.
       - name: Install sqlx-cli
@@ -185,7 +185,7 @@ jobs:
           persist-credentials: false
       - name: Install protoc
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends protobuf-compiler
-      - uses: dtolnay/rust-toolchain@9522411a9bce8484da960823fc2f46e52f981f71 # 1.100.0
+      - uses: dtolnay/rust-toolchain@4c1076c8ca0c844a9e464ff36e47574445b0b40a # 1.101.0
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       # The CLI runs on the runner; the server and the provider run from the
       # images e2e/cluster.sh builds with the Dockerfile.
@@ -225,7 +225,7 @@ jobs:
           persist-credentials: false
       - name: Install protoc
         run: brew install protobuf
-      - uses: dtolnay/rust-toolchain@9522411a9bce8484da960823fc2f46e52f981f71 # 1.100.0
+      - uses: dtolnay/rust-toolchain@4c1076c8ca0c844a9e464ff36e47574445b0b40a # 1.101.0
         with:
           targets: aarch64-apple-darwin, x86_64-apple-darwin
           components: clippy
@@ -279,7 +279,7 @@ jobs:
           "$(cygpath -S)/tar.exe" -xf "$(cygpath -w "$RUNNER_TEMP/protoc.zip")" \
             -C "$(cygpath -w "$RUNNER_TEMP/protoc")"
           cygpath -w "$RUNNER_TEMP/protoc/bin" >>"$GITHUB_PATH"
-      - uses: dtolnay/rust-toolchain@9522411a9bce8484da960823fc2f46e52f981f71 # 1.100.0
+      - uses: dtolnay/rust-toolchain@4c1076c8ca0c844a9e464ff36e47574445b0b40a # 1.101.0
         with:
           components: clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
