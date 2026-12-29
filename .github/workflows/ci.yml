@@ -31,7 +31,7 @@ jobs:
   lint:
     name: fmt, clippy, docs, offline build
     if: github.event_name != 'schedule'
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 20
     env:
       # From the committed .sqlx/ caches, without databases: how a release
@@ -67,7 +67,7 @@ jobs:
       # regenerated offline (from the downloaded crates alone, so the same
       # everywhere) and compared. Every platform's crates are fetched first,
       # the images' musl-only ones included.
-      - uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
+      - uses: taiki-e/install-action@cb21635faa06ceaf680d847699fdb2eecaf38b39 # v2.91.6
         with:
           tool: cargo-about@0.9.0
       - name: THIRD-PARTY-LICENSES.txt up to date
@@ -80,7 +80,7 @@ jobs:
   proto:
     name: buf lint, format, breaking
     if: github.event_name != 'schedule'
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -114,7 +114,7 @@ jobs:
   test:
     name: sqlx check, tests
     if: github.event_name != 'schedule'
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 30
     # As compose.yaml: two separate servers, on the ports .env.example uses.
     services:
@@ -173,7 +173,7 @@ jobs:
   cluster:
     name: CSI provider in a cluster (k3d)
     if: github.event_name != 'schedule'
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 40
     env:
       SQLX_OFFLINE: "true"
@@ -214,7 +214,7 @@ jobs:
   cli-macos:
     name: CLI and agent for macOS
     if: github.event_name != 'schedule'
-    runs-on: macos-15
+    runs-on: macos-26
     timeout-minutes: 45
     env:
       SQLX_OFFLINE: "true"
@@ -309,7 +309,7 @@ jobs:
 
   fuzz:
     name: fuzz (cargo-fuzz)
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     # 7 targets: 30 s each on a change, 5 min each daily, plus a cold
     # instrumented build: room for a few more targets.
     timeout-minutes: 90
@@ -401,7 +401,7 @@ jobs:
 
   advisories:
     name: cargo deny (advisories, sources, licenses)
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

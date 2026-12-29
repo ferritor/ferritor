@@ -345,7 +345,7 @@ or in dev mode.
 | `test` | the two Postgres servers as in `compose.yaml`; the migrations; `cargo sqlx prepare --check` in both store crates; `cargo test --workspace` |
 | `fuzz` | the fuzz crate's fmt and clippy; that `fuzz/Cargo.lock` has Cargo.lock's version of every crate both name; then every target (see "Fuzzing") for 30 s, daily 5 minutes, from its seeds and the corpus the previous run left (cached). Every target runs even after one crashes; a crash's input is kept as the run's `fuzz-artifacts` |
 | `cluster` | `e2e/cluster.sh` (above), after a release build of the CLI: the server's and the provider's images built, the CSI provider with the real driver and kubelet in k3s, k3d pinned and its download checked; then the agent's and the CLI's images, so every target builds |
-| `cli-macos` | on a macOS runner (`macos-15`, Apple silicon) with Apple's SDK: the CLI for `aarch64-apple-darwin` and `x86_64-apple-darwin`, as a release builds it (macOS 11 and later): clippy `-D warnings` on its library and binary, the release build, and the Apple silicon binary run (not its tests, which run the server, Linux-only). Then clippy on every target of `ferritor-agent` for both (not released there, but its Unix code builds there: a libc type differs). Natively, not cross-built: the CLI's dependencies link Apple's frameworks (CoreFoundation, through `openidconnect`'s `chrono`) |
+| `cli-macos` | on a macOS runner (`macos-26`, Apple silicon) with Apple's SDK: the CLI for `aarch64-apple-darwin` and `x86_64-apple-darwin`, as a release builds it (macOS 11 and later): clippy `-D warnings` on its library and binary, the release build, and the Apple silicon binary run (not its tests, which run the server, Linux-only). Then clippy on every target of `ferritor-agent` for both (not released there, but its Unix code builds there: a libc type differs). Natively, not cross-built: the CLI's dependencies link Apple's frameworks (CoreFoundation, through `openidconnect`'s `chrono`) |
 | `windows` | on a Windows runner (`windows-2025`, whose user is an administrator, holding the link privilege): the CLI and the agent for `x86_64-pc-windows-msvc`, as a release builds them, the C runtime linked in (`+crt-static`, `.cargo/config.toml`): clippy `-D warnings` on the CLI's library and binary and on every target of `ferritor-agent` and `ferritor-winsec`, their tests (the output directory's links, access lists and held-open files, the config's Windows refusals, `ferritor-winsec`'s calls; the tests that run a server are `cfg(unix)` and build empty), then the release build, checked with `dumpbin` to import no C runtime DLL (the archives must run where the Visual C++ runtime isn't installed) |
 | `advisories` | `cargo deny check advisories sources` (`deny.toml`; `--workspace` for the main one, whose root is a package), for both lockfiles: a RUSTSEC vulnerability, an unmaintained crate, a yanked version, or a crate from anywhere but crates.io fails the build. Also daily, since new advisories land without a change here. For the main lockfile `licenses` too: a dependency under a license not in `deny.toml`'s list fails it (the fuzz crate is never distributed) |
 
@@ -421,7 +421,7 @@ each deliberately, and fix what the new version finds in the same change:
   links the binaries, so an image update can change them: a release's are
   checked as CI's are (no C runtime DLL).
 - **The macOS runner**, for `cli-macos` and the release's `cli-macos`:
-  `macos-15` in both, and `MACOSX_DEPLOYMENT_TARGET` (`11.0`), the oldest
+  `macos-26` in both, and `MACOSX_DEPLOYMENT_TARGET` (`11.0`), the oldest
   macOS the CLI runs on. protoc and GNU tar come from Homebrew, unpinned:
   neither changes what's built.
 - **Nightly and cargo-fuzz**, for `fuzz` only: `toolchain:` (a dated
@@ -527,7 +527,7 @@ come from git tags (`git_only`).
   Checksummed and signed with the rest.
 - **Images**: a release then builds the [images](#images) from the
   released commit, each architecture on its own runner (`images`, amd64 on
-  `ubuntu-24.04`, arm64 on `ubuntu-24.04-arm`: natively, since Rust under
+  `ubuntu-26.04`, arm64 on `ubuntu-26.04-arm`: natively, since Rust under
   emulation takes hours), pushes them to ghcr.io by digest, and
   `image-tags` tags each under the version and `latest`, both
   architectures under one name, and signs it with cosign, keyless (by
