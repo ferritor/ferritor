@@ -528,7 +528,8 @@ None of these is fixed yet.
      same edit gives a role another group and someone `issue` on it, they
      get logins in the previous group until `[dynamic]` is fixed (the log
      says it wasn't reloaded). A reload that does load has the same gap for
-     the moment between the two going in.
+     the moment between the two going in, and for a request under way: one
+     whose grant it takes away may still be issued a login.
    - The `leases` rows aren't authenticated. Whoever can write the data
      database can delete one (its login is never dropped, and open sessions
      never closed, though no new one opens past the expiry), or move

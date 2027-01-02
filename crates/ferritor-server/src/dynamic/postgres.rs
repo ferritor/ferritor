@@ -16,9 +16,9 @@ use std::time::Duration;
 use ferritor_datastore::TargetAddress;
 use jiff::Timestamp;
 use tokio::sync::SemaphorePermit;
-use tokio_postgres::Client;
 use tokio_postgres::config::SslMode;
 use tokio_postgres::error::SqlState;
+use tokio_postgres::{Client, IsolationLevel};
 use tokio_rustls::rustls::pki_types::CertificateDer;
 use tokio_rustls::rustls::pki_types::pem::PemObject as _;
 use tokio_rustls::rustls::{self, ClientConfig, RootCertStore};
@@ -157,7 +157,7 @@ pub async fn create_login(
 /// Moves the time from which `login` can't log in any more on to
 /// `expires_at`, never back: of two renewals at once, on two servers, the
 /// one with the earlier expiry may get here last. `go_on` as in
-/// [`create_login`], asked once connected.
+/// [`create_login`].
 pub async fn extend_login(
     connection: &Connection,
     admin_password: &[u8],
@@ -166,17 +166,20 @@ pub async fn extend_login(
     go_on: impl FnOnce() -> bool,
 ) -> Result<()> {
     let mut session = Session::open(connection, admin_password).await?;
-    if !go_on() {
-        return Err(TargetError::Stopped);
-    }
     within(async {
         let failed = |e: tokio_postgres::Error| match e.code() {
             Some(&SqlState::UNDEFINED_OBJECT) => TargetError::NoLogin,
             _ => TargetError::Statement(e),
         };
-        let tx = session.client.transaction().await.map_err(failed)?;
-        // One at a time per login; the next statement sees what the one
-        // before committed.
+        // Whatever the target's default: one at a time per login, and the
+        // next statement sees what the one before committed.
+        let tx = session
+            .client
+            .build_transaction()
+            .isolation_level(IsolationLevel::ReadCommitted)
+            .start()
+            .await
+            .map_err(failed)?;
         tx.execute(
             "SELECT pg_advisory_xact_lock($1::int, hashtext($2::text))",
             &[&RENEWAL_LOCK_CLASS, &login],
@@ -200,6 +203,9 @@ pub async fn extend_login(
             ))
             .await
             .map_err(failed)?;
+        }
+        if !go_on() {
+            return Err(TargetError::Stopped);
         }
         tx.commit().await.map_err(TargetError::Commit)
     })

@@ -190,11 +190,6 @@ impl Definitions {
         if !tls && target.ca_file.is_some() {
             return Err(at("ca_file is for tls".to_owned()));
         }
-        if target.role.is_empty() {
-            return Err(at(
-                "has no [[dynamic.postgres.role]]: nothing could be issued".to_owned(),
-            ));
-        }
         let connection = Arc::new(Connection {
             name: name.clone(),
             address: TargetAddress {
@@ -386,11 +381,14 @@ mod tests {
         assert!(load(&twice).unwrap_err().contains("defined twice"));
         let same_path = format!("{ORDERS}{}", ORDERS.replacen("\"orders\"", "\"other\"", 1));
         assert!(load(&same_path).unwrap_err().contains("defined twice"));
+    }
+
+    /// Its roles taken out, a target still has its leases to end.
+    #[test]
+    fn a_target_may_have_no_role() {
         let no_role = ORDERS.split("[[postgres.role]]").next().unwrap();
-        assert!(
-            load(no_role)
-                .unwrap_err()
-                .contains("nothing could be issued")
-        );
+        let definitions = load(no_role).unwrap();
+        assert!(definitions.role_paths().is_empty());
+        assert_eq!(definitions.connection_names(), ["orders"]);
     }
 }

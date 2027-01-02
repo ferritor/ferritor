@@ -2,7 +2,7 @@
 //! its own, set up as the docs say (`ferritor_testkit::target`), and ferritor's
 //! role on it isn't a superuser.
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use ferritor_core::crypto::ShareParams;
@@ -11,7 +11,7 @@ use ferritor_core::path::SecretPath;
 use ferritor_datastore::{Datastore, TargetAddress};
 use ferritor_keystore::Keystore;
 use ferritor_server::audit::{AuditLog, Gate};
-use ferritor_server::authz::{AllowAll, Authorizer, Caller};
+use ferritor_server::authz::{self, Action, AllowAll, Authorizer, Caller, Denied};
 use ferritor_server::dynamic::postgres;
 use ferritor_server::dynamic::{
     Definitions, Dynamic, DynamicError, DynamicSettings, Issued, Revoked, Revoker, Roles,
@@ -423,27 +423,85 @@ async fn a_target_thats_away_leaves_nothing_behind_and_loses_no_revocation() {
     env.destroy().await.unwrap();
 }
 
+/// Allows everything, and reloads the roles while it's asked.
+#[derive(Default)]
+struct ReloadsMeanwhile(OnceLock<(Arc<Roles>, String)>);
+
+impl Authorizer for ReloadsMeanwhile {
+    fn authorize(&self, _: &Caller, _: Action, _: authz::Target<'_>) -> Result<(), Denied> {
+        if let Some((roles, next)) = self.0.get()
+            && let Ok(next) = definitions(next)
+        {
+            roles.reload(next);
+        }
+        Ok(())
+    }
+}
+
+/// A role given another group while a request for it is being authorized:
+/// the grant it has was for the group before.
+#[tokio::test]
+async fn a_role_reloaded_meanwhile_never_meets_the_grant_before() {
+    let authz = Arc::new(ReloadsMeanwhile::default());
+    let env = Env::new(Arc::<ReloadsMeanwhile>::clone(&authz), "")
+        .await
+        .unwrap();
+    let next = env
+        .target
+        .settings(ADMIN_SECRET, ROLE, "")
+        .replace(&env.target.group, "another_group");
+    authz.0.set((Arc::clone(&env.roles), next)).ok().unwrap();
+    let login = issued(&env).await.unwrap();
+    assert_eq!(env.target.logins().await.unwrap(), [login.username]);
+    // The next one is asked for with the roles as they are now.
+    assert!(matches!(
+        env.dynamic.issue(&ANON, ROLE).await,
+        Err(DynamicError::Refused { .. })
+    ));
+    env.destroy().await.unwrap();
+}
+
 /// Two renewals at once: the one with the earlier expiry reaching the
-/// target last doesn't take the later one's back.
+/// target last doesn't take the later one's back, whatever isolation level
+/// the target defaults to.
 #[tokio::test]
 async fn a_late_renewal_never_shortens_a_login() {
     let env = Env::new(Arc::new(AllowAll), "").await.unwrap();
     let login = issued(&env).await.unwrap();
+    env.target
+        .run(&format!(
+            "ALTER DATABASE \"{}\" SET default_transaction_isolation = 'repeatable read'",
+            env.target.db.name()
+        ))
+        .await
+        .unwrap();
     let definitions = env.roles.get();
     let connection = definitions.connection("orders").unwrap();
     let first = login.lease.expires_at + Duration::from_secs(60);
     let second = first + Duration::from_secs(60);
-    for expires_at in [second, first] {
-        postgres::extend_login(
-            connection,
-            env.target.admin_password.as_bytes(),
-            &login.username,
-            expires_at,
-            || true,
-        )
-        .await
-        .unwrap();
-    }
+    // The later one, not committed yet; its lock is `extend_login`'s.
+    let mut later = env.target.db.pool().begin().await.unwrap();
+    sqlx::raw_sql(AssertSqlSafe(format!(
+        "SELECT pg_advisory_xact_lock(x'66657272'::int, hashtext('{0}'));
+         ALTER ROLE \"{0}\" VALID UNTIL '{second}'",
+        login.username
+    )))
+    .execute(&mut *later)
+    .await
+    .unwrap();
+    let earlier = postgres::extend_login(
+        connection,
+        env.target.admin_password.as_bytes(),
+        &login.username,
+        first,
+        || true,
+    );
+    let commit = async {
+        env.target.db.wait_for_lock_waiters(1).await.unwrap();
+        later.commit().await.unwrap();
+    };
+    let (earlier, ()) = tokio::join!(earlier, commit);
+    earlier.unwrap();
     let until: i64 = sqlx::query_scalar(
         "SELECT extract(epoch FROM rolvaliduntil)::bigint FROM pg_roles WHERE rolname = $1",
     )

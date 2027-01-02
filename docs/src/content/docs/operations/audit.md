@@ -276,8 +276,10 @@ to it, compared with what syslog kept.
   listing them) `revoke`. A revocation adds `issued_to` and whether the login was
   `dropped`; `"stranded": true` means it won't be, while the server's config
   lacks the target it was made on ([stranded
-  leases](/guides/dynamic-secrets#changing-the-configuration)). A renewal that failed on the database after the lease moved has
-  `lease_expires_at`, the lease's new expiry. When a server drops a login at its lease's end, the caller is
+  leases](/guides/dynamic-secrets#changing-the-configuration)). A renewal or a
+  revocation that failed names only the `lease`; a renewal that failed on the
+  database after the lease moved has `lease_expires_at` too, the lease's new
+  expiry. When a server drops a login at its lease's end, the caller is
   `ferritor:scheduler` and the operation `expire`; a stranded lease
   forgotten is the action `forget_lease`, operation `forget`, with its
   `path` and where its login was made (`host`, `port`, `database`), and whether the

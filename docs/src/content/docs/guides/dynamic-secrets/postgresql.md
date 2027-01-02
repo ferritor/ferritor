@@ -12,7 +12,9 @@ role with a password, a member of a group whose privileges it has.
 ## 1. Set up the database
 
 PostgreSQL 16 or later. ferritor needs a role of its own there, which can
-create roles and add them to the groups you name: never a superuser.
+create roles and add them to the groups you name: never a superuser. Run
+this in the database the logins are for (`orders` below), since the grants
+on a schema hold only in the one they were made in:
 
 ```sql
 -- What the application may do: a group, nobody logs in as it.

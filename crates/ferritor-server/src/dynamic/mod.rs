@@ -16,7 +16,7 @@
 //! target itself refuses a login past its expiry (`VALID UNTIL`), whatever
 //! ferritor's state: sealed, down, or cut off from it.
 //!
-//! The login's name is derived from the lease ([`login_name`]), never
+//! The login's name is derived from the lease (`login_name`), never
 //! stored: a changed row can only ever make ferritor drop a login of its
 //! own making.
 
@@ -57,6 +57,9 @@ const TICK: Duration = Duration::from_secs(5);
 const JITTER: Duration = Duration::from_secs(2);
 /// Leases one look claims.
 const BATCH: u32 = 50;
+/// How long one target's share of a look may take, so logins that are slow
+/// to drop don't keep other targets' waiting.
+const BATCH_TIME: Duration = Duration::from_secs(10);
 /// How often the leases are counted for the metrics.
 const COUNT_EVERY: Duration = Duration::from_secs(60);
 
@@ -323,11 +326,17 @@ impl Dynamic {
     pub async fn issue(&self, caller: &Caller, path: &str) -> Result<Issued> {
         observed("issue", async {
             let path = Secrets::path(path)?;
+            // Before the grant is looked at: a reload puts the policy in
+            // force first, so a grant it takes away never meets a role it
+            // gives another group.
+            let definitions = self.roles.get();
             self.secrets
                 .authorize(caller, Action::Issue, Target::Path(&path))
                 .await?;
             let mut made = None;
-            let result = self.issue_authorized(caller, &path, &mut made).await;
+            let result = self
+                .issue_authorized(caller, &path, &definitions, &mut made)
+                .await;
             let outcome = match &result {
                 Ok(issued) => Outcome::Succeeded(details(&issued.lease)),
                 Err(e) => failed(made, e),
@@ -344,10 +353,10 @@ impl Dynamic {
         &self,
         caller: &Caller,
         path: &SecretPath,
+        definitions: &Definitions,
         made: &mut Option<serde_json::Value>,
     ) -> Result<Issued> {
         let epoch = self.secrets.unsealed_epoch()?;
-        let definitions = self.roles.get();
         let role = definitions
             .role(path)
             .ok_or_else(|| DynamicError::NoRole(path.clone()))?;
@@ -996,7 +1005,8 @@ impl Revoker {
 }
 
 /// Drops the logins of `leases`, all on `connection`, over one session.
-/// Once it doesn't answer, the rest are left for their next try.
+/// Once it doesn't answer, or [`BATCH_TIME`] is over, the rest are left for
+/// their next try.
 async fn revoke_all(
     dynamic: Arc<Dynamic>,
     connection: Arc<Connection>,
@@ -1006,6 +1016,7 @@ async fn revoke_all(
     let Some(first) = leases.first() else {
         return;
     };
+    let started = tokio::time::Instant::now();
     let mut session = match dynamic.session(&first.path, &connection, epoch).await {
         Ok(session) => session,
         Err(DynamicError::Request(SecretsError::Sealed)) => return,
@@ -1026,6 +1037,14 @@ async fn revoke_all(
     for (i, lease) in leases.iter().enumerate() {
         // Before each: nothing more is dropped once sealed.
         if dynamic.secrets.unsealed_since(epoch).is_err() {
+            return;
+        }
+        if started.elapsed() >= BATCH_TIME {
+            tracing::warn!(
+                connection = connection.name,
+                leases = leases.len() - i,
+                "logins are slow to drop: the rest at their next try"
+            );
             return;
         }
         let result = dynamic.drop_lease(&mut session, &connection, lease).await;

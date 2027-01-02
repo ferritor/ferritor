@@ -172,8 +172,10 @@ secret's due date.
   refused past the expiry, but open ones go on, and a login revoked early
   works until then. Every server is sealed, the database can't be reached,
   or its target was taken out of the config or pointed at another server
-  ([dynamic secrets](/guides/dynamic-secrets#changing-the-configuration)); the
-  logs say which.
+  ([dynamic secrets](/guides/dynamic-secrets#changing-the-configuration)). The
+  logs say which, but for a target taken out of the config, which no server
+  tries: look for the lease in `ferritor lease list`, and for its target
+  (`connection`) in its issue's entry in the audit log.
 - `ferritor_audit_queue_depth` rising (the audit log's file stalling, before requests are
   refused), any `ferritor_audit_failures_total`, and
   `ferritor_reloads_total{kind="audit_log",result="failed"}` (a reopen that

@@ -1671,7 +1671,7 @@
           "expires_at": {
             "type": "string",
             "format": "date-time",
-            "description": "The login stops working then, unless renewed."
+            "description": "The login stops working then, unless renewed. While `revoking`, when\nthe lease ended: the login may work until it's dropped."
           },
           "id": {
             "type": "string"

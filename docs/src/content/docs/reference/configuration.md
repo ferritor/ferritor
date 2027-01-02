@@ -370,7 +370,8 @@ startup and at every reload.
 | `ca_file` | public CAs | The CA (PEM) the server's certificate must chain to. Read at every connection, so a new one needs no reload. |
 | `tls` | `true` | `false` is refused unless `host` is loopback. |
 
-`[[dynamic.postgres.role]]`, below its target, at least one:
+`[[dynamic.postgres.role]]`, below its target, any number (with none, nothing
+is issued there, and the leases it has still end):
 
 | Key | Default | |
 |---|---|---|

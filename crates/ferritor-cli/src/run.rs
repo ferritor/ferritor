@@ -2014,6 +2014,23 @@ pub fn hint(command: &Command, error: &anyhow::Error) -> Option<&'static str> {
             "nothing was done: the server is older than this CLI and has no dynamic \
              credentials. Upgrade every server.",
         ),
+        (_, Command::Lease(LeaseCommand::Renew { .. }))
+            if reason == Some(reason::TARGET_UNAVAILABLE) =>
+        {
+            Some(
+                "the server couldn't reach the role's database, or it didn't answer in time \
+                 (the server's log says which). The lease may show the later expiry already, \
+                 but the login may still end at the earlier one: renew again.",
+            )
+        }
+        (_, Command::Lease(LeaseCommand::Forget { .. }))
+            if reason == Some(reason::TARGET_UNAVAILABLE) =>
+        {
+            Some(
+                "nothing was forgotten: the server couldn't ask the lease's database whether \
+                 the login is there (its log says why): retry later.",
+            )
+        }
         _ if reason == Some(reason::TARGET_UNAVAILABLE) => Some(
             "the server couldn't reach the role's database, or it didn't answer in time (the \
              server's log says which): retry later. Nothing was handed out; a login it may have \

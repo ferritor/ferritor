@@ -1261,7 +1261,9 @@ message Lease {
   string identity = 3;
   int64 created_at_unix = 4;
   // The target lets the login in no more from then on, unless renewed; its
-  // open sessions are closed by a server shortly after.
+  // open sessions are closed by a server shortly after. While `revoking`,
+  // when the lease ended: a login revoked early may work until it's dropped,
+  // at most to the expiry it had.
   int64 expires_at_unix = 5;
   // As far as renewals can move it.
   int64 max_expires_at_unix = 6;

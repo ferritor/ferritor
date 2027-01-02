@@ -501,7 +501,8 @@ struct LeaseBody {
     identity: Option<String>,
     #[schema(format = DateTime)]
     created_at: String,
-    /// The login stops working then, unless renewed.
+    /// The login stops working then, unless renewed. While `revoking`, when
+    /// the lease ended: the login may work until it's dropped.
     #[schema(format = DateTime)]
     expires_at: String,
     /// As far as renewals can move it.
@@ -2276,6 +2277,13 @@ mod tests {
             policies::MAX_REVIEW_PAGE
         );
         says(&query("/v1/access-review", "page_size"), &review_pages);
+
+        let lease_pages = format!(
+            "0 or absent: {}; capped at {}",
+            crate::dynamic::DEFAULT_PAGE_SIZE,
+            crate::dynamic::MAX_PAGE_SIZE
+        );
+        says(&query("/v1/leases", "page_size"), &lease_pages);
 
         // A listing's age, as `Secrets::list` checks it.
         let age = query("/v1/secrets", "older_than_days");
