@@ -184,6 +184,20 @@ impl Export {
         }
         tls
     }
+
+    /// The exporter, connecting when first used.
+    fn exporter(&self) -> Result<MetricExporter, MetricsError> {
+        let mut exporter = MetricExporter::builder().with_tonic();
+        if let Some(endpoint) = &self.endpoint {
+            // Scheme-less endpoints get theirs from the exporter (insecure:
+            // http, else https), which `uses_tls` mirrors.
+            exporter = exporter.with_endpoint(endpoint);
+        }
+        if self.uses_tls() {
+            exporter = exporter.with_tls_config(self.tls());
+        }
+        exporter.build().map_err(MetricsError::Exporter)
+    }
 }
 
 /// Starts exporting as `export` says, as `service` (the resource's service
@@ -198,17 +212,8 @@ pub fn init(
     let Some(export) = export else {
         return Ok(None);
     };
-    let mut exporter = MetricExporter::builder().with_tonic();
-    if let Some(endpoint) = &export.endpoint {
-        // Scheme-less endpoints get theirs from the exporter (insecure:
-        // http, else https), which `uses_tls` mirrors.
-        exporter = exporter.with_endpoint(endpoint);
-    }
-    if export.uses_tls() {
-        exporter = exporter.with_tls_config(export.tls());
-    }
     let provider = SdkMeterProvider::builder()
-        .with_periodic_exporter(exporter.build().map_err(MetricsError::Exporter)?)
+        .with_periodic_exporter(export.exporter()?)
         .with_resource(resource(service))
         .build();
     global::set_meter_provider(provider.clone());
@@ -267,6 +272,21 @@ pub enum StartError {
          OTEL_EXPORTER_OTLP_METRICS_ENDPOINT)"
     )]
     NoEndpoint,
+}
+
+/// What [`start`] would refuse, nothing installed and nothing sent: the
+/// endpoint variable missing, a certificate that can't be read or used.
+/// Inside the tokio runtime, as [`start`].
+pub fn check(chosen: Chosen) -> Result<(), StartError> {
+    let export = match chosen {
+        Chosen::OtlpIfConfigured => Export::from_env()?,
+        Chosen::Otlp => Some(Export::from_env()?.ok_or(StartError::NoEndpoint)?),
+        Chosen::Prometheus | Chosen::Off => None,
+    };
+    if let Some(export) = export {
+        export.exporter()?;
+    }
+    Ok(())
 }
 
 /// Installs the exporter `chosen` names, as `service`, and says which in

@@ -7,7 +7,10 @@
 # The [[policy]] entries can only come from this file.
 #
 # "Reloaded on SIGHUP" below: also when this file, or a file it names (the
-# certificate and key, the CRLs, a JWKS file), changes, looked at every 5 s.
+# certificate and key, the CRLs, a JWKS file), changes, looked at every 5 s. A
+# reload goes in whole or, if anything is wrong, not at all. Check a
+# copy before it replaces this file, from a directory of its own:
+# `ferritor-server --check-config`.
 #
 # A misspelled key here refuses to start; a misspelled FERRITOR_ variable is
 # silently ignored. Settings, defaults and modes: https://ferritor.dev/reference/configuration.

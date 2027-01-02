@@ -564,6 +564,110 @@ api` says why: a denied path (grant it), a sealed server (unseal it), a
 token the issuer doesn't map. The pod never starts with an empty volume;
 once it's readable, the next retry mounts it.
 
+## Changing the config, one pod at a time
+
+An edit to the `ferritor-server` Secret reaches every pod within a minute or
+so, and each reloads it in place, unsealed as it is. A config with a mistake
+in it is refused and the pods keep running on the one they have
+([reloading](/reference/configuration#reloading-without-a-restart)), but one
+that's valid and wrong goes in everywhere at once. And a setting that takes a
+restart needs new pods anyway. `maxSurge`, `maxUnavailable` and a disruption
+budget don't help with an edit in place: no pod is replaced.
+
+To try a change on one pod first, make it a rollout: a new Secret under a new
+name, and a readiness probe that fails while the server is sealed, so an old
+pod goes only once the new one is unsealed.
+
+**Once**, the probe's certificate, from the client CA. It may name any
+identity and needs no grant:
+
+```sh
+openssl req -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes \
+  -keyout probe-key.pem -out probe.csr -subj /CN=probe
+printf 'subjectAltName=URI:ferritor://probe/ready\nextendedKeyUsage=clientAuth\n' > probe.ext
+openssl x509 -req -in probe.csr -CA ca.pem -CAkey ca-key.pem -CAcreateserial \
+  -days 90 -extfile probe.ext -out probe.pem
+kubectl -n ferritor-system create secret generic ferritor-probe \
+  --from-file=tls.crt=probe.pem --from-file=tls.key=probe-key.pem --from-file=ca.pem
+```
+
+Renew it before it expires: no pod is ready without it. Then, in
+`server.yaml`, the strategy, a container that asks the server whether it's
+ready (the server's own image has no client), and its volume:
+
+```yaml
+spec:
+  strategy: {type: RollingUpdate, rollingUpdate: {maxSurge: 1, maxUnavailable: 0}}
+  minReadySeconds: 300   # your time to look at each new pod; below progressDeadlineSeconds (600)
+  template:
+    spec:
+      containers:
+        # beside `ferritor` and `audit`
+        - name: ready
+          image: curlimages/curl:8.24.0
+          command: [sh, -c, 'trap "exit 0" TERM; while :; do sleep 3600 & wait $!; done']
+          readinessProbe:
+            periodSeconds: 5
+            timeoutSeconds: 5
+            exec:
+              command: [curl, --silent, --show-error, --fail, --output, /dev/null, --max-time, "4",
+                --cacert, /probe/ca.pem, --cert, /probe/tls.crt, --key, /probe/tls.key,
+                --connect-to, "::127.0.0.1:7070",
+                "https://ferritor.ferritor-system.svc:7070/v1/health"]
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 10001
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: ["ALL"]}
+          volumeMounts:
+            - {name: probe, mountPath: /probe, readOnly: true}
+      volumes:
+        # beside `config` and `audit`
+        - name: probe
+          secret: {secretName: ferritor-probe, defaultMode: 0440}
+```
+
+(The [starter chart](https://github.com/ferritor/ferritor/tree/main/deploy/helm/ferritor)
+has it behind `server.rollingUpdate`.)
+
+**For each change**:
+
+1. Create the Secret under a new name, `ferritor-server-v2` say, with the
+   same command as in step 3, and set the Deployment's `secretName` (the
+   chart's `server.existingSecret`) to it.
+2. One new pod starts. With a broken config it never does
+   (`CrashLoopBackOff`, its log says what's wrong), the rollout stops there,
+   and the old pods serve on. Without auto-unseal it waits to be unsealed:
+   `kubectl -n ferritor-system port-forward pod/<the new pod> 7070:7070`,
+   then `ferritor unseal`. A sealed pod isn't in the Service, so name the
+   pod.
+3. Once it's unsealed it serves, and the next pod follows after
+   `minReadySeconds`, five minutes here. Look at the first one meanwhile. For
+   longer, hold the rollout, and let it go on when you're satisfied:
+
+   ```sh
+   kubectl -n ferritor-system rollout pause deployment/ferritor
+   kubectl -n ferritor-system rollout resume deployment/ferritor
+   ```
+
+4. To go back, set the old name again (and `resume`, if you paused: a paused
+   rollout goes neither way). Delete the old Secret once the change has
+   proved itself and no pod uses it.
+
+A rollout waiting for a share longer than ten minutes shows as
+`ProgressDeadlineExceeded`: nothing is undone, and it goes on once the pod is
+unsealed.
+
+**To take access away, edit the Secret in place** rather than wait for a
+rollout: every pod using it reloads it within a minute or so. During a
+rollout that's two Secrets, the old one and the new: edit both, or the pods
+on the other one go on granting it. Check the edit first
+([`--check-config`](/reference/configuration#checking-a-config)), since a
+mistake anywhere in it keeps all of it out, then see that it went in on every
+pod: each one's audit log has a `policy_reload` (for a CRL,
+`revocation_reload`) with result `succeeded`.
+
 ## Before going live
 
 - **The databases**: backups in the right order, tested restores, and
@@ -582,11 +686,8 @@ once it's readable, the next retry mounts it.
   leaves the volume as it is, a first mount waits, and the next try
   reconnects, likely to another pod), the agent backs off and retries, a
   script or an application of yours must too. Or keep it out of the
-  Service until unsealed with an `exec` readiness probe that does present
-  one, a probe identity's certificate mounted next to it, asking the
-  health service for `ferritor.v1.SecretsService`, which is `NOT_SERVING`
-  while sealed ([operations](/operations/running#health-and-readiness)); it
-  needs a gRPC health client in the image.
+  Service until it's unsealed, with [a readiness probe that presents
+  one](#changing-the-config-one-pod-at-a-time).
 - **Metrics**, for Prometheus (kube-prometheus-stack, the Prometheus
   Operator): a listener of its own, over TLS with the server's certificate
   (off loopback it always is), which only scrapers with a certificate from

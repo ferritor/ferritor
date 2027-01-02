@@ -174,7 +174,9 @@ hour in between, every one of these is checked on **every request**, so it
 applies to open connections at once:
 
 - **A cutoff for one identity** (`[[identity.revoke]]`, SIGHUP): its
-  certificates issued before `not_before` are refused.
+  certificates issued before `not_before` are refused. Set it a minute or
+  two ahead: one issued after it, but before every server has reloaded it,
+  counts as after it.
 - **A cutoff for an issuer** (its `not_before`, SIGHUP): all of its
   certificates issued before it.
 - **Removing an issuer** (SIGHUP): nothing more is exchanged for its

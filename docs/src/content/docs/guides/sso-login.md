@@ -151,7 +151,9 @@ token must still be valid at the exchange, and every check of
   It refuses their certificates issued before it, and their ID tokens
   issued before it too (by `iat`): a token from before the cutoff, still
   carrying the groups they had, buys no new certificate. A sign-in after
-  it gets one, with whatever the provider says then;
+  it gets one, with whatever the provider says then. **Set it a minute or
+  two ahead**, not to now: a sign-in between the cutoff and the moment the
+  last server has reloaded it would count as after it;
 - a cutoff for the whole issuer (its `not_before`) does the same for
   everyone; removing the issuer ends every sign-in;
 - sealing ends them all, as every exchanged certificate.

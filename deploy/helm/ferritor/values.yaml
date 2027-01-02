@@ -15,9 +15,28 @@ server:
   # Each new pod starts sealed and is unsealed on its own: `Recreate` keeps a
   # rollout from replacing an unsealed pod with sealed ones one by one.
   replicas: 1
+  # Instead of `Recreate`, one new pod at a time, the next only once it's
+  # ready: unsealed. With the shares alone a rollout so waits at each pod
+  # until it's unsealed (`kubectl port-forward pod/<name>`: a sealed pod isn't
+  # in the Service); with auto-unseal it goes on by itself. A change to the
+  # settings then tries one pod first if it comes as a new Secret, under a
+  # new name in `existingSecret` (the guide, "Changing the config, one pod at
+  # a time").
+  rollingUpdate:
+    enabled: false
+    # A Secret with the probe's client certificate and key (tls.crt,
+    # tls.key), from the client CA and naming any identity (it needs no
+    # grant), and the server's CA (ca.pem). Required when enabled.
+    probeSecret: ""
+    # How long each new pod is ready before the next is replaced: your time
+    # to look at it, and pause or go back. Below 600, the Deployment's
+    # progress deadline.
+    minReadySeconds: 300
+    image: docker.io/curlimages/curl:8.24.0
   # The Secret holding everything the server reads (ferritor.toml, its
   # certificate and key, the client CA, the audit signing key, jwks.json),
-  # mounted at /etc/ferritor; created by you, never by the chart.
+  # mounted at /etc/ferritor; created by you, never by the chart. An edit to
+  # it in place is reloaded by every pod at once.
   existingSecret: ferritor-server
   ports:
     api: 7070

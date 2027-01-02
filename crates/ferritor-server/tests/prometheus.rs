@@ -117,6 +117,7 @@ async fn prometheus_scrapes_every_documented_metric_and_no_path() {
     recorded.admin_outcome("rotate", "succeeded");
     recorded.audit_failure("lost");
     recorded.purged(1);
+    recorded.config_refused(false);
     recorded.rewrapped(1);
     recorded.handshake_failure("metrics", "failed");
     recorded.rate_limited("rate");
@@ -144,7 +145,7 @@ async fn prometheus_scrapes_every_documented_metric_and_no_path() {
     // Exactly the documented families, under their Prometheus names.
     let documented = documented_families().unwrap();
     assert_eq!(families(&unsealed), documented);
-    assert_eq!(documented.len(), 44);
+    assert_eq!(documented.len(), 45);
     let line = |body: &str, prefix: &str| {
         body.lines()
             .find(|l| l.starts_with(prefix))

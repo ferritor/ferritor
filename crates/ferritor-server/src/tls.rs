@@ -245,40 +245,6 @@ pub struct PreparedCertificate(Arc<CertifiedKey>);
 /// ([`ServerTls::prepare_crls`]).
 pub struct PreparedCrls(Verifier);
 
-/// How prepared CRLs revoke compared with those in force.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CrlChange {
-    /// Everything refused now stays refused (the same, or more).
-    Tightens,
-    /// Refuses nothing new, and lets some in.
-    Relaxes,
-    /// Refuses some new certificates and lets others in.
-    Both,
-}
-
-impl PreparedCrls {
-    /// How these CRLs revoke compared with those `tls` has in force (none
-    /// revoking nothing).
-    pub fn change_from(&self, tls: &ServerTls) -> CrlChange {
-        let current = tls.client_auth.current().crls;
-        // Without CRLs, nothing is refused; with any, a certificate whose
-        // issuer has none is (its status unknown), an empty one included.
-        let covers = |a: Option<&Crls>, b: Option<&Crls>| match (a, b) {
-            (_, None) => true,
-            (None, Some(_)) => false,
-            (Some(a), Some(b)) => a.refuse_all_of(b),
-        };
-        let (new, old) = (self.0.crls.as_deref(), current.as_deref());
-        if covers(new, old) {
-            CrlChange::Tightens
-        } else if covers(old, new) {
-            CrlChange::Relaxes
-        } else {
-            CrlChange::Both
-        }
-    }
-}
-
 impl ServerTls {
     /// The SHA-256 fingerprint of the certificate presented now (the leaf,
     /// as DER): the usual way to name a certificate.

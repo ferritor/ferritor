@@ -9,8 +9,9 @@ it.
 
 What it deploys, each part switchable:
 
-- `server` (`server.enabled`): the server's Deployment (`Recreate`, the
-  guide's security context, TCP probes) with the audit log's sidecar, and
+- `server` (`server.enabled`): the server's Deployment (`Recreate`, or one
+  pod at a time with `server.rollingUpdate`, the guide's security context,
+  TCP probes) with the audit log's sidecar, and
   its Service (the API, the token exchange, optionally the metrics port).
 - `csiProvider` (`csiProvider.enabled`): the provider's DaemonSet and its
   ConfigMap (`config.toml` and the server's CA), or one of your own
@@ -45,5 +46,11 @@ helm install ferritor deploy/helm/ferritor --namespace ferritor-system \
   reloaded in place (the configuration reference says what reloads); the
   rest takes a restart (`kubectl -n ferritor-system rollout restart
   deploy/ferritor`), and every new pod starts sealed.
+- **Try a settings change on one pod first**: with
+  `server.rollingUpdate.enabled` and its `probeSecret`, create a Secret
+  under a new name and point `server.existingSecret` at it. The old pods
+  keep the old Secret, a pod that can't start with the new one stops the
+  rollout, and the old name is the way back (the guide, "Changing the
+  config, one pod at a time").
 
 `values.yaml` lists every value, with what it's for.

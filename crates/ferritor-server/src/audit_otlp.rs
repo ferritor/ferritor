@@ -56,6 +56,30 @@ pub struct OtlpSettings {
     pub client: Option<(Vec<u8>, Zeroizing<Vec<u8>>)>,
 }
 
+impl OtlpSettings {
+    /// The collector, its certificates checked; nothing connects.
+    pub(crate) fn collector(&self) -> std::io::Result<Endpoint> {
+        let endpoint =
+            Endpoint::from_shared(self.endpoint.clone()).map_err(std::io::Error::other)?;
+        // By the parsed scheme, as the config checked it: `HTTPS://` too.
+        let https = endpoint
+            .uri()
+            .scheme_str()
+            .is_some_and(|scheme| scheme.eq_ignore_ascii_case("https"));
+        if !https {
+            return Ok(endpoint);
+        }
+        let mut tls = ClientTlsConfig::new().with_webpki_roots();
+        if let Some(ca) = &self.ca_pem {
+            tls = tls.ca_certificate(Certificate::from_pem(ca));
+        }
+        if let Some((cert, key)) = &self.client {
+            tls = tls.identity(Identity::from_pem(cert, key.as_slice()));
+        }
+        endpoint.tls_config(tls).map_err(std::io::Error::other)
+    }
+}
+
 /// The collector, and the lines waiting for the next export.
 pub(crate) struct Otlp {
     /// Drives the client: the writer is a thread of its own, outside the
@@ -76,30 +100,10 @@ impl Otlp {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?;
-        let mut endpoint = Endpoint::from_shared(settings.endpoint.clone())
-            .map_err(std::io::Error::other)?
+        let endpoint = settings
+            .collector()?
             .connect_timeout(timeout)
             .timeout(timeout);
-        // By the parsed scheme, as the config checked it: `HTTPS://` too.
-        let https = settings
-            .endpoint
-            .parse::<tonic::codegen::http::Uri>()
-            .ok()
-            .and_then(|uri| {
-                uri.scheme_str()
-                    .map(|scheme| scheme.eq_ignore_ascii_case("https"))
-            })
-            .unwrap_or(false);
-        if https {
-            let mut tls = ClientTlsConfig::new().with_webpki_roots();
-            if let Some(ca) = &settings.ca_pem {
-                tls = tls.ca_certificate(Certificate::from_pem(ca));
-            }
-            if let Some((cert, key)) = &settings.client {
-                tls = tls.identity(Identity::from_pem(cert, key.as_slice()));
-            }
-            endpoint = endpoint.tls_config(tls).map_err(std::io::Error::other)?;
-        }
         // The channel's worker lives on this runtime, which runs while an
         // export is waited for.
         let channel = {

@@ -94,6 +94,7 @@ to 10 s.
 | `ferritor.identity.exchanges` | `ferritor_identity_exchanges_total` | counter | `issuer` (a configured issuer's name, or unknown), `result` (issued, refused, unavailable, rate_limited) |
 | `ferritor.rate_limit.waited` | `ferritor_rate_limit_waited_seconds` | histogram (s) | the wait for a slot under the server-wide cap |
 | `ferritor.reloads` | `ferritor_reloads_total` | counter | `kind` (policy, certificate, crl, keyring, policy_store, identity, audit_log: the file's reopen at SIGHUP), `result` (policy_store: changed, unchanged, failed, integrity, rollback, recovered; counted on every attempt, while a failure is logged and audited only when it starts, changes or ends) |
+| `ferritor.config.refused` | `ferritor_config_refused` | gauge | 1 while the last settings reload was refused: the server runs on the config it had; 0 normally ([reloading](/reference/configuration#reloading-without-a-restart)) |
 | `ferritor.policy.revision` | `ferritor_policy_revision` | gauge | the stored policies' verified revision in force; absent unless one is |
 | `ferritor.policies` | `ferritor_policies` | gauge | stored policies in force; absent unless verified |
 | `ferritor.audit.queue.depth` | `ferritor_audit_queue_depth` | gauge | entries waiting for the writer |
@@ -180,6 +181,11 @@ secret's due date.
   refused), any `ferritor_audit_failures_total`, and
   `ferritor_reloads_total{kind="audit_log",result="failed"}` (a reopen that
   couldn't open the file: requests are refused until it can).
+- `max by (pod) (ferritor_config_refused) > 0` (or by whatever tells your
+  servers apart) for more than a minute: a config change was refused, all
+  of it, a revocation included. The log and the audit log say why. Fix it
+  before the server restarts, which a broken config keeps down
+  (`ferritor-server --check-config` says).
 - The two expiry gauges, `ferritor_server_certificate_expiry_seconds` and
   `ferritor_tls_crl_next_update_seconds`, getting near.
 - `ferritor_policy_revision` differing between servers for longer than

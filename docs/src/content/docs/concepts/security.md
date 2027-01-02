@@ -510,9 +510,12 @@ None of these is fixed yet.
    the two, so that one request is checked against the old CRLs and decided
    by the new rules (or the reverse): a combination neither the old
    settings nor the new allow, for calls already arriving while it lands.
-   The reload's order keeps a request arriving after it from seeing a
-   combination (its CRLs and grants in the order that never lets in more
-   than either pair: [reloading](/reference/configuration#reloading-without-a-restart)).
+   The same holds for one arriving in the moment between the two going in
+   (the CRLs first, microseconds apart). To avoid it, make the change in
+   two reloads: first take away every grant and refuse every certificate
+   that either loses, and give what's new only once the audit log shows
+   that reload `succeeded` on every server and the requests from before it
+   are done (a minute is plenty).
    Closing it would take the CRLs and the rules in one snapshot, pinned by
    the request.
 

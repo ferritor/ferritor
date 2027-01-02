@@ -36,6 +36,7 @@
 //! | `ferritor.reloads` | counter | `kind` (policy, certificate, crl, keyring), `result` (succeeded, failed, skipped; keyring: changed, unchanged, failed) |
 //! | `ferritor.audit.queue.depth` | gauge | (entries waiting for the writer) |
 //! | `ferritor.in_flight` | gauge | (calls in flight, every one: exempt admin calls too) |
+//! | `ferritor.config.refused` | gauge | (1 while the last settings reload was refused; 0 normally) |
 //! | `ferritor.sealed` | gauge | (1 sealed, 0 unsealed) |
 //! | `ferritor.namespaces` | gauge | (namespaces this server holds KEKs of; absent while sealed) |
 //! | `ferritor.policy.revision` | gauge | (the stored policies' verified revision in force; absent unless one is: compare it across servers to catch a rollback) |
@@ -64,7 +65,7 @@
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
-use opentelemetry::metrics::{Counter, Histogram, Meter, ObservableGauge};
+use opentelemetry::metrics::{Counter, Gauge, Histogram, Meter, ObservableGauge};
 use opentelemetry::{KeyValue, global};
 use opentelemetry_sdk::metrics::SdkMeterProvider;
 
@@ -77,7 +78,7 @@ use crate::tls::ServerTls;
 use crate::watch::Watch;
 
 pub use ferritor_metrics::{
-    Chosen, Export, Exporting, MetricsError, StartError, otlp_endpoint_set,
+    Chosen, Export, Exporting, MetricsError, StartError, check, otlp_endpoint_set,
 };
 
 /// The service name the exporters report unless `OTEL_SERVICE_NAME` says
@@ -115,6 +116,7 @@ pub struct Metrics {
     rewrapped: Counter<u64>,
     handshake_failures: Counter<u64>,
     reloads: Counter<u64>,
+    config_refused: Gauge<u64>,
     rate_limited: Counter<u64>,
     quota_refused: Counter<u64>,
     rate_limit_waited: Histogram<f64>,
@@ -187,6 +189,13 @@ impl Metrics {
             reloads: meter
                 .u64_counter("ferritor.reloads")
                 .with_description("SIGHUP reloads of the policy and the server certificate")
+                .build(),
+            config_refused: meter
+                .u64_gauge("ferritor.config.refused")
+                .with_description(
+                    "1 while the last settings reload was refused (the server runs on the ones \
+                     before); 0 normally",
+                )
                 .build(),
             rate_limited: meter
                 .u64_counter("ferritor.rate_limit.refused")
@@ -325,6 +334,11 @@ impl Metrics {
             1,
             &[KeyValue::new("kind", kind), KeyValue::new("result", result)],
         );
+    }
+
+    /// Whether the last settings reload was refused (`false` at startup).
+    pub fn config_refused(&self, refused: bool) {
+        self.config_refused.record(u64::from(refused), &[]);
     }
 
     /// `listener`: api, exchange or metrics (a scraper without the right
