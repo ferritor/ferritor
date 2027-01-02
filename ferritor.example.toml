@@ -170,10 +170,12 @@ data_database_url = "postgres://ferritor:ferritor@localhost:5434/ferritor_data"
 
 # Who may do what (secured mode; at least one). Each entry grants one
 # identity (`ferritor://<name>`) a list of actions, and for the secret actions
-# (read, write, delete, list, label) the path prefixes they apply to, as whole
-# segments (`billing` covers billing/db, not billing2), or all_paths = true.
+# (read, write, delete, list, label, issue, revoke) the path prefixes they apply to,
+# as whole segments (`billing` covers billing/db, not billing2), or
+# all_paths = true.
 # No paths means no secret access. Admin actions: status, init, unseal, seal,
-# rekey, rotate, rewrap, purge, destroy_kek, namespace, policy. Reloaded on SIGHUP.
+# rekey, rotate, rewrap, purge, destroy_kek, namespace, policy, identity,
+# schedule, forget_lease. Reloaded on SIGHUP.
 # See https://ferritor.dev/guides/policy.
 #
 # These are the config rules: keep them to the operators (and anything that
@@ -189,7 +191,7 @@ data_database_url = "postgres://ferritor:ferritor@localhost:5434/ferritor_data"
 #[[policy]]
 #name = "ops-admin"
 #identity = "ops/alice"
-#actions = ["status", "init", "unseal", "seal", "rekey", "rotate", "rewrap", "purge", "destroy_kek", "namespace", "policy", "identity", "schedule"]
+#actions = ["status", "init", "unseal", "seal", "rekey", "rotate", "rewrap", "purge", "destroy_kek", "namespace", "policy", "identity", "schedule", "forget_lease"]
 #
 #[[policy]]
 #identity = "apps/billing"
@@ -323,6 +325,33 @@ data_database_url = "postgres://ferritor:ferritor@localhost:5434/ferritor_data"
 #{ chars = '!@#$%^&*', min = 2 },
 #]
 #first = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+
+# Dynamic credentials (https://ferritor.dev/guides/dynamic-secrets): logins on
+# a PostgreSQL server, made for one caller and dropped when its lease ends.
+# Each server ferritor makes logins on, and below it the roles to issue:
+# clients issue from a role's path (`ferritor lease issue orders/db/app`), and
+# policies grant `issue` on it. ferritor connects as `username`: a role with
+# CREATEROLE and the admin option on each member_of, never a superuser. Its
+# password is a secret stored in ferritor (password_secret). The connection is
+# verified TLS, by ca_file or the public roots; tls = false only for a
+# loopback host. An entry renamed, removed or pointed at another server
+# strands the leases it issued: revoke them first. Reloaded on SIGHUP; keep it alike on every server.
+#[[dynamic.postgres]]
+#name = "orders"
+#host = "orders-db.internal"
+#port = 5432
+#database = "orders"
+#username = "ferritor_admin"
+#password_secret = "infra/orders-db/admin"
+#ca_file = "/etc/ferritor/orders-db-ca.pem"
+#tls = true
+#[[dynamic.postgres.role]]
+#path = "orders/db/app"
+#member_of = "orders_app"     # the database role its logins act as
+#ttl_minutes = 60             # how long a lease lives, from its issue or its last renewal
+#max_ttl_minutes = 1440       # how long renewals can keep it, at most 43200
+#connection_limit = 10        # connections per login; default: no limit
+#max_leases = 100             # leases at once, 1 to 10000
 
 # How the root key is opened at start (https://ferritor.dev/operations/key-management).
 # Without this section (or with provider = "shamir"), the operators' shares

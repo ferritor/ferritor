@@ -26,7 +26,9 @@ use jiff_sqlx::Timestamp as DbTimestamp;
 use sqlx::types::{Json, Uuid};
 use sqlx::{PgPool, Postgres, Transaction};
 
+mod leases;
 mod schedule;
+pub use leases::{CredentialLease, InvalidLeaseId, LeaseCounts, LeaseId, NewLease, TargetAddress};
 pub use schedule::{Claim, Lease, RunEnd, Task, TaskState};
 
 /// Migrations in `migrations/`, embedded at compile time.

@@ -353,6 +353,49 @@ any of `length`, `charsets` and `first` beside them. Sets holding `"` or `\` are
 `'''…'''`. Each server has its own profiles, and refuses a name it doesn't
 have rather than use another: keep them alike on every server.
 
+<a id="dynamic-secrets"></a>`[[dynamic.postgres]]`: a PostgreSQL server ferritor
+makes logins on ([dynamic secrets](/guides/dynamic-secrets), [PostgreSQL](/guides/dynamic-secrets/postgresql)). Any number;
+reloaded with the file. Keep it alike on every server, and add it only once
+every server runs 1.6 or later: an older one refuses the unknown key, at
+startup and at every reload.
+
+| Key | Default | |
+|---|---|---|
+| `name` | required | Letters, digits, `-`, `_` and `.`, 1 to 63 characters; each name once. Leases remember their target by it: renamed, or pointed at another server, those it issued stay until it's put back ([changing it](/guides/dynamic-secrets#changing-the-configuration)). |
+| `host` | required | One host name or IP address, which the server's certificate must be valid for. Clients are told it too. |
+| `port` | 5432 | |
+| `database` | required | The database ferritor connects to, and clients are told to. |
+| `username` | required | The role ferritor connects as: `CREATEROLE`, and the admin option on every `member_of`; never a superuser. |
+| `password_secret` | required | The path of the secret holding its password, read by the server itself at every use. |
+| `ca_file` | public CAs | The CA (PEM) the server's certificate must chain to. Read at every connection, so a new one needs no reload. |
+| `tls` | `true` | `false` is refused unless `host` is loopback. |
+
+`[[dynamic.postgres.role]]`, below its target, any number (with none, nothing
+is issued there, and the leases it has still end):
+
+| Key | Default | |
+|---|---|---|
+| `path` | required | Where clients issue from, and what policies grant `issue` on; each path once, and never a `password_secret`. |
+| `member_of` | required | The database role every login is a member of, and acts as. |
+| `ttl_minutes` | 60 | How long a lease lives, and how far from now a renewal moves its end; 1 to 43200 (30 days). |
+| `max_ttl_minutes` | 1440 | How long after the issue renewals can move it; `ttl_minutes` to 43200. |
+| `connection_limit` | none | Connections each login may have open, 1 to 10000. |
+| `max_leases` | 100 | Leases the role may have at once, those still being dropped included; 1 to 10000. |
+
+```toml
+[[dynamic.postgres]]
+name = "orders"
+host = "orders-db.internal"
+database = "orders"
+username = "ferritor_admin"
+password_secret = "infra/orders-db/admin"
+ca_file = "/etc/ferritor/orders-db-ca.pem"
+
+[[dynamic.postgres.role]]
+path = "orders/db/app"
+member_of = "orders_app"
+```
+
 `[[policy]]`: the config rules, for the operators (see [policy](/guides/policy);
 the applications' grants are stored policies, managed over the API). Each
 may have a `name`, shown as `config:<name>` (an unnamed one is `config:<n>`, by
@@ -360,7 +403,7 @@ position from 1): each name once, and none an unnamed rule's number, or the
 server refuses to start.
 
 A misspelled key in `ferritor.toml` refuses to start (unknown top-level keys,
-and unknown keys inside `[tls]`, `[rate_limit]`, `[quota]`, `[identity]`, `[seal]`, `[metrics]`, `[[policy]]` and `[[generate_profile]]`). Environment variables get
+and unknown keys inside `[tls]`, `[rate_limit]`, `[quota]`, `[identity]`, `[seal]`, `[metrics]`, `[dynamic]`, `[[policy]]` and `[[generate_profile]]`). Environment variables get
 no such check: the CLI's `FERRITOR_ADDR`, `FERRITOR_CA`, `FERRITOR_CERT`,
 `FERRITOR_KEY`, `FERRITOR_TOKEN_FILE`, `FERRITOR_EXCHANGE` and
 `FERRITOR_OIDC_*` share the prefix and may be set in the same shell, so a
@@ -563,6 +606,13 @@ or refresh the keyring and the stored policies at once. Either reloads, while se
   `rewrap_interval_minutes`), from the next run this server claims;
 - the generate profiles (`[[generate_profile]]`), for every generate from
   then on;
+- the dynamic secrets' targets and roles (`[[dynamic.postgres]]`), for every
+  issue, renewal and revocation from then on, once this reload's
+  `[[policy]]` is in: if that isn't reloaded, neither are they. If
+  `[dynamic]` doesn't load, a new `[[policy]]` that gives someone `issue`
+  waits with it, so nobody gets a login by the previous roles that was
+  meant for the new ones. Any other `[[policy]]` change goes in, taking
+  grants away included;
 - the rate limits but `server_max_in_flight` (a change to it warns, and
   waits for a restart). Counters carry over: a reload doesn't refill
   anyone's burst;

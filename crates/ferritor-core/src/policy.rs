@@ -95,6 +95,10 @@ pub enum SecretAction {
     Delete,
     List,
     Label,
+    /// Issue dynamic credentials (a database login) from a role's path.
+    Issue,
+    /// See a dynamic role's leases, and revoke anyone's.
+    Revoke,
 }
 
 /// The admin actions' names (the server's `authz::Action`, `is_admin`), only
@@ -113,15 +117,18 @@ pub const ADMIN_ACTIONS: &[&str] = &[
     "policy",
     "identity",
     "schedule",
+    "forget_lease",
 ];
 
 impl SecretAction {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 7] = [
         Self::Read,
         Self::Write,
         Self::Delete,
         Self::List,
         Self::Label,
+        Self::Issue,
+        Self::Revoke,
     ];
 
     pub fn name(self) -> &'static str {
@@ -131,6 +138,8 @@ impl SecretAction {
             Self::Delete => "delete",
             Self::List => "list",
             Self::Label => "label",
+            Self::Issue => "issue",
+            Self::Revoke => "revoke",
         }
     }
 
@@ -236,11 +245,13 @@ pub enum PolicyError {
         #[source]
         source: PathError,
     },
-    #[error("unknown action `{0}` (a stored policy grants read, write, delete, list, label)")]
+    #[error(
+        "unknown action `{0}` (a stored policy grants read, write, delete, list, label, issue, revoke)"
+    )]
     UnknownAction(String),
     #[error(
         "`{0}` is an admin action: only the config rules (ferritor.toml) grant those; a stored \
-         policy grants read, write, delete, list, label"
+         policy grants read, write, delete, list, label, issue, revoke"
     )]
     AdminAction(String),
     #[error("no actions")]

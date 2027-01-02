@@ -189,6 +189,7 @@ may be added; treat an unknown one by its HTTP status.
 | 409 | `unknown_profile` | a generate naming a profile the server's config doesn't have | another profile, or an operator adds it to every server |
 | 409 | `unknown_rotation_class` | a write (put, generate, label change) setting `ferritor.rotation` to a class the server's config (`[rotation_class]`) doesn't have; nothing was written | `true`, another class, or an operator adds it to every server |
 | 409 | `quota_exceeded` | a write (put, generate, restore) that would make one more path live in a namespace at its limit (`[quota]`); nothing was written | delete paths there, or an operator raises the limit |
+| 409 | `too_many_leases` | an issue from a dynamic role at its `max_leases`; nothing was issued | revoke unused leases, or an operator raises it |
 | 409 | `busy` | too many concurrent writes to one path, or new paths at once in a namespace with a quota | retry as is |
 | 409 | `aborted` | a conflict that a retry resolves | retry |
 | 413 | `invalid_argument` | the body is over the limit | |
@@ -201,6 +202,9 @@ may be added; treat an unknown one by its HTTP status.
 | 503 | `unknown_kek` | this server can't open the secret's key (another server rekeyed) | another server |
 | 503 | `policy_unverified` | the stored policies don't verify; only they would allow this | an operator repairs them |
 | 503 | `failed_precondition` | a policy write this server can't make now: another server rekeyed, so its root key is out of date | another server; an operator seals and unseals this one with the new shares |
+| 503 | `target_unavailable` | a dynamic role's database can't be reached, or didn't answer in time; no login was handed out | retry later |
+| 503 | `target_refused` | a dynamic role's database refused what ferritor asked | an operator: the server's log has its answer |
+| 503 | `target_password` | the server couldn't read the password it connects to a dynamic role's database with | an operator stores it |
 | 503 | `unavailable` | a database didn't answer in time, or the server is at its cap of calls in flight; a write's outcome is unknown | retry (a check-and-set put is safe to retry) |
 | 500 | `internal` | logged on the server, never detailed here | |
 
@@ -341,6 +345,53 @@ Changes labels: `{"set": {"owner": "payments"}, "remove": ["env"]}` (either
 may be left out). Answers the labels now: `{"labels": {"owner": "payments"}}`.
 Labels are plain metadata, never secret.
 
+## Dynamic secrets
+
+Logins made for the caller, dropped when their lease ends ([dynamic
+secrets](/guides/dynamic-secrets)). `{path}` is a role of the server's
+config. A server older than 1.6 answers `404` to all four.
+
+### `POST /v1/credentials/{path}` (`issue`)
+
+Makes a login. The body is `{}`; the password is in this answer and nowhere
+else.
+
+```json
+{"lease": {"id": "0199c2d4-7a1b-7c3e-8f00-112233445566", "path": "orders/db/app",
+           "identity": "apps/orders", "created_at": "2026-12-27T10:00:00Z",
+           "expires_at": "2026-12-27T11:00:00Z", "max_expires_at": "2026-12-28T10:00:00Z",
+           "revoking": false},
+ "database": {"engine": "postgres", "host": "orders-db.internal", "port": 5432,
+              "database": "orders", "username": "fe_app_0199c2d47a1b7c3e8f00112233445566",
+              "password": "…"}}
+```
+
+### `POST /v1/lease-renew/{path}` (`issue`)
+
+`{"lease_id": "…"}`: moves one of the caller's own leases to the role's
+`ttl_minutes` from now, at most to `max_expires_at`. Answers with the
+lease. `404 not_found` if it ended: issue again. A renewal that fails
+otherwise (`503`) may have moved the lease's expiry, not the login's, which
+then ends earlier: renew again.
+
+### `POST /v1/lease-revoke/{path}` (`issue`; `revoke` with `any`)
+
+`{"lease_id": "…", "any": false}`: ends one of the caller's own leases, or
+with `any` anyone's, and drops its login. `{"pending": true}` if that
+couldn't be done yet: the servers keep trying, in vain while the target it
+was made on [isn't in their config](/guides/dynamic-secrets#changing-the-configuration).
+
+### `GET /v1/leases?path=…&page_size=…&page_token=…` (`revoke`)
+
+The leases of the role at `path` and of every role below it, by path, then
+oldest first; never a password. `path` empty lists every role's,
+`page_size` 0 means 100, capped at 1000. `revoking` is a lease that ended
+and whose login isn't known to be gone yet.
+
+```json
+{"leases": [], "next_page_token": ""}
+```
+
 ## Policies
 
 The stored policies (see [policy](/guides/policy)). Every endpoint needs the
@@ -379,7 +430,8 @@ Creates or replaces a stored policy:
  "description": "billing app, read only", "expected_version": 0}
 ```
 
-`actions`: secret actions only (`read`, `write`, `delete`, `list`, `label`);
+`actions`: secret actions only (`read`, `write`, `delete`, `list`, `label`, `issue`,
+`revoke`);
 an admin action is `422`. Exactly one of `paths` and `all_paths: true`.
 `expected_version`: `0` only creates, `N` only replaces version `N`.
 

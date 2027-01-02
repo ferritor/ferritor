@@ -15,7 +15,7 @@ both.
 | | config rules (`ferritor.toml`) | stored policies (keys database) |
 |---|---|---|
 | For | the operators, and anything that mustn't depend on the database | the applications |
-| May grant | any action | secret actions only (read, write, delete, list, label) |
+| May grant | any action | secret actions only (read, write, delete, list, label, issue, revoke) |
 | Managed by | editing the file (reloaded when it changes, or at SIGHUP) | `ferritor policy`, the gRPC `PolicyService` or the JSON API, with the `policy` action |
 | In force | always (secret grants only matter unsealed) | while unsealed, once verified |
 | Required in secured mode | at least one rule | none |
@@ -264,6 +264,8 @@ Secret actions (on paths):
 | `delete` | deleting every version of a secret |
 | `list` | metadata only: listing paths under a prefix, a path's history and its metadata (labels included); never values |
 | `label` | changing a path's labels (see [secrets](/guides/secrets)) |
+| `issue` | making a login of a dynamic role, and renewing and revoking one's own leases (see [dynamic secrets](/guides/dynamic-secrets)) |
+| `revoke` | seeing the leases of the dynamic roles at or below a path, with who holds them, and revoking anyone's; it issues nothing |
 
 Admin actions (on the server; config rules only):
 
@@ -282,6 +284,7 @@ Admin actions (on the server; config rules only):
 | `policy` | managing and reading the stored policies, and checking access |
 | `identity` | creating, rotating and inspecting the workload-identity issuing CA (`ferritor identity`; see [workload identity](/guides/workload-identity)) |
 | `schedule` | pausing and resuming the scheduled tasks for every server (`ferritor schedule pause` and `resume`; see [scheduled tasks](/operations/running#scheduled-tasks)). Showing the schedule is `status`'s |
+| `forget_lease` | forgetting a [dynamic secret's lease](/guides/dynamic-secrets#changing-the-configuration) whose login no server can drop any more (`ferritor lease forget`) |
 
 Things worth knowing:
 
@@ -291,6 +294,16 @@ Things worth knowing:
 - **`label` is separate from `write`.** An inventory or CI tool can tag
   secrets without being able to read or store values, and a put that sets
   labels needs both.
+- **`issue` reads nothing, and `read` issues nothing.** A dynamic role's
+  path holds no secret, and neither do `write`, `delete`, `list` and
+  `label` give anything there: a grant on `orders/` for its secrets doesn't
+  show or end the logins of a role added at `orders/db/app`. That's
+  `revoke`. Grant `issue` on the role's whole path, not a
+  shorter prefix: like any grant, it covers every role below it, those
+  added later included.
+- **`issue` and `revoke` need every server on 1.6 or later.** An older one
+  refuses to start with either in a config rule, refuses to store it in a policy, and
+  leaves it out (with a warning) of a policy stored by a newer one.
 - **`list` is metadata.** A dashboard needs no `read`. A path's history is
   recorded as `list` on the path, so "who read this secret?" is answered by
   the `read` entries alone.

@@ -97,6 +97,12 @@ async fn prometheus_scrapes_every_documented_metric_and_no_path() {
         last_success: Some(jiff::Timestamp::UNIX_EPOCH + jiff::SignedDuration::from_hours(24)),
     }]);
     let _schedule_gauges = metrics::observe_schedule(schedule);
+    let leases = Arc::new(ferritor_server::dynamic::LeaseGauges::default());
+    leases.set(ferritor_datastore::LeaseCounts {
+        leases: 2,
+        overdue: 1,
+    });
+    let _lease_gauges = metrics::observe_leases(leases);
     env.gate
         .reload_policy(PolicyReload::Skipped("dev mode: no policy"));
     env.secrets.put(&ANON, "app/db", b"x").await.unwrap();
@@ -118,6 +124,7 @@ async fn prometheus_scrapes_every_documented_metric_and_no_path() {
     recorded.rate_limit_waited(Duration::from_millis(3));
     recorded.exchange("k8s", "issued");
     recorded.watch_resync("lagged");
+    recorded.dynamic_operation("expire", "ok");
     recorded.auto_unseal("held");
     recorded.scheduled_run("purge", "ok", Duration::from_millis(40));
 
@@ -137,7 +144,7 @@ async fn prometheus_scrapes_every_documented_metric_and_no_path() {
     // Exactly the documented families, under their Prometheus names.
     let documented = documented_families().unwrap();
     assert_eq!(families(&unsealed), documented);
-    assert_eq!(documented.len(), 41);
+    assert_eq!(documented.len(), 44);
     let line = |body: &str, prefix: &str| {
         body.lines()
             .find(|l| l.starts_with(prefix))

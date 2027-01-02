@@ -168,6 +168,19 @@ labels.
 | `ferritor metadata set` | `PATH`, `KEY=VALUE…` | set labels |
 | `ferritor metadata unset` | `PATH`, `KEY…` | remove labels |
 
+### Dynamic secrets
+
+[Dynamic secrets](/guides/dynamic-secrets): a database login made for you,
+and dropped when its lease ends.
+
+| Command | Options | |
+|---|---|---|
+| `ferritor lease issue` | `PATH`, `--format text\|json` | make a login of the role at the path, and print it with its lease: the only time its password is shown |
+| `ferritor lease renew` | `PATH`, `LEASE` | move one of your own leases' expiry on |
+| `ferritor lease revoke` | `PATH`, `LEASE`, `--any` | end one of your own leases now and drop its login; `--any` for anyone's (the `revoke` permission) |
+| `ferritor lease list` | `[PATH]` | the leases of a role, or of every role below a prefix, and who holds them (the `revoke` permission) |
+| `ferritor lease forget` | `PATH`, `LEASE` | forget a lease that ended and whose login no server can drop, its database gone from the config or moved ([stranded leases](/guides/dynamic-secrets#changing-the-configuration); the `forget_lease` permission) |
+
 ### Policies
 
 [Policy](/guides/policy): the config rules (read-only here, as

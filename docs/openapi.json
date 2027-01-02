@@ -92,6 +92,59 @@
         }
       }
     },
+    "/v1/credentials/{path}": {
+      "post": {
+        "tags": [
+          "dynamic"
+        ],
+        "summary": "Issue a database login (`issue`).",
+        "description": "Makes a login of the dynamic role at the path, and a lease for it. The\npassword is in this answer and nowhere else. 404 if this server's config\nhas no such role; 409 `too_many_leases` at the role's limit; 503\n`target_unavailable` while the database can't be reached. The body is\n`{}`.",
+        "operationId": "issueCredentials",
+        "parameters": [
+          {
+            "name": "path",
+            "in": "path",
+            "description": "The role's path, slashes included (`orders/db/app`).",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/IssueBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "The login.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/IssuedBody"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "An error: see `error.code`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/v1/generate/{path}": {
       "post": {
         "tags": [
@@ -178,6 +231,175 @@
         "security": [
           {}
         ]
+      }
+    },
+    "/v1/lease-renew/{path}": {
+      "post": {
+        "tags": [
+          "dynamic"
+        ],
+        "summary": "Renew one of the caller's own leases (`issue`).",
+        "description": "Its expiry moves to the role's `ttl_minutes` from now, at most to\n`max_expires_at`, never earlier. 404 for a lease that ended: issue again.\nA renewal that fails otherwise may have moved the lease's expiry, not the\nlogin's, which then ends earlier: renew again.",
+        "operationId": "renewLease",
+        "parameters": [
+          {
+            "name": "path",
+            "in": "path",
+            "description": "The role's path, slashes included (`orders/db/app`).",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RenewBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "The lease now.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LeaseBody"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "An error: see `error.code`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/lease-revoke/{path}": {
+      "post": {
+        "tags": [
+          "dynamic"
+        ],
+        "summary": "Revoke a lease (`issue`, or `revoke` with `any`).",
+        "description": "Ends it now: its sessions on the database are closed and its login\ndropped. `pending` if that couldn't be done yet: the servers keep trying,\nin vain while the target it was made on isn't in their config.",
+        "operationId": "revokeLease",
+        "parameters": [
+          {
+            "name": "path",
+            "in": "path",
+            "description": "The role's path, slashes included (`orders/db/app`).",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RevokeBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "The lease ended.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RevokedBody"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "An error: see `error.code`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/leases": {
+      "get": {
+        "tags": [
+          "dynamic"
+        ],
+        "summary": "List leases (`revoke`).",
+        "description": "Those of the role at `path` and of every role below it, by path, then\noldest first. Never a password.",
+        "operationId": "listLeases",
+        "parameters": [
+          {
+            "name": "path",
+            "in": "query",
+            "description": "A role's path, or a prefix of several (whole segments); empty or\nabsent lists everything.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "page_size",
+            "in": "query",
+            "description": "0 or absent: 100; capped at 1000.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "page_token",
+            "in": "query",
+            "description": "The previous page's `next_page_token`.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "One page.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LeasesBody"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "An error: see `error.code`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
       }
     },
     "/v1/metadata/{path}": {
@@ -1204,6 +1426,42 @@
           }
         }
       },
+      "DatabaseBody": {
+        "type": "object",
+        "description": "Where to connect, and as whom.",
+        "required": [
+          "engine",
+          "host",
+          "port",
+          "database",
+          "username",
+          "password"
+        ],
+        "properties": {
+          "database": {
+            "type": "string"
+          },
+          "engine": {
+            "type": "string",
+            "description": "`postgres`."
+          },
+          "host": {
+            "type": "string"
+          },
+          "password": {
+            "type": "string",
+            "description": "Nowhere else but here."
+          },
+          "port": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "username": {
+            "type": "string"
+          }
+        }
+      },
       "DeletedBody": {
         "type": "object",
         "required": [
@@ -1249,6 +1507,10 @@
           "unknown_profile",
           "unknown_rotation_class",
           "quota_exceeded",
+          "too_many_leases",
+          "target_unavailable",
+          "target_refused",
+          "target_password",
           "busy",
           "aborted",
           "misdirected_request",
@@ -1327,6 +1589,27 @@
           }
         }
       },
+      "IssueBody": {
+        "type": "object",
+        "description": "Nothing to choose: the role decides (`{}`).",
+        "additionalProperties": false
+      },
+      "IssuedBody": {
+        "type": "object",
+        "description": "A login, and its lease.",
+        "required": [
+          "lease",
+          "database"
+        ],
+        "properties": {
+          "database": {
+            "$ref": "#/components/schemas/DatabaseBody"
+          },
+          "lease": {
+            "$ref": "#/components/schemas/LeaseBody"
+          }
+        }
+      },
       "LabelsBody": {
         "type": "object",
         "description": "A change to a secret's labels.",
@@ -1366,6 +1649,71 @@
             "propertyNames": {
               "type": "string"
             }
+          }
+        }
+      },
+      "LeaseBody": {
+        "type": "object",
+        "required": [
+          "id",
+          "path",
+          "identity",
+          "created_at",
+          "expires_at",
+          "max_expires_at",
+          "revoking"
+        ],
+        "properties": {
+          "created_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "expires_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "The login stops working then, unless renewed. While `revoking`, when\nthe lease ended: the login may work until it's dropped."
+          },
+          "id": {
+            "type": "string"
+          },
+          "identity": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Who it was issued to; null in dev mode."
+          },
+          "max_expires_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "As far as renewals can move it."
+          },
+          "path": {
+            "type": "string",
+            "description": "The role's path."
+          },
+          "revoking": {
+            "type": "boolean",
+            "description": "It ended, but its login isn't known to be gone yet: the servers keep\ntrying."
+          }
+        }
+      },
+      "LeasesBody": {
+        "type": "object",
+        "required": [
+          "leases",
+          "next_page_token"
+        ],
+        "properties": {
+          "leases": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/LeaseBody"
+            }
+          },
+          "next_page_token": {
+            "type": "string",
+            "description": "Empty on the last page."
           }
         }
       },
@@ -1658,6 +2006,18 @@
         },
         "additionalProperties": false
       },
+      "RenewBody": {
+        "type": "object",
+        "required": [
+          "lease_id"
+        ],
+        "properties": {
+          "lease_id": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false
+      },
       "RestoreBody": {
         "type": "object",
         "description": "Which deleted version to bring back.",
@@ -1715,6 +2075,34 @@
           }
         }
       },
+      "RevokeBody": {
+        "type": "object",
+        "required": [
+          "lease_id"
+        ],
+        "properties": {
+          "any": {
+            "type": "boolean",
+            "description": "Another caller's lease too: takes `revoke` on the path instead of\n`issue`."
+          },
+          "lease_id": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false
+      },
+      "RevokedBody": {
+        "type": "object",
+        "required": [
+          "pending"
+        ],
+        "properties": {
+          "pending": {
+            "type": "boolean",
+            "description": "The lease ended, but its login couldn't be dropped yet: the servers\nkeep trying, in vain while the target it was made on isn't in their\nconfig."
+          }
+        }
+      },
       "SecretActionName": {
         "type": "string",
         "description": "What a stored policy may grant (an admin action is refused, 422).",
@@ -1723,7 +2111,9 @@
           "write",
           "delete",
           "list",
-          "label"
+          "label",
+          "issue",
+          "revoke"
         ]
       },
       "SecretBody": {
@@ -1890,6 +2280,10 @@
     {
       "name": "policies",
       "description": "Stored policies: the applications' grants."
+    },
+    {
+      "name": "dynamic",
+      "description": "Dynamic credentials: logins made for one caller, dropped when their lease ends."
     }
   ]
 }

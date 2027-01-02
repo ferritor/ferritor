@@ -15,11 +15,12 @@ use ferritor_core::crypto::ShareParams;
 use ferritor_core::labels::{self, Labels};
 use ferritor_core::messages::{self, reason};
 use ferritor_core::proto::v1 as pb;
+use ferritor_core::proto::v1::dynamic_service_server::{DynamicService, DynamicServiceServer};
 use ferritor_core::proto::v1::policy_service_server::{PolicyService, PolicyServiceServer};
 use ferritor_core::proto::v1::secrets_service_server::{SecretsService, SecretsServiceServer};
 use ferritor_core::proto::v1::system_service_server::SystemService;
 use ferritor_datastore::{
-    Datastore, DatastoreError, PathMetadata, SecretMetadata, Task, TaskState,
+    CredentialLease, Datastore, DatastoreError, PathMetadata, SecretMetadata, Task, TaskState,
 };
 use serde_json::json;
 use tonic::{Code, Request, Response, Status};
@@ -29,6 +30,7 @@ use zeroize::Zeroizing;
 use crate::audit::{self, Gate, Outcome, Refused};
 use crate::authz::{Action, Caller, Target};
 use crate::destroy::{Destroy, DestroyError};
+use crate::dynamic::{self, DynamicError};
 use crate::error_chain;
 use crate::keyring::{self, MismatchError};
 use crate::namespaces::{NamespaceError, NamespaceInfo, Namespaces};
@@ -1972,6 +1974,176 @@ impl From<SecretsError> for Status {
     }
 }
 
+/// `DynamicService`: dynamic credentials.
+pub struct Dynamic {
+    dynamic: Arc<dynamic::Dynamic>,
+}
+
+pub fn dynamic_service(dynamic: Arc<dynamic::Dynamic>) -> DynamicServiceServer<Dynamic> {
+    // Requests are a path and an id.
+    DynamicServiceServer::new(Dynamic { dynamic }).max_decoding_message_size(16 * 1024)
+}
+
+impl From<DynamicError> for Status {
+    fn from(e: DynamicError) -> Self {
+        use DynamicError as E;
+        // Without the sources: what a target or the admin password's secret
+        // answered is the operators' (the log), not the caller's.
+        let logged = || tracing::warn!(error = %error_chain(&e), "dynamic credentials");
+        match e {
+            E::Request(e) => e.into(),
+            E::NoRole(_) | E::NoLease { .. } => Status::not_found(e.to_string()),
+            E::InvalidLeaseId => Status::invalid_argument(e.to_string()),
+            E::TooManyLeases { max, .. } => Status::with_error_details(
+                Code::FailedPrecondition,
+                e.to_string(),
+                ErrorDetails::with_error_info(
+                    reason::TOO_MANY_LEASES,
+                    messages::DOMAIN,
+                    HashMap::from([("max".to_owned(), max.to_string())]),
+                ),
+            ),
+            E::NotStranded { .. } => with_reason(
+                Code::FailedPrecondition,
+                e.to_string(),
+                reason::LEASE_NOT_STRANDED,
+            ),
+            E::Unavailable { .. } => {
+                logged();
+                with_reason(Code::Unavailable, e.to_string(), reason::TARGET_UNAVAILABLE)
+            }
+            E::Refused { .. } => {
+                logged();
+                with_reason(
+                    Code::FailedPrecondition,
+                    e.to_string(),
+                    reason::TARGET_REFUSED,
+                )
+            }
+            E::AdminPassword { .. } => {
+                logged();
+                with_reason(
+                    Code::FailedPrecondition,
+                    e.to_string(),
+                    reason::TARGET_PASSWORD,
+                )
+            }
+            E::Revoked => Status::aborted(e.to_string()),
+            E::Generate(_) => {
+                tracing::error!(error = %error_chain(&e), "internal error");
+                Status::internal("internal error")
+            }
+        }
+    }
+}
+
+fn lease(lease: CredentialLease) -> pb::Lease {
+    pb::Lease {
+        id: lease.id.to_string(),
+        path: lease.path.to_string(),
+        identity: lease.identity.unwrap_or_default(),
+        created_at_unix: lease.created_at.as_second(),
+        expires_at_unix: lease.expires_at.as_second(),
+        max_expires_at_unix: lease.max_expires_at.as_second(),
+        revoking: lease.revoking,
+    }
+}
+
+#[tonic::async_trait]
+impl DynamicService for Dynamic {
+    async fn issue_credentials(
+        &self,
+        request: Request<pb::IssueCredentialsRequest>,
+    ) -> Result<Response<pb::IssueCredentialsResponse>, Status> {
+        let caller = caller(self.dynamic.gate(), &request, Action::Issue)?;
+        let issued = self
+            .dynamic
+            .issue(&caller, &request.into_inner().path)
+            .await?;
+        let address = issued.lease.address.clone();
+        Ok(Response::new(pb::IssueCredentialsResponse {
+            lease: Some(lease(issued.lease)),
+            credentials: Some(pb::issue_credentials_response::Credentials::Database(
+                pb::DatabaseCredentials {
+                    engine: dynamic::POSTGRES.to_owned(),
+                    host: address.host,
+                    port: address.port.into(),
+                    database: address.database,
+                    username: issued.username,
+                    password: issued.password.to_string(),
+                },
+            )),
+        }))
+    }
+
+    async fn renew_lease(
+        &self,
+        request: Request<pb::RenewLeaseRequest>,
+    ) -> Result<Response<pb::RenewLeaseResponse>, Status> {
+        let caller = caller(self.dynamic.gate(), &request, Action::Issue)?;
+        let req = request.into_inner();
+        let renewed = self
+            .dynamic
+            .renew(&caller, &req.path, &req.lease_id)
+            .await?;
+        Ok(Response::new(pb::RenewLeaseResponse {
+            lease: Some(lease(renewed)),
+        }))
+    }
+
+    async fn revoke_lease(
+        &self,
+        request: Request<pb::RevokeLeaseRequest>,
+    ) -> Result<Response<pb::RevokeLeaseResponse>, Status> {
+        let action = dynamic::revoke_action(request.get_ref().any);
+        let caller = caller(self.dynamic.gate(), &request, action)?;
+        let req = request.into_inner();
+        let revoked = self
+            .dynamic
+            .revoke(&caller, &req.path, &req.lease_id, req.any)
+            .await?;
+        Ok(Response::new(pb::RevokeLeaseResponse {
+            pending: revoked != dynamic::Revoked::Done,
+        }))
+    }
+
+    async fn list_leases(
+        &self,
+        request: Request<pb::ListLeasesRequest>,
+    ) -> Result<Response<pb::ListLeasesResponse>, Status> {
+        let caller = caller(self.dynamic.gate(), &request, Action::Revoke)?;
+        let req = request.into_inner();
+        let page = self
+            .dynamic
+            .list(&caller, &req.path, req.page_size, &req.page_token)
+            .await?;
+        Ok(Response::new(pb::ListLeasesResponse {
+            leases: page.leases.into_iter().map(lease).collect(),
+            next_page_token: page.next_page_token,
+        }))
+    }
+
+    async fn forget_lease(
+        &self,
+        request: Request<pb::ForgetLeaseRequest>,
+    ) -> Result<Response<pb::ForgetLeaseResponse>, Status> {
+        let caller = caller(self.dynamic.gate(), &request, Action::ForgetLease)?;
+        let req = request.into_inner();
+        let forgotten = self
+            .dynamic
+            .forget(&caller, &req.path, &req.lease_id)
+            .await?;
+        let address = forgotten.lease.address;
+        Ok(Response::new(pb::ForgetLeaseResponse {
+            username: forgotten.username,
+            host: address.host,
+            port: address.port.into(),
+            database: address.database,
+            dropped: forgotten.dropped,
+        }))
+    }
+}
+
 fn secret_metadata(m: SecretMetadata) -> pb::SecretMetadata {
     pb::SecretMetadata {
         path: m.path.to_string(),
@@ -2303,6 +2475,8 @@ fn secret_action(action: i32) -> Result<ferritor_core::policy::SecretAction, Sta
         Ok(pb::SecretAction::Delete) => Ok(A::Delete),
         Ok(pb::SecretAction::List) => Ok(A::List),
         Ok(pb::SecretAction::Label) => Ok(A::Label),
+        Ok(pb::SecretAction::Issue) => Ok(A::Issue),
+        Ok(pb::SecretAction::Revoke) => Ok(A::Revoke),
         Ok(pb::SecretAction::Unspecified) | Err(_) => Err(Status::invalid_argument(format!(
             "unknown secret action {action}"
         ))),

@@ -125,6 +125,8 @@ behind for inspection; to clean up:
 
 ```sh
 for s in keys-db data-db; do echo "SELECT format('DROP DATABASE %I WITH (FORCE)', datname) FROM pg_database WHERE datname LIKE 'ferritor\_%\_test\_%' \gexec" | docker compose exec -T $s psql -U ferritor -d postgres -q; done
+# then the roles of the dynamic secrets' tests, their logins first
+echo "SELECT format('DROP ROLE %I', r) FROM (SELECT DISTINCT l.rolname AS r, 1 AS o FROM pg_auth_members m JOIN pg_roles l ON l.oid = m.member JOIN pg_roles g ON g.oid = m.roleid WHERE g.rolname LIKE 'ferritor\_target\_test\_%\_app' AND l.rolname LIKE 'fe\_%' UNION ALL SELECT rolname, 2 FROM pg_roles WHERE rolname LIKE 'ferritor\_target\_test\_%') t ORDER BY o, r \gexec" | docker compose exec -T data-db psql -U ferritor -d postgres -q
 ```
 
 TLS tests use `ferritor_testkit::pki::Ca`, which makes certificates and CRLs at

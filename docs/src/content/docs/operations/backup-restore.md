@@ -80,6 +80,39 @@ breaks ferritor in worse ways than an old backup does. See
    the only one allowed, revokes every key in it. A data database as old as
    the keys database can't tell: rotate with `--now` anyway if a key was
    revoked since.
+6. **With dynamic secrets, look for logins the restored data database
+   doesn't know of**: those issued since its backup. They can't log in past
+   their expiry, but no server drops them or closes their sessions. Don't
+   wait for the restored leases to end. On each target:
+
+   ```sql
+   SELECT rolname, rolvaliduntil FROM pg_roles
+   WHERE rolname ~ '^fe_[a-z0-9_]+_[0-9a-f]{32}$';
+   ```
+
+   One that isn't in `ferritor lease list` (its lease's id is the name's
+   last 32 digits; the list shows it with hyphens, so take those out before
+   comparing), and whose issue the audit log has (search it for the
+   name), is yours to end; one it doesn't have may be another ferritor
+   deployment's, or not ferritor's at all. A crash right after an issue can
+   have lost its entry, so look at the group it's a member of too: if no
+   other deployment has ever used that group as a `member_of`, it's yours.
+   If one may have, check its leases and its audit log first, and leave a
+   login you can't place: it can't log in past its expiry. To end one: `ALTER ROLE … NOLOGIN`, close its sessions
+   (`pg_terminate_backend`), then `DROP ROLE`. If that's refused because
+   objects depend on it, first run `REASSIGN OWNED BY … TO` its group and
+   `DROP OWNED BY …` in each database it names.
+
+   **Revoke the leases revoked since the backup again**, before clients
+   reach the servers: they're back as if never revoked. Find them in the
+   audit log (the operation `revoke`), and for each one `ferritor lease
+   list` still shows run `ferritor lease revoke PATH LEASE --any`. Most
+   logins are gone already, and the lease then only counts towards
+   `max_leases`; but one whose target couldn't be reached at the time may
+   still exist, and works until the restored lease expires, or longer if its
+   holder renews it. A login is dropped only while its target is in the
+   servers' configuration: put a target taken out since back first, or end
+   the login by hand as above.
 
 ### The root commitment after a restore
 

@@ -88,6 +88,8 @@ fn proto_action(action: SecretAction) -> pb::SecretAction {
         SecretAction::Delete => pb::SecretAction::Delete,
         SecretAction::List => pb::SecretAction::List,
         SecretAction::Label => pb::SecretAction::Label,
+        SecretAction::Issue => pb::SecretAction::Issue,
+        SecretAction::Revoke => pb::SecretAction::Revoke,
     }
 }
 

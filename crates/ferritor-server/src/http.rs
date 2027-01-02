@@ -77,7 +77,7 @@ use base64::engine::general_purpose::STANDARD;
 use ferritor_core::labels::{self, Labels};
 use ferritor_core::messages::reason;
 use ferritor_core::path::SecretPath;
-use ferritor_datastore::SecretMetadata;
+use ferritor_datastore::{CredentialLease, SecretMetadata};
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use tonic::service::Routes;
@@ -88,6 +88,7 @@ use zeroize::Zeroizing;
 
 use crate::audit::Gate;
 use crate::authz::{Action, Caller};
+use crate::dynamic::{self, Dynamic};
 use crate::health::Readiness;
 use crate::policies::{self, Policies};
 use crate::secrets::{MAX_VALUE_SIZE, Secrets, SecretsError};
@@ -101,7 +102,18 @@ use crate::{error_chain, grpc};
 /// entry in `ApiDoc`'s `paths` and one in `ROUTES` in `tests/http.rs`.
 /// Nothing fails if all three are missing (axum can't list its routes): the
 /// route works, undocumented.
-pub fn router(secrets: Arc<Secrets>, readiness: Arc<Readiness>, policies: Arc<Policies>) -> Router {
+pub fn router(
+    secrets: Arc<Secrets>,
+    readiness: Arc<Readiness>,
+    policies: Arc<Policies>,
+    dynamic: Arc<Dynamic>,
+) -> Router {
+    let dynamic_routes = Router::new()
+        .route("/v1/credentials/{*path}", post(issue_credentials))
+        .route("/v1/leases", get(list_leases))
+        .route("/v1/lease-renew/{*path}", post(renew_lease))
+        .route("/v1/lease-revoke/{*path}", post(revoke_lease))
+        .with_state(dynamic);
     let ready = Router::new()
         .route("/v1/health", get(health))
         .with_state(readiness);
@@ -130,6 +142,7 @@ pub fn router(secrets: Arc<Secrets>, readiness: Arc<Readiness>, policies: Arc<Po
         )
         .merge(ready)
         .merge(policy_routes)
+        .merge(dynamic_routes)
         .fallback(|| async {
             ApiError::new(
                 StatusCode::NOT_FOUND,
@@ -192,6 +205,10 @@ pub fn openapi() -> utoipa::openapi::OpenApi {
         apply_policies,
         check_access,
         review_access,
+        issue_credentials,
+        list_leases,
+        renew_lease,
+        revoke_lease,
     ),
     modifiers(&MutualTls),
     security(("client_certificate" = [])),
@@ -199,6 +216,7 @@ pub fn openapi() -> utoipa::openapi::OpenApi {
         (name = "health", description = "Readiness, for load balancers."),
         (name = "secrets", description = "Secrets: versions, history, metadata and labels."),
         (name = "policies", description = "Stored policies: the applications' grants."),
+        (name = "dynamic", description = "Dynamic credentials: logins made for one caller, dropped when their lease ends."),
     )
 )]
 struct ApiDoc;
@@ -446,6 +464,100 @@ struct GenerateBody {
     #[serde(default)]
     #[schema(value_type = std::collections::HashMap<String, String>)]
     labels: Labels,
+}
+
+/// Nothing to choose: the role decides (`{}`).
+#[derive(Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+struct IssueBody {}
+
+/// A login, and its lease.
+#[derive(Serialize, ToSchema)]
+struct IssuedBody {
+    lease: LeaseBody,
+    database: DatabaseBody,
+}
+
+/// Where to connect, and as whom.
+#[derive(Serialize, ToSchema)]
+struct DatabaseBody {
+    /// `postgres`.
+    engine: &'static str,
+    host: String,
+    port: u16,
+    database: String,
+    username: String,
+    /// Nowhere else but here.
+    password: String,
+}
+
+#[derive(Serialize, ToSchema)]
+struct LeaseBody {
+    id: String,
+    /// The role's path.
+    path: String,
+    /// Who it was issued to; null in dev mode.
+    #[schema(required)]
+    identity: Option<String>,
+    #[schema(format = DateTime)]
+    created_at: String,
+    /// The login stops working then, unless renewed. While `revoking`, when
+    /// the lease ended: the login may work until it's dropped.
+    #[schema(format = DateTime)]
+    expires_at: String,
+    /// As far as renewals can move it.
+    #[schema(format = DateTime)]
+    max_expires_at: String,
+    /// It ended, but its login isn't known to be gone yet: the servers keep
+    /// trying.
+    revoking: bool,
+}
+
+#[derive(Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+struct RenewBody {
+    lease_id: String,
+}
+
+#[derive(Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+struct RevokeBody {
+    lease_id: String,
+    /// Another caller's lease too: takes `revoke` on the path instead of
+    /// `issue`.
+    #[serde(default)]
+    any: bool,
+}
+
+#[derive(Serialize, ToSchema)]
+struct RevokedBody {
+    /// The lease ended, but its login couldn't be dropped yet: the servers
+    /// keep trying, in vain while the target it was made on isn't in their
+    /// config.
+    pending: bool,
+}
+
+#[derive(Deserialize, IntoParams)]
+#[into_params(parameter_in = Query)]
+#[serde(deny_unknown_fields)]
+struct LeasesQuery {
+    /// A role's path, or a prefix of several (whole segments); empty or
+    /// absent lists everything.
+    #[serde(default)]
+    path: String,
+    /// 0 or absent: 100; capped at 1000.
+    #[serde(default)]
+    page_size: u32,
+    /// The previous page's `next_page_token`.
+    #[serde(default)]
+    page_token: String,
+}
+
+#[derive(Serialize, ToSchema)]
+struct LeasesBody {
+    leases: Vec<LeaseBody>,
+    /// Empty on the last page.
+    next_page_token: String,
 }
 
 /// Which deleted version to bring back.
@@ -817,6 +929,153 @@ async fn generate(
     Ok(Json(metadata(generated)?))
 }
 
+/// Issue a database login (`issue`).
+///
+/// Makes a login of the dynamic role at the path, and a lease for it. The
+/// password is in this answer and nowhere else. 404 if this server's config
+/// has no such role; 409 `too_many_leases` at the role's limit; 503
+/// `target_unavailable` while the database can't be reached. The body is
+/// `{}`.
+#[utoipa::path(
+    post,
+    path = "/v1/credentials/{path}",
+    operation_id = "issueCredentials",
+    tag = "dynamic",
+    params(("path" = String, Path, description = "The role's path, slashes included (`orders/db/app`).")),
+    request_body = IssueBody,
+    responses((status = 200, description = "The login.", body = IssuedBody), (status = "default", description = "An error: see `error.code`.", body = ErrorBody))
+)]
+async fn issue_credentials(
+    State(dynamic): State<Arc<Dynamic>>,
+    extensions: Extensions,
+    path: Result<Path<String>, PathRejection>,
+    body: Result<Json<IssueBody>, JsonRejection>,
+) -> Result<Json<IssuedBody>, ApiError> {
+    let caller = caller_via(dynamic.gate(), &extensions, Action::Issue)?;
+    let Path(path) = path.map_err(|r| ApiError::rejected(r.status(), r.body_text()))?;
+    let Json(IssueBody {}) = body.map_err(|r| ApiError::rejected(r.status(), r.body_text()))?;
+    let issued = dynamic.issue(&caller, &path).await?;
+    let address = issued.lease.address.clone();
+    Ok(Json(IssuedBody {
+        lease: lease(issued.lease)?,
+        database: DatabaseBody {
+            engine: dynamic::POSTGRES,
+            host: address.host,
+            port: address.port,
+            database: address.database,
+            username: issued.username,
+            password: issued.password.to_string(),
+        },
+    }))
+}
+
+/// Renew one of the caller's own leases (`issue`).
+///
+/// Its expiry moves to the role's `ttl_minutes` from now, at most to
+/// `max_expires_at`, never earlier. 404 for a lease that ended: issue again.
+/// A renewal that fails otherwise may have moved the lease's expiry, not the
+/// login's, which then ends earlier: renew again.
+#[utoipa::path(
+    post,
+    path = "/v1/lease-renew/{path}",
+    operation_id = "renewLease",
+    tag = "dynamic",
+    params(("path" = String, Path, description = "The role's path, slashes included (`orders/db/app`).")),
+    request_body = RenewBody,
+    responses((status = 200, description = "The lease now.", body = LeaseBody), (status = "default", description = "An error: see `error.code`.", body = ErrorBody))
+)]
+async fn renew_lease(
+    State(dynamic): State<Arc<Dynamic>>,
+    extensions: Extensions,
+    path: Result<Path<String>, PathRejection>,
+    body: Result<Json<RenewBody>, JsonRejection>,
+) -> Result<Json<LeaseBody>, ApiError> {
+    let caller = caller_via(dynamic.gate(), &extensions, Action::Issue)?;
+    let Path(path) = path.map_err(|r| ApiError::rejected(r.status(), r.body_text()))?;
+    let Json(body) = body.map_err(|r| ApiError::rejected(r.status(), r.body_text()))?;
+    Ok(Json(lease(
+        dynamic.renew(&caller, &path, &body.lease_id).await?,
+    )?))
+}
+
+/// Revoke a lease (`issue`, or `revoke` with `any`).
+///
+/// Ends it now: its sessions on the database are closed and its login
+/// dropped. `pending` if that couldn't be done yet: the servers keep trying,
+/// in vain while the target it was made on isn't in their config.
+#[utoipa::path(
+    post,
+    path = "/v1/lease-revoke/{path}",
+    operation_id = "revokeLease",
+    tag = "dynamic",
+    params(("path" = String, Path, description = "The role's path, slashes included (`orders/db/app`).")),
+    request_body = RevokeBody,
+    responses((status = 200, description = "The lease ended.", body = RevokedBody), (status = "default", description = "An error: see `error.code`.", body = ErrorBody))
+)]
+async fn revoke_lease(
+    State(dynamic): State<Arc<Dynamic>>,
+    extensions: Extensions,
+    path: Result<Path<String>, PathRejection>,
+    body: Result<Json<RevokeBody>, JsonRejection>,
+) -> Result<Json<RevokedBody>, ApiError> {
+    // Who's calling before what they sent: the action asked for is in the
+    // body, and only names a rejected certificate's entry.
+    let any = body.as_ref().is_ok_and(|Json(body)| body.any);
+    let caller = caller_via(dynamic.gate(), &extensions, dynamic::revoke_action(any))?;
+    let Path(path) = path.map_err(|r| ApiError::rejected(r.status(), r.body_text()))?;
+    let Json(body) = body.map_err(|r| ApiError::rejected(r.status(), r.body_text()))?;
+    let revoked = dynamic
+        .revoke(&caller, &path, &body.lease_id, body.any)
+        .await?;
+    Ok(Json(RevokedBody {
+        pending: revoked != dynamic::Revoked::Done,
+    }))
+}
+
+/// List leases (`revoke`).
+///
+/// Those of the role at `path` and of every role below it, by path, then
+/// oldest first. Never a password.
+#[utoipa::path(
+    get,
+    path = "/v1/leases",
+    operation_id = "listLeases",
+    tag = "dynamic",
+    params(LeasesQuery),
+    responses((status = 200, description = "One page.", body = LeasesBody), (status = "default", description = "An error: see `error.code`.", body = ErrorBody))
+)]
+async fn list_leases(
+    State(dynamic): State<Arc<Dynamic>>,
+    extensions: Extensions,
+    query: Result<Query<LeasesQuery>, QueryRejection>,
+) -> Result<Json<LeasesBody>, ApiError> {
+    let caller = caller_via(dynamic.gate(), &extensions, Action::Revoke)?;
+    let Query(query) = query.map_err(|r| ApiError::rejected(r.status(), r.body_text()))?;
+    let page = dynamic
+        .list(&caller, &query.path, query.page_size, &query.page_token)
+        .await?;
+    Ok(Json(LeasesBody {
+        leases: page
+            .leases
+            .into_iter()
+            .map(lease)
+            .collect::<Result<_, _>>()?,
+        next_page_token: page.next_page_token,
+    }))
+}
+
+fn lease(lease: CredentialLease) -> Result<LeaseBody, ApiError> {
+    Ok(LeaseBody {
+        id: lease.id.to_string(),
+        created_at: rfc3339(lease.created_at, &lease.path)?,
+        expires_at: rfc3339(lease.expires_at, &lease.path)?,
+        max_expires_at: rfc3339(lease.max_expires_at, &lease.path)?,
+        path: lease.path.to_string(),
+        identity: lease.identity,
+        revoking: lease.revoking,
+    })
+}
+
 /// List the latest secret versions below a prefix (`list`).
 ///
 /// Needs `list` on the prefix, or on every path without one.
@@ -998,6 +1257,15 @@ pub(crate) enum ErrorCode {
     /// A write that would make one more path live in a namespace at its
     /// limit (`[quota]`): delete paths there, or raise the limit.
     QuotaExceeded,
+    /// A dynamic role at its `max_leases`: revoke some, or wait.
+    TooManyLeases,
+    /// The database a dynamic role issues on can't be reached now.
+    TargetUnavailable,
+    /// That database refused what ferritor asked: an operator's to fix.
+    TargetRefused,
+    /// The server couldn't read the password it connects there with: an
+    /// operator's to fix.
+    TargetPassword,
     Busy,
     Aborted,
     MisdirectedRequest,
@@ -1066,6 +1334,13 @@ impl From<SecretsError> for ApiError {
     }
 }
 
+impl From<dynamic::DynamicError> for ApiError {
+    /// Through the gRPC mapping, as [`SecretsError`]'s.
+    fn from(e: dynamic::DynamicError) -> Self {
+        Status::from(e).into()
+    }
+}
+
 impl From<Status> for ApiError {
     /// The `ErrorInfo` reason, where there is one, lowercased as `code` (so
     /// JSON clients get what gRPC clients get from the details), else the
@@ -1099,6 +1374,19 @@ impl From<Status> for ApiError {
             // Free a path, or raise the limit; retrying as is fails the
             // same way (never 429: that's the rate limits').
             (Some(reason::QUOTA_EXCEEDED), _) => (StatusCode::CONFLICT, ErrorCode::QuotaExceeded),
+            // Revoke a lease, or wait for one to expire.
+            (Some(reason::TOO_MANY_LEASES), _) => (StatusCode::CONFLICT, ErrorCode::TooManyLeases),
+            (Some(reason::TARGET_UNAVAILABLE), _) => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                ErrorCode::TargetUnavailable,
+            ),
+            // The operators' to fix, on the target or in ferritor.
+            (Some(reason::TARGET_REFUSED), _) => {
+                (StatusCode::SERVICE_UNAVAILABLE, ErrorCode::TargetRefused)
+            }
+            (Some(reason::TARGET_PASSWORD), _) => {
+                (StatusCode::SERVICE_UNAVAILABLE, ErrorCode::TargetPassword)
+            }
             // Repair the stored policies; retrying as is fails the same way.
             (Some(reason::POLICY_UNVERIFIED), _) => {
                 (StatusCode::SERVICE_UNAVAILABLE, ErrorCode::PolicyUnverified)
@@ -1340,6 +1628,8 @@ enum SecretActionName {
     Delete,
     List,
     Label,
+    Issue,
+    Revoke,
 }
 
 /// A stored policy to create or replace; its name is the path's.
@@ -1987,6 +2277,13 @@ mod tests {
             policies::MAX_REVIEW_PAGE
         );
         says(&query("/v1/access-review", "page_size"), &review_pages);
+
+        let lease_pages = format!(
+            "0 or absent: {}; capped at {}",
+            crate::dynamic::DEFAULT_PAGE_SIZE,
+            crate::dynamic::MAX_PAGE_SIZE
+        );
+        says(&query("/v1/leases", "page_size"), &lease_pages);
 
         // A listing's age, as `Secrets::list` checks it.
         let age = query("/v1/secrets", "older_than_days");

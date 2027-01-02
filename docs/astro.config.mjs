@@ -28,6 +28,7 @@ export default defineConfig({
           title: {
             templates: [
               { match: '/api/', template: 'ferritor JSON API reference: every endpoint' },
+              { match: '/api/operations/tags/dynamic/', template: 'ferritor JSON API: dynamic secret endpoints' },
               { match: '/api/operations/tags/health/', template: 'ferritor JSON API: health and readiness' },
               { match: '/api/operations/tags/policies/', template: 'ferritor JSON API: stored policy endpoints' },
               { match: '/api/operations/tags/secrets/', template: 'ferritor JSON API: secret endpoints' },
@@ -82,6 +83,13 @@ export default defineConfig({
 					label: 'Guides',
 					items: [
 						{ label: 'Secrets', slug: 'guides/secrets' },
+						{
+							label: 'Dynamic secrets',
+							items: [
+								{ label: 'Overview', slug: 'guides/dynamic-secrets' },
+								{ label: 'PostgreSQL', slug: 'guides/dynamic-secrets/postgresql' },
+							],
+						},
 						{ label: 'Policy', slug: 'guides/policy' },
 						{ label: 'TLS and identity', slug: 'guides/tls' },
 						{ label: 'Workload identity', slug: 'guides/workload-identity' },

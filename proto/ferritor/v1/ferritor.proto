@@ -174,6 +174,39 @@ service PolicyService {
   rpc ReviewAccess(ReviewAccessRequest) returns (ReviewAccessResponse);
 }
 
+// Dynamic credentials: logins made on a target (a PostgreSQL database) for
+// one caller, dropped when their lease ends. What can be issued is the
+// servers' config ([dynamic]): a role is a path, and permissions are asked
+// on it, as for a secret; nothing is stored there. Needs the server
+// unsealed. A service of its own, so an older server answers UNIMPLEMENTED.
+service DynamicService {
+  // Makes a login of the role at the path (the issue permission), and a
+  // lease for it. The password is in this reply and nowhere else: lost, it's
+  // issued again. NOT_FOUND if the server's config has no such role;
+  // FAILED_PRECONDITION with TOO_MANY_LEASES at the role's limit;
+  // UNAVAILABLE with TARGET_UNAVAILABLE while the target can't be reached.
+  rpc IssueCredentials(IssueCredentialsRequest) returns (IssueCredentialsResponse);
+  // Moves the expiry of one of the caller's own leases to the role's ttl
+  // from now, at most to max_expires_at_unix (the issue permission). Never
+  // brings it forward. NOT_FOUND for a lease that ended: issue again. A
+  // renewal that fails otherwise may have moved the lease's expiry (what
+  // ListLeases shows), not the login's, which then ends earlier: renew again.
+  rpc RenewLease(RenewLeaseRequest) returns (RenewLeaseResponse);
+  // Ends a lease now: its sessions on the target are closed and its login
+  // dropped. The caller's own (the issue permission), or with `any`
+  // whoever's (the revoke permission).
+  rpc RevokeLease(RevokeLeaseRequest) returns (RevokeLeaseResponse);
+  // The leases of a role and those below its path, metadata only (the revoke
+  // permission on it).
+  rpc ListLeases(ListLeasesRequest) returns (ListLeasesResponse);
+  // Forgets a lease whose login no server can drop: it ended, and the
+  // server's config no longer has its target, or has it at another address
+  // where the login isn't found (one found there is dropped).
+  // FAILED_PRECONDITION with LEASE_NOT_STRANDED for any other. An admin
+  // action (forget_lease): the login may still exist where it was made.
+  rpc ForgetLease(ForgetLeaseRequest) returns (ForgetLeaseResponse);
+}
+
 service SecretsService {
   rpc GetSecret(GetSecretRequest) returns (GetSecretResponse);
   rpc PutSecret(PutSecretRequest) returns (PutSecretResponse);
@@ -883,6 +916,11 @@ enum SecretAction {
   SECRET_ACTION_DELETE = 3;
   SECRET_ACTION_LIST = 4;
   SECRET_ACTION_LABEL = 5;
+  // Issue dynamic credentials (DynamicService). A server older than 1.6
+  // refuses to store it.
+  SECRET_ACTION_ISSUE = 6;
+  // See a dynamic role's leases, and revoke anyone's. From 1.6 too.
+  SECRET_ACTION_REVOKE = 7;
 }
 
 // A stored policy as written.
@@ -1189,4 +1227,108 @@ message SecretChanged {
   string path = 1;
   // The live version now; 0: none (deleted).
   uint32 version = 2;
+}
+
+message IssueCredentialsRequest {
+  // The role's path.
+  string path = 1;
+}
+
+message IssueCredentialsResponse {
+  Lease lease = 1;
+  oneof credentials {
+    DatabaseCredentials database = 2;
+  }
+}
+
+// A login on a database server.
+message DatabaseCredentials {
+  // The kind of server: "postgres".
+  string engine = 1;
+  // Where the servers' config says it is.
+  string host = 2;
+  uint32 port = 3;
+  string database = 4;
+  string username = 5;
+  string password = 6;
+}
+
+message Lease {
+  string id = 1;
+  // The role's path.
+  string path = 2;
+  // Who it was issued to; empty in dev mode.
+  string identity = 3;
+  int64 created_at_unix = 4;
+  // The target lets the login in no more from then on, unless renewed; its
+  // open sessions are closed by a server shortly after. While `revoking`,
+  // when the lease ended: a login revoked early may work until it's dropped,
+  // at most to the expiry it had.
+  int64 expires_at_unix = 5;
+  // As far as renewals can move it.
+  int64 max_expires_at_unix = 6;
+  // It ended, but its login isn't known to be gone yet: the servers keep
+  // trying.
+  bool revoking = 7;
+}
+
+message RenewLeaseRequest {
+  // The role's path.
+  string path = 1;
+  string lease_id = 2;
+}
+
+message RenewLeaseResponse {
+  Lease lease = 1;
+}
+
+message RevokeLeaseRequest {
+  // The role's path.
+  string path = 1;
+  string lease_id = 2;
+  // Another caller's lease too: takes the revoke permission on the path
+  // instead of issue.
+  bool any = 3;
+}
+
+message RevokeLeaseResponse {
+  // The lease ended, but its login couldn't be dropped yet: the servers
+  // keep trying, in vain while the target it was made on isn't in their
+  // config.
+  bool pending = 1;
+}
+
+message ForgetLeaseRequest {
+  // The role's path.
+  string path = 1;
+  string lease_id = 2;
+}
+
+// The login nothing tracks any more, and where it was made.
+message ForgetLeaseResponse {
+  string username = 1;
+  string host = 2;
+  uint32 port = 3;
+  string database = 4;
+  // It was found where the config has the target now, and dropped there.
+  bool dropped = 5;
+}
+
+message ListLeasesRequest {
+  // A role's path, or a prefix of several: the leases of the role there and
+  // of every role below it (whole segments). Empty lists everything.
+  string path = 1;
+  // As in ListSecretsRequest: 0 means the server's default (100); above the
+  // server's maximum (1000), the maximum.
+  uint32 page_size = 2;
+  // Empty for the first page; then the previous reply's next_page_token,
+  // with the same path. Opaque: don't build or parse one.
+  string page_token = 3;
+}
+
+message ListLeasesResponse {
+  // By path, then oldest first.
+  repeated Lease leases = 1;
+  // Empty on the last page.
+  string next_page_token = 2;
 }

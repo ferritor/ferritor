@@ -50,6 +50,9 @@
 //! | `ferritor.watch.feed.live` | gauge | (1 while the change feed polls the data database, 0 while it can't) |
 //! | `ferritor.watch.feed.held_back` | gauge (s) | (how long one transaction, open on the data database's Postgres server, has held the change feed back; 0 normally) |
 //! | `ferritor.watch.resyncs` | counter | `reason` (too_many, restarted: every stream told; lagged: one stream behind) |
+//! | `ferritor.dynamic.operations` | counter | `operation` (issue, renew, revoke, list; expire: a login this server dropped, or tried to, at its lease's end), `result` |
+//! | `ferritor.dynamic.leases` | gauge | (dynamic credentials' leases, on every target; every server reports the same) |
+//! | `ferritor.dynamic.leases.overdue` | gauge | (those that ended over a minute ago with their login not known to be gone; 0 normally) |
 //! | `ferritor.schedule.runs` | counter | `task` (purge, rewrap), `result` (ok, failed, interrupted, lost): the runs this server made |
 //! | `ferritor.schedule.run.duration` | histogram (s) | `task` |
 //! | `ferritor.schedule.last_success` | gauge (unix s) | `task` (when a run, on any server, last finished everything: the shared schedule's, so every server reports the same; absent before the first) |
@@ -120,6 +123,7 @@ pub struct Metrics {
     scheduled_runs: Counter<u64>,
     scheduled_run_duration: Histogram<f64>,
     auto_unseals: Counter<u64>,
+    dynamic_operations: Counter<u64>,
 }
 
 static METRICS: LazyLock<Metrics> = LazyLock::new(|| Metrics::new(&meter()));
@@ -213,6 +217,12 @@ impl Metrics {
                 .with_description(
                     "Auto-unseal attempts, by result (ok, kms_unavailable, denied, mismatch, \
                      root_commitment, below_floor, no_wrap, held, failed)",
+                )
+                .build(),
+            dynamic_operations: meter
+                .u64_counter("ferritor.dynamic.operations")
+                .with_description(
+                    "Dynamic credentials issued, renewed, revoked, listed and expired, by result",
                 )
                 .build(),
             watch_resyncs: meter
@@ -347,6 +357,18 @@ impl Metrics {
             .record(took.as_secs_f64(), &[KeyValue::new("task", task)]);
     }
 
+    /// `operation`: issue, renew, revoke, list or expire (see `dynamic`);
+    /// `result`: ok, or the error's category.
+    pub fn dynamic_operation(&self, operation: &'static str, result: &'static str) {
+        self.dynamic_operations.add(
+            1,
+            &[
+                KeyValue::new("operation", operation),
+                KeyValue::new("result", result),
+            ],
+        );
+    }
+
     /// `result`: the auto-unseal attempt's (see [`crate::seal::AutoReport`]).
     pub fn auto_unseal(&self, result: &'static str) {
         self.auto_unseals.add(1, &[KeyValue::new("result", result)]);
@@ -388,6 +410,35 @@ pub fn observe_watch(watch: Arc<Watch>) -> Vec<ObservableGauge<u64>> {
         .with_callback(move |gauge| gauge.observe(watch.held_back().as_secs(), &[]))
         .build();
     vec![streams, live, held_back]
+}
+
+/// The dynamic credentials' gauges (see [`crate::dynamic::Revoker`]), absent
+/// until counted. Keep the handles for as long as they should report.
+pub fn observe_leases(gauges: Arc<crate::dynamic::LeaseGauges>) -> Vec<ObservableGauge<u64>> {
+    let meter = meter();
+    let overdue = Arc::clone(&gauges);
+    vec![
+        meter
+            .u64_observable_gauge("ferritor.dynamic.leases")
+            .with_description("Dynamic credentials' leases, on every target")
+            .with_callback(move |gauge| {
+                if let Some(leases) = gauges.leases() {
+                    gauge.observe(leases, &[]);
+                }
+            })
+            .build(),
+        meter
+            .u64_observable_gauge("ferritor.dynamic.leases.overdue")
+            .with_description(
+                "Leases that ended over a minute ago, their login not known to be gone; 0 normally",
+            )
+            .with_callback(move |gauge| {
+                if let Some(leases) = overdue.overdue() {
+                    gauge.observe(leases, &[]);
+                }
+            })
+            .build(),
+    ]
 }
 
 /// The rotation reminders' gauges (see `rotation`): how many flagged

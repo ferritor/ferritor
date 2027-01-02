@@ -342,6 +342,71 @@ pub enum Command {
     /// plain and not encrypted: never put a secret in one).
     #[command(subcommand)]
     Metadata(Metadata),
+    /// Dynamic credentials: a database login made for you, and dropped when
+    /// its lease ends. What can be issued is the server's config
+    /// (`[dynamic]`): each role has a path.
+    #[command(subcommand)]
+    Lease(LeaseCommand),
+}
+
+#[derive(Debug, Subcommand)]
+pub enum LeaseCommand {
+    /// Make a login of the role at the path, and print it with its lease.
+    /// The password is shown this once: lost, issue again. Needs the issue
+    /// permission on the path.
+    Issue {
+        /// The role's path.
+        path: String,
+        /// text (`name: value` lines) or json (as the JSON API answers).
+        #[arg(long, value_enum, default_value_t = IssueFormat::Text)]
+        format: IssueFormat,
+    },
+    /// Move one of your own leases' expiry on by the role's ttl, at most to
+    /// its longest life; the login stays the same. Needs the issue
+    /// permission.
+    Renew {
+        /// The role's path.
+        path: String,
+        /// The lease, as `ferritor lease issue` printed it.
+        lease: String,
+    },
+    /// End a lease now: its sessions on the database are closed and its
+    /// login dropped. Your own (the issue permission), or with --any
+    /// anyone's.
+    Revoke {
+        /// The role's path.
+        path: String,
+        /// The lease (`ferritor lease list` shows them).
+        lease: String,
+        /// Someone else's lease too. Needs the revoke permission on the
+        /// path instead.
+        #[arg(long)]
+        any: bool,
+    },
+    /// Forget a lease whose login no server can drop, because its database
+    /// is gone from the servers' config or was moved there. The login may
+    /// still exist on the old one. Needs the forget_lease permission.
+    Forget {
+        /// The role's path.
+        path: String,
+        /// The lease (`ferritor lease list` shows them), already ended.
+        lease: String,
+    },
+    /// List the leases of a role, or of every role below a prefix: who has
+    /// a login and until when, never its password. Needs the revoke
+    /// permission.
+    List {
+        /// A role's path, or a prefix (default: every role).
+        #[arg(default_value = "")]
+        path: String,
+    },
+}
+
+/// `ferritor lease issue`'s output.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub enum IssueFormat {
+    Text,
+    Json,
 }
 
 #[derive(Debug, Subcommand)]
@@ -472,7 +537,7 @@ pub enum PolicyCommand {
         #[arg(long)]
         identity: String,
         /// A secret action to grant (repeatable): read, write, delete,
-        /// list, label.
+        /// list, label, issue, revoke.
         #[arg(long = "action", required = true, value_parser = parse_secret_action)]
         actions: Vec<ferritor_core::policy::SecretAction>,
         /// A path prefix it applies to, as whole segments (repeatable).

@@ -269,6 +269,24 @@ to it, compared with what syslog kept.
   class (`pci` to `sox`) or unflagged shows. A class's name isn't secret. A generate (`"generate"`, the `write`
   action) gives the version and the profile, never the value. A call runs to its end, and records its
   outcome, even if its client disconnects or times out first.
+- **Dynamic secrets** ([guide](/guides/dynamic-secrets)): an outcome with
+  the operation `issue`, `renew` or `revoke`, naming the lease, the login
+  (`username`), the target (`connection`) and the expiry, never the
+  password. One's own leases are the action `issue`, anyone's (`--any`, and
+  listing them) `revoke`. A revocation adds `issued_to` and whether the login was
+  `dropped`; `"stranded": true` means it won't be, while the server's config
+  lacks the target it was made on ([stranded
+  leases](/guides/dynamic-secrets#changing-the-configuration)). A renewal or a
+  revocation that failed names only the `lease`; a renewal that failed on the
+  database after the lease moved has `lease_expires_at` too, the lease's new
+  expiry. When a server drops a login at its lease's end, the caller is
+  `ferritor:scheduler` and the operation `expire`; a stranded lease
+  forgotten is the action `forget_lease`, operation `forget`, with its
+  `path` and where its login was made (`host`, `port`, `database`), and whether the
+  `target` was `removed` from the config of the server asked, or `moved`; a failure is recorded at
+  the first try only, the later ones are in the server's log. To find who
+  had a login the database's log names, search for its `username`. The
+  server's own reads of the target's password have no entry.
 - **Failed authentication** (`"event": "authentication"`): a certificate that
   passed the handshake but names no caller now (expired, revoked, no valid
   identity), with peer, action and reason.
