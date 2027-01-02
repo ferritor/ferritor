@@ -130,8 +130,8 @@ impl Running {
     /// certificate first, the one part that can still be refused (it
     /// expired since it was read), with nothing in force then. The CRLs
     /// next, then the `[[policy]]` with what `[identity]` admits, in one
-    /// write, then the dynamic roles: a role given another group is never
-    /// met by a grant taken away.
+    /// write, then the dynamic roles (a role given another group is never
+    /// met by a grant taken away) and the exchange; only then the log.
     pub fn apply(&self, prepared: Prepared) -> Result<(), String> {
         let Prepared {
             limits,
@@ -153,17 +153,23 @@ impl Running {
             Some(ReloadedPolicy { authz, info }) => PolicyReload::Reloaded(authz, info),
             None => PolicyReload::Skipped("dev mode: no policy"),
         };
-        if let (Some(tls), Some((certificate, crls))) = (&self.tls, tls) {
-            let fingerprint = tls
-                .commit_certificate(certificate)
-                .map_err(|e| error_chain(&e))?;
-            // Nothing between these two, a log line included: a stalled
-            // stderr would hold the new CRLs beside the old rules.
-            let crls = tls.commit_crls(crls);
-            self.gate.reload_policy_with(policy, admitted);
+        // Everything that decides access, back to back: a log line between
+        // two parts could block on a stalled stderr and hold one's new state
+        // beside the other's old one.
+        let tls = match (&self.tls, tls) {
+            (Some(tls), Some((certificate, crls))) => {
+                let fingerprint = tls
+                    .commit_certificate(certificate)
+                    .map_err(|e| error_chain(&e))?;
+                Some((fingerprint, tls.commit_crls(crls)))
+            }
+            _ => None,
+        };
+        self.gate.reload_policy_with(policy, admitted);
+        self.roles.reload(definitions);
+        self.apply_identity(identity);
+        if let Some((fingerprint, crls)) = tls {
             self.tls_reloaded(fingerprint, crls);
-        } else {
-            self.gate.reload_policy_with(policy, admitted);
         }
         if let Some(info) = reloaded {
             tracing::info!(
@@ -172,9 +178,7 @@ impl Running {
                 "reloaded the [[policy]]"
             );
         }
-        self.apply_identity(identity);
-        tracing::info!(roles = ?definitions.role_paths(), "reloaded the dynamic roles");
-        self.roles.reload(definitions);
+        tracing::info!(roles = ?self.roles.get().role_paths(), "reloaded the dynamic roles");
         self.gate.reload_limits(limits);
         tracing::info!(
             secret_days = rotation.secret_max_age_days,
@@ -217,6 +221,7 @@ impl Running {
         self.gate.revocation_reloaded(Ok(crls));
     }
 
+    /// Puts `[identity]` in force for the exchange first, then logs.
     fn apply_identity(&self, identity: PreparedIdentity) {
         match (identity, &self.exchange) {
             (PreparedIdentity::Reloaded(reloaded), Some(exchange)) => {

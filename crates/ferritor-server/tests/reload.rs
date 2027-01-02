@@ -217,8 +217,11 @@ async fn a_reload_goes_in_whole_or_not_at_all() {
     home.wait_for("policy_reload", "succeeded", "fingerprint")
         .await
         .unwrap();
-    let crls = home.audited("revocation_reload", "succeeded");
-    assert_eq!(crls[0]["crls"][0]["revoked"], 1);
+    let crls = home
+        .wait_for("revocation_reload", "succeeded", "revoked")
+        .await
+        .unwrap();
+    assert_eq!(crls["crls"][0]["revoked"], 1);
 
     // A settings file that can't be read: never the environment alone.
     let toml = home.dir.join("ferritor.toml");
