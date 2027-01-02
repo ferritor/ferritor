@@ -86,7 +86,8 @@ breaks ferritor in worse ways than an old backup does. See
    wait for the restored leases to end. On each target:
 
    ```sql
-   SELECT rolname, rolvaliduntil FROM pg_roles WHERE rolname LIKE 'fe\_%';
+   SELECT rolname, rolvaliduntil FROM pg_roles
+   WHERE rolname ~ '^fe_[a-z0-9_]+_[0-9a-f]{32}$';
    ```
 
    One that isn't in `ferritor lease list` (its lease's id is the name's
