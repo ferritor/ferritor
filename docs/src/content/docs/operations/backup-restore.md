@@ -91,7 +91,8 @@ breaks ferritor in worse ways than an old backup does. See
    ```
 
    One that isn't in `ferritor lease list` (its lease's id is the name's
-   last 32 digits), and whose issue the audit log has (search it for the
+   last 32 digits; the list shows it with hyphens, so take those out before
+   comparing), and whose issue the audit log has (search it for the
    name), is yours to end; one it doesn't have may be another ferritor
    deployment's, or not ferritor's at all. A crash right after an issue can
    have lost its entry, so look at the group it's a member of too: if no
@@ -102,9 +103,16 @@ breaks ferritor in worse ways than an old backup does. See
    objects depend on it, first run `REASSIGN OWNED BY … TO` its group and
    `DROP OWNED BY …` in each database it names.
 
-   Leases revoked since the backup are back too, though their logins are
-   gone. They count towards `max_leases` until they expire, or until you
-   revoke them (`ferritor lease revoke PATH LEASE --any`).
+   **Revoke the leases revoked since the backup again**, before clients
+   reach the servers: they're back as if never revoked. Find them in the
+   audit log (the operation `revoke`), and for each one `ferritor lease
+   list` still shows run `ferritor lease revoke PATH LEASE --any`. Most
+   logins are gone already, and the lease then only counts towards
+   `max_leases`; but one whose target couldn't be reached at the time may
+   still exist, and works until the restored lease expires, or longer if its
+   holder renews it. A login is dropped only while its target is in the
+   servers' configuration: put a target taken out since back first, or end
+   the login by hand as above.
 
 ### The root commitment after a restore
 
