@@ -608,7 +608,11 @@ or refresh the keyring and the stored policies at once. Either reloads, while se
   then on;
 - the dynamic secrets' targets and roles (`[[dynamic.postgres]]`), for every
   issue, renewal and revocation from then on, once this reload's
-  `[[policy]]` is in: if that isn't reloaded, neither are they;
+  `[[policy]]` is in: if that isn't reloaded, neither are they. If
+  `[dynamic]` doesn't load, a new `[[policy]]` that gives someone `issue`
+  waits with it, so nobody gets a login by the previous roles that was
+  meant for the new ones. Any other `[[policy]]` change goes in, taking
+  grants away included;
 - the rate limits but `server_max_in_flight` (a change to it warns, and
   waits for a restart). Counters carry over: a reload doesn't refill
   anyone's burst;

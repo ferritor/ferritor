@@ -16,6 +16,7 @@ use ferritor_core::path::SecretPath;
 use jiff::Timestamp;
 use jiff_sqlx::Timestamp as DbTimestamp;
 use sqlx::types::Uuid;
+use sqlx::{Postgres, Transaction};
 
 use crate::{Datastore, DatastoreError, Result, bounded, is_lock_timeout, u32_from_db};
 
@@ -152,7 +153,31 @@ fn leases(rows: Vec<Row>) -> Result<Vec<CredentialLease>> {
     rows.into_iter().map(TryInto::try_into).collect()
 }
 
+/// Waited the `lock_timeout` for a lease of the role at `path`, or for its
+/// turn to make one.
+fn busy(e: sqlx::Error, path: &SecretPath) -> DatastoreError {
+    if is_lock_timeout(&e) {
+        DatastoreError::Busy(path.clone())
+    } else {
+        e.into()
+    }
+}
+
 impl Datastore {
+    /// A transaction whose lock waits end at the `lock_timeout` ([`busy`]).
+    async fn lease_write(&self) -> Result<Transaction<'static, Postgres>> {
+        let mut tx = self.pool.begin().await?;
+        // At least 1 ms: 0 would mean no limit.
+        let lock_timeout = self.lock_timeout.as_millis().max(1).to_string();
+        sqlx::query!(
+            r#"SELECT set_config('lock_timeout', $1, true) AS "set!""#,
+            lock_timeout
+        )
+        .fetch_one(&mut *tx)
+        .await?;
+        Ok(tx)
+    }
+
     /// Records a lease, before its login is created. `None`: the role has
     /// its `max_leases` already, those still being revoked included (their
     /// logins may still exist). New leases of one role take turns while
@@ -162,15 +187,7 @@ impl Datastore {
         new: NewLease<'_>,
     ) -> Result<Option<CredentialLease>> {
         bounded(self.timeout, async move {
-            let mut tx = self.pool.begin().await?;
-            // At least 1 ms: 0 would mean no limit.
-            let lock_timeout = self.lock_timeout.as_millis().max(1).to_string();
-            sqlx::query!(
-                r#"SELECT set_config('lock_timeout', $1, true) AS "set!""#,
-                lock_timeout
-            )
-            .fetch_one(&mut *tx)
-            .await?;
+            let mut tx = self.lease_write().await?;
             sqlx::query_scalar!(
                 r#"SELECT 1 AS "locked!" FROM pg_advisory_xact_lock($1, hashtext($2))"#,
                 LEASES_LOCK_CLASS,
@@ -178,13 +195,7 @@ impl Datastore {
             )
             .fetch_one(&mut *tx)
             .await
-            .map_err(|e| {
-                if is_lock_timeout(&e) {
-                    DatastoreError::Busy(new.path.clone())
-                } else {
-                    e.into()
-                }
-            })?;
+            .map_err(|e| busy(e, new.path))?;
             // A statement of its own: its snapshot is taken after the lock,
             // so it sees every lease committed by those who held it before.
             let held = sqlx::query_scalar!(
@@ -261,7 +272,8 @@ impl Datastore {
         ttl: Duration,
     ) -> Result<Option<CredentialLease>> {
         bounded(self.timeout, async move {
-            sqlx::query_as!(
+            let mut tx = self.lease_write().await?;
+            let row = sqlx::query_as!(
                 Row,
                 r#"UPDATE leases
                    SET (expires_at, next_attempt) = (
@@ -277,10 +289,11 @@ impl Datastore {
                 path.as_str(),
                 ttl.as_secs_f64(),
             )
-            .fetch_optional(&self.pool)
-            .await?
-            .map(TryInto::try_into)
-            .transpose()
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|e| busy(e, path))?;
+            tx.commit().await?;
+            row.map(TryInto::try_into).transpose()
         })
         .await
     }
@@ -289,8 +302,14 @@ impl Datastore {
     /// caller's to revoke for `hold`, after which any server's. Whether it
     /// existed. Before its login is dropped, so an issue or a renewal still
     /// under way finds it ended.
-    pub async fn end_credential_lease(&self, id: LeaseId, hold: Duration) -> Result<bool> {
+    pub async fn end_credential_lease(
+        &self,
+        path: &SecretPath,
+        id: LeaseId,
+        hold: Duration,
+    ) -> Result<bool> {
         bounded(self.timeout, async move {
+            let mut tx = self.lease_write().await?;
             let ended = sqlx::query!(
                 r#"UPDATE leases
                    SET expires_at = LEAST(expires_at, now()),
@@ -299,8 +318,10 @@ impl Datastore {
                 id.0,
                 hold.as_secs_f64(),
             )
-            .execute(&self.pool)
-            .await?;
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| busy(e, path))?;
+            tx.commit().await?;
             Ok(ended.rows_affected() > 0)
         })
         .await
@@ -308,11 +329,14 @@ impl Datastore {
 
     /// Forgets a lease, its login gone (or never made). Whether it was
     /// still there.
-    pub async fn delete_credential_lease(&self, id: LeaseId) -> Result<bool> {
+    pub async fn delete_credential_lease(&self, path: &SecretPath, id: LeaseId) -> Result<bool> {
         bounded(self.timeout, async move {
+            let mut tx = self.lease_write().await?;
             let deleted = sqlx::query!("DELETE FROM leases WHERE id = $1", id.0)
-                .execute(&self.pool)
-                .await?;
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| busy(e, path))?;
+            tx.commit().await?;
             Ok(deleted.rows_affected() > 0)
         })
         .await

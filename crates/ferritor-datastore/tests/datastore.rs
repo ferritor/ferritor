@@ -2834,6 +2834,19 @@ async fn a_renewal_never_revives_a_lease_revoked_while_it_waited() {
         tokio::spawn(async move { store.renew_credential_lease(&path, lease.id, hour).await })
     };
     db.db.wait_for_lock_waiters(1).await.unwrap();
+    // Nobody waits for it longer than the lock timeout.
+    let hasty = db
+        .store
+        .clone()
+        .with_lock_timeout(Duration::from_millis(50));
+    let (renewed, ended, deleted) = tokio::join!(
+        hasty.renew_credential_lease(&path, lease.id, hour),
+        hasty.end_credential_lease(&path, lease.id, hour),
+        hasty.delete_credential_lease(&path, lease.id),
+    );
+    assert!(matches!(renewed, Err(DatastoreError::Busy(_))));
+    assert!(matches!(ended, Err(DatastoreError::Busy(_))));
+    assert!(matches!(deleted, Err(DatastoreError::Busy(_))));
     sqlx::query("UPDATE leases SET expires_at = clock_timestamp()")
         .execute(&mut *revoking)
         .await

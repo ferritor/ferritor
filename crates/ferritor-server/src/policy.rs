@@ -280,8 +280,19 @@ impl Policy {
     /// nothing is allowed that wasn't, whatever `[identity]` admits.
     /// Conservative: a rule split across two of `before`'s counts as new.
     pub fn only_narrows(&self, before: &Self) -> bool {
+        self.narrows(before, |_| true)
+    }
+
+    /// Whether this allows `action` where `before` didn't, as
+    /// [`Policy::only_narrows`] compares them.
+    pub fn adds(&self, action: Action, before: &Self) -> bool {
+        !self.narrows(before, |a| a == action)
+    }
+
+    fn narrows(&self, before: &Self, looked_at: impl Fn(Action) -> bool) -> bool {
         self.grants.iter().all(|grant| {
-            grant.actions.iter().all(|&action| {
+            let mut actions = grant.actions.iter().filter(|action| looked_at(**action));
+            actions.all(|&action| {
                 let granted_by = |scope: &dyn Fn(&Scope) -> bool| {
                     before.grants.iter().any(|old| {
                         old.actions.contains(&action)
@@ -648,6 +659,24 @@ mod tests {
     /// actions, paths or identities, or narrowed ones. Anything it allows
     /// that the other didn't (an action, a path, an identity, a pattern
     /// wider than before) isn't.
+    #[test]
+    fn a_new_issue_grant_is_told_from_any_other_change() {
+        let rule = |identity: &str, actions: &str, path: &str| {
+            format!(
+                "[[policy]]\nidentity = \"{identity}\"\nactions = [{actions}]\npaths = [\"{path}\"]\n"
+            )
+        };
+        let before = policy(&rule("apps/*", "\"issue\", \"read\"", "orders/db")).unwrap();
+        let adds = |toml: &str| policy(toml).unwrap().adds(Action::Issue, &before);
+        // Taken away, as it was, narrower; other actions given.
+        assert!(!adds("policy = []"));
+        assert!(!adds(&rule("apps/web", "\"issue\"", "orders/db/app")));
+        assert!(!adds(&rule("ops/alice", "\"read\", \"write\"", "billing")));
+        // To someone else, or somewhere else, whatever else is taken away.
+        assert!(adds(&rule("ops/alice", "\"issue\"", "orders/db")));
+        assert!(adds(&rule("apps/web", "\"issue\"", "orders")));
+    }
+
     #[test]
     fn only_a_policy_taking_grants_away_narrows() {
         let before = policy(

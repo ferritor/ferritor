@@ -11,7 +11,7 @@ use ferritor_core::proto::v1::system_service_server::SystemServiceServer;
 use ferritor_datastore::Datastore;
 use ferritor_keystore::Keystore;
 use ferritor_server::audit::{AuditLog, Drain, Gate, PolicyReload};
-use ferritor_server::authz::StoredPolicies;
+use ferritor_server::authz::{Action, StoredPolicies};
 use ferritor_server::config::{
     self, AlsoWatch, CertificatePem, FileSettings, PrometheusListener, ReloadError, ReloadedPolicy,
     Settings, SettingsLookup, TlsSettings, WatchedFiles,
@@ -490,6 +490,16 @@ async fn keep_reloading(
             None => settings
                 .authz_for_reload(tls.is_some())
                 .map_err(|e| error_chain(&e)),
+        };
+        // A new `issue` grant may be meant for the roles that didn't load
+        // (one given another group): it never meets the ones in force. Any
+        // other [[policy]] change goes in all the same.
+        let policy = match (policy, reload.kept("dynamic")) {
+            (Ok(Some(reloaded)), Some(error)) if adds_issue(&reloaded, &gate) => Err(format!(
+                "not reloaded: it gives `issue` where the [[policy]] in force doesn't, and the \
+                 [dynamic] it came with didn't load: {error}"
+            )),
+            (policy, _) => policy,
         };
         let policy = match policy {
             Ok(Some(reloaded)) if narrows(&reloaded, &gate) && !in_force(&reloaded, &gate) => {
@@ -1113,6 +1123,18 @@ fn narrows(reloaded: &ReloadedPolicy, gate: &Gate) -> bool {
             .authz
             .as_policy()
             .is_some_and(|before| new.only_narrows(before))
+    })
+}
+
+/// Whether `reloaded` gives `issue` where the `[[policy]]` in force
+/// doesn't (`Policy::adds`).
+fn adds_issue(reloaded: &ReloadedPolicy, gate: &Gate) -> bool {
+    reloaded.authz.as_policy().is_some_and(|new| {
+        gate.in_force()
+            .current()
+            .authz
+            .as_policy()
+            .is_some_and(|before| new.adds(Action::Issue, before))
     })
 }
 

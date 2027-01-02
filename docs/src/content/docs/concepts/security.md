@@ -523,13 +523,11 @@ None of these is fixed yet.
      which none does while all are sealed or the database can't be
      reached. A login revoked early also keeps working until then, at most
      to its expiry. Sealing doesn't cut a database's users off.
-   - A reload whose `[dynamic]` doesn't load keeps the previous roles, but
-     its `[[policy]]` still goes in, so a revocation never waits. If the
-     same edit gives a role another group and someone `issue` on it, they
-     get logins in the previous group until `[dynamic]` is fixed (the log
-     says it wasn't reloaded). A reload that does load has the same gap for
-     the moment between the two going in, and for a request under way: one
-     whose grant it takes away may still be issued a login.
+   - A reload puts its `[[policy]]` in force just before its roles. If the
+     same edit gives a role another group and someone `issue` on it, a
+     request in the moment between may get a login in the previous group;
+     and a request under way whose grant it takes away may still be issued
+     one.
    - The `leases` rows aren't authenticated. Whoever can write the data
      database can delete one (its login is never dropped, and open sessions
      never closed, though no new one opens past the expiry), or move

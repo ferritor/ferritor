@@ -399,7 +399,11 @@ impl Dynamic {
         if let Err(e) = created {
             if e.maybe_done() {
                 self.abandon(&lease).await;
-            } else if let Err(e) = self.store.delete_credential_lease(lease.id).await {
+            } else if let Err(e) = self
+                .store
+                .delete_credential_lease(&lease.path, lease.id)
+                .await
+            {
                 // Left to its expiry: nothing to drop then.
                 tracing::warn!(error = %error_chain(&e), %path, "a lease without a login stays until it expires");
             }
@@ -431,7 +435,11 @@ impl Dynamic {
     /// row may be gone by now, and is needed for that, so it's not only
     /// updated: without one the login is dropped here.
     async fn abandon(&self, lease: &CredentialLease) {
-        let (error, gone) = match self.store.end_credential_lease(lease.id, HOLD).await {
+        let (error, gone) = match self
+            .store
+            .end_credential_lease(&lease.path, lease.id, HOLD)
+            .await
+        {
             Ok(true) => return,
             Ok(false) => ("its lease was revoked and forgotten".to_owned(), true),
             Err(e) => (error_chain(&e), false),
@@ -587,7 +595,7 @@ impl Dynamic {
             .filter(|lease| any || lease.identity.as_deref() == identity(caller))
             .ok_or_else(no_lease)?;
         self.secrets.unsealed_since(epoch)?;
-        if !self.store.end_credential_lease(id, HOLD).await? {
+        if !self.store.end_credential_lease(path, id, HOLD).await? {
             return Err(no_lease());
         }
         // From here on it's revoked: what's left to do is a server's.
@@ -698,7 +706,7 @@ impl Dynamic {
         self.secrets.unsealed_since(epoch)?;
         // Gone already only if a server dropped the login meanwhile, or
         // someone else forgot it.
-        if !self.store.delete_credential_lease(id).await? && !dropped {
+        if !self.store.delete_credential_lease(path, id).await? && !dropped {
             return Err(no_lease());
         }
         Ok(Forgotten {
@@ -719,7 +727,9 @@ impl Dynamic {
         drop_login(session, connection, lease)
             .await
             .map_err(|e| DynamicError::target(&lease.path, e))?;
-        self.store.delete_credential_lease(lease.id).await?;
+        self.store
+            .delete_credential_lease(&lease.path, lease.id)
+            .await?;
         Ok(())
     }
 
