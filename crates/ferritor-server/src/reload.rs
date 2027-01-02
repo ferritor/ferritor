@@ -12,13 +12,15 @@
 //! [`check`] is `ferritor-server --check-config`: what startup would refuse,
 //! without a database, a listener or a key service.
 
+use std::path::Path;
 use std::sync::Arc;
 
-use crate::audit::{Gate, PolicyReload};
+use crate::audit::{Gate, PolicyReload, parent_directory};
 use crate::audit_syslog::{SyslogSettings, SyslogTarget, client_config};
 use crate::config::{
     self, CertificatePem, Metrics, ReloadedPolicy, Settings, TlsSettings, WatchedFiles,
 };
+use crate::crl::CrlInfo;
 use crate::dynamic::{Definitions, Roles};
 use crate::error_chain;
 use crate::generate::{Profile, Profiles};
@@ -142,26 +144,33 @@ impl Running {
             tls,
             identity,
         } = prepared;
-        if let (Some(tls), Some((certificate, crls))) = (&self.tls, tls) {
-            self.apply_tls(tls, certificate, crls)?;
-        }
         let admitted = match &identity {
             PreparedIdentity::Reloaded(reloaded) => Some(reloaded.0.admitted()),
             PreparedIdentity::Nothing | PreparedIdentity::Added => None,
         };
-        match policy {
-            Some(ReloadedPolicy { authz, info }) => {
-                tracing::info!(
-                    rules = info.rules,
-                    fingerprint = info.fingerprint,
-                    "reloaded the [[policy]]"
-                );
-                self.gate
-                    .reload_policy_with(PolicyReload::Reloaded(authz, info), admitted);
-            }
-            None => self
-                .gate
-                .reload_policy_with(PolicyReload::Skipped("dev mode: no policy"), admitted),
+        let reloaded = policy.as_ref().map(|policy| policy.info.clone());
+        let policy = match policy {
+            Some(ReloadedPolicy { authz, info }) => PolicyReload::Reloaded(authz, info),
+            None => PolicyReload::Skipped("dev mode: no policy"),
+        };
+        if let (Some(tls), Some((certificate, crls))) = (&self.tls, tls) {
+            let fingerprint = tls
+                .commit_certificate(certificate)
+                .map_err(|e| error_chain(&e))?;
+            // Nothing between these two, a log line included: a stalled
+            // stderr would hold the new CRLs beside the old rules.
+            let crls = tls.commit_crls(crls);
+            self.gate.reload_policy_with(policy, admitted);
+            self.tls_reloaded(fingerprint, crls);
+        } else {
+            self.gate.reload_policy_with(policy, admitted);
+        }
+        if let Some(info) = reloaded {
+            tracing::info!(
+                rules = info.rules,
+                fingerprint = info.fingerprint,
+                "reloaded the [[policy]]"
+            );
         }
         self.apply_identity(identity);
         tracing::info!(roles = ?definitions.role_paths(), "reloaded the dynamic roles");
@@ -193,18 +202,10 @@ impl Running {
         Ok(())
     }
 
-    fn apply_tls(
-        &self,
-        tls: &ServerTls,
-        certificate: PreparedCertificate,
-        crls: PreparedCrls,
-    ) -> Result<(), String> {
-        let fingerprint = tls
-            .commit_certificate(certificate)
-            .map_err(|e| error_chain(&e))?;
+    /// Logs and audits the certificate and the CRLs now in force.
+    fn tls_reloaded(&self, fingerprint: String, crls: Option<Vec<CrlInfo>>) {
         tracing::info!(fingerprint, "reloaded the server certificate");
         self.gate.certificate_reloaded(Ok(fingerprint));
-        let crls = tls.commit_crls(crls);
         match &crls {
             Some(crls) => tracing::info!(
                 crls = crls.len(),
@@ -214,7 +215,6 @@ impl Running {
             None => tracing::info!("reloaded: no CRL file, no client certificate revoked"),
         }
         self.gate.revocation_reloaded(Ok(crls));
-        Ok(())
     }
 
     fn apply_identity(&self, identity: PreparedIdentity) {
@@ -315,6 +315,12 @@ pub fn check(settings: &Settings, files: &mut WatchedFiles) -> Vec<String> {
         }
         Err(error) => wrong.push(error_chain(&error)),
     }
+    wrong.extend(
+        settings
+            .audit_file
+            .as_deref()
+            .and_then(|path| check_audit_file(path).err()),
+    );
     wrong.extend(check_audit_collectors(settings).err());
     if let Ok(chosen) = settings.metrics()
         && let Err(error) = crate::metrics::check(chosen.exporter())
@@ -332,6 +338,22 @@ pub fn check(settings: &Settings, files: &mut WatchedFiles) -> Vec<String> {
         wrong.push(error);
     }
     wrong
+}
+
+/// What would keep the audit log's file from being opened, as far as
+/// looking tells: nothing is opened or created.
+fn check_audit_file(path: &Path) -> Result<(), String> {
+    if path.is_dir() {
+        return Err(format!("audit_file: {} is a directory", path.display()));
+    }
+    let directory = parent_directory(path);
+    if directory.is_dir() {
+        return Ok(());
+    }
+    Err(format!(
+        "audit_file: {} is no directory to put it in",
+        directory.display()
+    ))
 }
 
 /// The certificates `[audit_otlp]` and `[audit_syslog]` reach their

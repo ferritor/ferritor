@@ -302,6 +302,19 @@ fn check_config_says_what_a_start_would_refuse() {
         assert!(stderr.contains(wrong), "{wrong}: {stderr}");
     }
 
+    // An audit log that can't be there, looked at but never opened.
+    for (path, says) in [(".", "is a directory"), ("gone/audit.log", "gone is no")] {
+        let toml = settings(7070, "\"status\"", "").replace(
+            "audit_file = \"audit.log\"",
+            &format!("audit_file = \"{path}\""),
+        );
+        home.write("ferritor.toml", &toml).unwrap();
+        let file = home.check().unwrap();
+        assert_eq!(file.status.code(), Some(1));
+        let stderr = text(&file.stderr);
+        assert!(stderr.contains(says), "{path}: {stderr}");
+    }
+
     // A database URL that isn't one is named, never shown.
     home.write("ferritor.toml", &settings(7070, "\"status\"", ""))
         .unwrap();

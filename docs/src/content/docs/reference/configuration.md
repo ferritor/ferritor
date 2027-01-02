@@ -480,9 +480,10 @@ valid now, a CRL from another CA, a JWKS file that doesn't parse). It logs
 and tries again when a file changes.
 
 - **A restart is no way around it**: startup refuses the same mistakes, and
-  the server would stay down. Only a switch between dev and secured mode is
-  refused here and takes a restart. If in doubt, ask `--check-config`
-  (below) before anything restarts the server.
+  the server would stay down. The exceptions are valid changes that take a
+  restart: a switch between dev and secured mode, and a new client CA with
+  CRLs of its own (a reload checks them against the CA in force). If in
+  doubt, ask `--check-config` (below) before anything restarts the server.
 - **A mistake holds up everything beside it**, a revocation too: a
   `[[policy]]` taking grants away, or a new CRL, waits while anything else
   is wrong. Check before you save, and look for the audit log's
@@ -545,7 +546,9 @@ Checks the config as startup would and exits: 0 and `ferritor.toml is
 valid`, or 1 with what's wrong. It reads the settings, then the files they
 name (certificates, keys, CRLs, JWKS files, the audit signing key, the
 metrics exporter's `OTEL_*` variables and theirs), and
-lists every one of those that's broken. It opens no database and no
+says which are broken. One mistake can hide another, so check again after
+fixing it. Of the audit log's file it only looks whether its directory is
+there, not whether the server may write it. It opens no database and no
 listener, asks no identity provider or key service, and doesn't look at
 what's in the databases (a dynamic target's password, say). Run it where
 the server runs: in its working directory, as its user, with its

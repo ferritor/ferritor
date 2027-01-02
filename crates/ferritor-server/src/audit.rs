@@ -565,7 +565,7 @@ impl Sink for AuditFile {
 }
 
 /// The directory `path` is in (`.` for a bare file name).
-fn parent_directory(path: &Path) -> &Path {
+pub(crate) fn parent_directory(path: &Path) -> &Path {
     match path.parent() {
         Some(parent) if !parent.as_os_str().is_empty() => parent,
         _ => Path::new("."),
