@@ -2798,6 +2798,46 @@ async fn a_claim_waiting_too_long_for_the_quota_lock_is_quota_busy() {
     db.destroy().await.unwrap();
 }
 
+/// A claimed lease is left alone until its next attempt; given back, it's
+/// due at once, and its next claim is its first attempt again.
+#[tokio::test]
+async fn a_claimed_lease_given_back_is_due_again_as_if_never_tried() {
+    let db = TestDb::new().await.unwrap();
+    let path = SecretPath::parse("orders/db/app").unwrap();
+    let hour = Duration::from_secs(3600);
+    db.store
+        .create_credential_lease(NewLease {
+            path: &path,
+            connection: "orders",
+            address: &TargetAddress {
+                host: "orders-db.internal".to_owned(),
+                port: 5432,
+                database: "orders".to_owned(),
+            },
+            identity: None,
+            ttl: hour,
+            max_ttl: hour,
+            max_leases: 1,
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    sqlx::query("UPDATE leases SET expires_at = now(), next_attempt = now()")
+        .execute(db.db.pool())
+        .await
+        .unwrap();
+    let names = ["orders".to_owned()];
+    let claim = || db.store.claim_due_leases(&names, hour, hour, 10);
+    let claimed = claim().await.unwrap();
+    assert_eq!(claimed.len(), 1);
+    assert_eq!(claimed[0].attempts, 1);
+    assert!(claim().await.unwrap().is_empty());
+    db.store.release_leases(&claimed).await.unwrap();
+    let again = claim().await.unwrap();
+    assert_eq!((again.len(), again[0].attempts), (1, 1));
+    db.destroy().await.unwrap();
+}
+
 /// A renewal that waited for a revocation's row lock began before the end
 /// the revocation set, and still finds the lease ended.
 #[tokio::test]

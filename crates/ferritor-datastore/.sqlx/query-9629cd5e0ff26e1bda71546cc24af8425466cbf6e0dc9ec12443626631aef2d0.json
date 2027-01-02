@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE leases SET attempts = GREATEST(attempts - 1, 0), next_attempt = now()\n                 WHERE id = ANY($1)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "UuidArray"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "9629cd5e0ff26e1bda71546cc24af8425466cbf6e0dc9ec12443626631aef2d0"
+}

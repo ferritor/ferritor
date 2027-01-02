@@ -1015,8 +1015,8 @@ impl Revoker {
 }
 
 /// Drops the logins of `leases`, all on `connection`, over one session.
-/// Once it doesn't answer, or [`BATCH_TIME`] is over, the rest are left for
-/// their next try.
+/// Once it doesn't answer, the rest are left for their next try; once
+/// [`BATCH_TIME`] is over, they're given back for the next look.
 async fn revoke_all(
     dynamic: Arc<Dynamic>,
     connection: Arc<Connection>,
@@ -1026,7 +1026,6 @@ async fn revoke_all(
     let Some(first) = leases.first() else {
         return;
     };
-    let started = tokio::time::Instant::now();
     let mut session = match dynamic.session(&first.path, &connection, epoch).await {
         Ok(session) => session,
         Err(DynamicError::Request(SecretsError::Sealed)) => return,
@@ -1044,6 +1043,8 @@ async fn revoke_all(
             return;
         }
     };
+    // From here, not before connecting, so each look tries one at least.
+    let started = tokio::time::Instant::now();
     for (i, lease) in leases.iter().enumerate() {
         // Before each: nothing more is dropped once sealed.
         if dynamic.secrets.unsealed_since(epoch).is_err() {
@@ -1053,8 +1054,11 @@ async fn revoke_all(
             tracing::warn!(
                 connection = connection.name,
                 leases = leases.len() - i,
-                "logins are slow to drop: the rest at their next try"
+                "logins are slow to drop: the rest at the next look"
             );
+            if let Err(e) = dynamic.store.release_leases(&leases[i..]).await {
+                tracing::warn!(error = %error_chain(&e), "couldn't give them back: in a while");
+            }
             return;
         }
         let result = dynamic.drop_lease(&mut session, &connection, lease).await;

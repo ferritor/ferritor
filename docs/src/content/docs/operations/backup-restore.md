@@ -93,8 +93,10 @@ breaks ferritor in worse ways than an old backup does. See
    last 32 digits), and whose issue the audit log has (search it for the
    name), is yours to end; one it doesn't have may be another ferritor
    deployment's, or not ferritor's at all. A crash right after an issue can
-   have lost its entry, so look at the groups it's a member of too: a
-   `member_of` only this deployment uses makes it yours. To end one: `ALTER ROLE … NOLOGIN`, close its sessions
+   have lost its entry, so look at the group it's a member of too: if no
+   other deployment has ever used that group as a `member_of`, it's yours.
+   If one may have, check its leases and its audit log first, and leave a
+   login you can't place: it can't log in past its expiry. To end one: `ALTER ROLE … NOLOGIN`, close its sessions
    (`pg_terminate_backend`), then `DROP ROLE`. If that's refused because
    objects depend on it, first run `REASSIGN OWNED BY … TO` its group and
    `DROP OWNED BY …` in each database it names.

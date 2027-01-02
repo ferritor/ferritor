@@ -385,6 +385,23 @@ impl Datastore {
         .await
     }
 
+    /// Gives back leases claimed ([`Datastore::claim_due_leases`]) but not
+    /// tried: due again at once, the claim not counted as an attempt.
+    pub async fn release_leases(&self, claimed: &[CredentialLease]) -> Result<()> {
+        bounded(self.timeout, async move {
+            let ids: Vec<Uuid> = claimed.iter().map(|lease| lease.id.0).collect();
+            sqlx::query!(
+                "UPDATE leases SET attempts = GREATEST(attempts - 1, 0), next_attempt = now()
+                 WHERE id = ANY($1)",
+                &ids,
+            )
+            .execute(&self.pool)
+            .await?;
+            Ok(())
+        })
+        .await
+    }
+
     /// The leases of the role at `path` and of every role below it (every
     /// role's, without one), by path, then oldest first; at most `limit`,
     /// after `after`.
