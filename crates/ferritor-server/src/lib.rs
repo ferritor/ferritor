@@ -12,6 +12,7 @@ pub mod aws_kms;
 pub mod config;
 pub mod crl;
 pub mod destroy;
+pub mod dynamic;
 #[cfg(feature = "gcp-kms")]
 pub mod gcp_kms;
 pub mod generate;

@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE leases\n                   SET expires_at = LEAST(expires_at, now()),\n                       next_attempt = now() + make_interval(secs => $2)\n                   WHERE id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Float8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "a72ed37f2019ee812d1def83926275db8c359d0dd4b233621aad03b483e14d10"
+}

@@ -114,6 +114,13 @@ tokio = { version = "1.55.0", features = ["full"] }
 # The same crate and crypto provider tonic uses (aws-lc-rs: ring has no
 # post-quantum key exchange, X25519MLKEM768), so its connection info works on
 # the TLS streams the server accepts itself (see ferritor-server `tls`).
+# Dynamic credentials' targets (`dynamic`): a client of its own, over rustls
+# with aws-lc-rs, so sqlx (ferritor's own databases) stays as it is. The
+# SCRAM verifier comes from postgres-protocol, so a login's password never
+# reaches the target in the clear.
+postgres-protocol = "0.6.13"
+tokio-postgres = { version = "0.7.19", default-features = false, features = ["runtime"] }
+tokio-postgres-rustls = { version = "0.14.0", default-features = false, features = ["aws-lc-rs"] }
 tokio-rustls = { version = "0.26.6", default-features = false, features = ["logging", "tls12", "aws_lc_rs"] }
 tokio-stream = { version = "0.1.19", features = ["net"] }
 # TaskTracker, for the requests tls::serve detaches from their connections.

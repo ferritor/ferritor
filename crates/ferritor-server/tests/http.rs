@@ -17,6 +17,7 @@ use ferritor_datastore::Datastore;
 use ferritor_keystore::Keystore;
 use ferritor_server::audit::{AuditLog, Gate};
 use ferritor_server::authz::{Action, AllowAll, Authorizer, StoredPolicies};
+use ferritor_server::dynamic::{Definitions, Dynamic, Roles};
 use ferritor_server::health::{Readiness, SECRETS_SERVICE};
 use ferritor_server::namespaces::Namespaces;
 use ferritor_server::policies::Policies;
@@ -53,6 +54,8 @@ struct Env {
     addr: SocketAddr,
     audit: Captured,
     gate: Arc<Gate>,
+    /// The dynamic roles, none until reloaded.
+    roles: Arc<Roles>,
     serving: JoinHandle<()>,
 }
 
@@ -114,6 +117,13 @@ impl Env {
         ));
         gate.use_stored_policies(Arc::clone(&seal) as Arc<dyn StoredPolicies>);
         let policies = Arc::new(Policies::new(Arc::clone(&seal), Arc::clone(&gate)));
+        let roles = Arc::new(Roles::default());
+        let dynamic = Arc::new(Dynamic::new(
+            Arc::clone(&secrets),
+            Datastore::new(data.pool().clone()),
+            Arc::clone(&gate),
+            Arc::clone(&roles),
+        )?);
         let listener = TcpListener::bind(bind).await?;
         let addr = listener.local_addr()?;
         let age = Duration::from_secs(600);
@@ -122,10 +132,12 @@ impl Env {
             Arc::clone(&secrets),
             Arc::clone(&readiness),
             Arc::clone(&policies),
+            Arc::clone(&dynamic),
         ))
         .add_service(readiness.grpc().await)
         .add_service(grpc::secrets_service(secrets))
-        .add_service(grpc::policy_service(policies));
+        .add_service(grpc::policy_service(policies))
+        .add_service(grpc::dynamic_service(dynamic));
         let serving = tokio::spawn(async move {
             tls::serve(
                 tls::server(age, age),
@@ -146,6 +158,7 @@ impl Env {
             addr,
             audit,
             gate,
+            roles,
             serving,
         })
     }
@@ -1911,7 +1924,7 @@ async fn the_largest_apply_fits_through_both_apis() {
 /// keep in step with both (the test below holds the description to this
 /// list, and this list to the running server; nothing catches a route the
 /// router serves but neither names).
-const ROUTES: [(&str, &str); 18] = [
+const ROUTES: [(&str, &str); 22] = [
     ("GET", "/v1/health"),
     ("GET", "/v1/secrets"),
     ("GET", "/v1/secrets/{path}"),
@@ -1930,6 +1943,10 @@ const ROUTES: [(&str, &str); 18] = [
     ("POST", "/v1/policy-apply"),
     ("GET", "/v1/policy-check"),
     ("GET", "/v1/access-review"),
+    ("POST", "/v1/credentials/{path}"),
+    ("GET", "/v1/leases"),
+    ("POST", "/v1/lease-renew/{path}"),
+    ("POST", "/v1/lease-revoke/{path}"),
 ];
 
 /// The OpenAPI description (`http::openapi`, the source of
@@ -2652,5 +2669,87 @@ async fn an_access_review_over_the_json_api() {
         .await
         .unwrap();
     assert_eq!(typo.0, StatusCode::BAD_REQUEST);
+    env.destroy().await.unwrap();
+}
+
+/// Dynamic credentials over the JSON API: issue, list, renew, revoke, and
+/// the refusals' codes.
+#[tokio::test]
+async fn dynamic_credentials_over_the_json_api() {
+    let env = Env::plaintext().await.unwrap();
+    let target = ferritor_testkit::target::Target::new().await.unwrap();
+    let send = async |method: Method, uri: &str, body: Option<Value>| {
+        let (status, _, reply) = Client::Plain
+            .send(env.addr, method, uri, body)
+            .await
+            .unwrap();
+        (status, reply)
+    };
+    let (status, reply) = send(Method::POST, "/v1/credentials/app/db/web", Some(json!({}))).await;
+    assert_eq!(
+        (status, &reply["error"]["code"]),
+        (StatusCode::NOT_FOUND, &json!("not_found"))
+    );
+
+    let settings = target.settings("app/orders-admin", "app/db/web", "max_leases = 1");
+    let settings = toml::from_str(&settings).unwrap();
+    env.roles.reload(Definitions::new(&settings).unwrap());
+    // Its password isn't stored yet: the operator's to fix.
+    let issue = async || send(Method::POST, "/v1/credentials/app/db/web", Some(json!({}))).await;
+    let (status, reply) = issue().await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(reply["error"]["code"], "target_password");
+    let value = STANDARD.encode(target.admin_password);
+    let stored = send(
+        Method::PUT,
+        "/v1/secrets/app/orders-admin",
+        Some(json!({"value": value})),
+    )
+    .await;
+    assert_eq!(stored.0, StatusCode::OK);
+
+    let (status, login) = issue().await;
+    assert_eq!(status, StatusCode::OK, "{login}");
+    assert_eq!(login["database"]["engine"], "postgres");
+    assert_eq!(login["database"]["port"], target.port);
+    let (user, password) = (
+        &login["database"]["username"],
+        &login["database"]["password"],
+    );
+    target
+        .login(user.as_str().unwrap(), password.as_str().unwrap())
+        .await
+        .unwrap();
+    let (status, reply) = issue().await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(reply["error"]["code"], "too_many_leases");
+
+    let id = &login["lease"]["id"];
+    let (_, listed) = send(Method::GET, "/v1/leases?path=app/db", None).await;
+    assert_eq!(listed["leases"], json!([login["lease"]]));
+    assert_eq!(listed["next_page_token"], "");
+    let (status, renewed) = send(
+        Method::POST,
+        "/v1/lease-renew/app/db/web",
+        Some(json!({"lease_id": id})),
+    )
+    .await;
+    assert_eq!((status, &renewed["id"]), (StatusCode::OK, id));
+    let revoke =
+        async |body: Value| send(Method::POST, "/v1/lease-revoke/app/db/web", Some(body)).await;
+    assert_eq!(
+        revoke(json!({"lease_id": "x"})).await.0,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        revoke(json!({"lease_id": id})).await,
+        (StatusCode::OK, json!({"pending": false}))
+    );
+    assert!(target.logins().await.unwrap().is_empty());
+    assert_eq!(
+        revoke(json!({"lease_id": id})).await.0,
+        StatusCode::NOT_FOUND
+    );
+    target.destroy().await.unwrap();
     env.destroy().await.unwrap();
 }

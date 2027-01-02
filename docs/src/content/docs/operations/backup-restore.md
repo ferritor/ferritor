@@ -80,6 +80,26 @@ breaks ferritor in worse ways than an old backup does. See
    the only one allowed, revokes every key in it. A data database as old as
    the keys database can't tell: rotate with `--now` anyway if a key was
    revoked since.
+6. **With dynamic secrets, look for logins the restored data database
+   doesn't know of**: those issued since its backup. They can't log in past
+   their expiry, but no server drops them or closes their sessions. Don't
+   wait for the restored leases to end. On each target:
+
+   ```sql
+   SELECT rolname, rolvaliduntil FROM pg_roles WHERE rolname LIKE 'fe\_%';
+   ```
+
+   One that isn't in `ferritor lease list` (its lease's id is the name's
+   last 32 digits), and whose issue the audit log has (search it for the
+   name), is yours to end; one it doesn't have may be another ferritor
+   deployment's, or not ferritor's at all: `ALTER ROLE … NOLOGIN`, close its sessions
+   (`pg_terminate_backend`), then `DROP ROLE`. If that's refused because
+   objects depend on it, first run `REASSIGN OWNED BY … TO` its group and
+   `DROP OWNED BY …` in each database it names.
+
+   Leases revoked since the backup are back too, though their logins are
+   gone. They count towards `max_leases` until they expire, or until you
+   revoke them (`ferritor lease revoke PATH LEASE --any`).
 
 ### The root commitment after a restore
 

@@ -247,6 +247,14 @@ take about 200 new paths a second. A higher limit would need a count kept by the
 trigger on `current_version`, a table of its own), which costs a
 migration and makes deletes take turns too.
 
+## Counting leases
+
+For its two gauges, every server counts all [dynamic
+secrets](/guides/dynamic-secrets)' leases once a minute, reading the whole
+`leases` table. 100,000 leases (17 MB; ten roles at the highest
+`max_leases`) took 4 to 6 ms on the setup above, so it only matters with
+millions of them.
+
 ## The change feed
 
 [Watch streams](/guides/secrets#watching) cost the writes nothing measurable.

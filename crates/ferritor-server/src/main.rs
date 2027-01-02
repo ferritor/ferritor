@@ -18,6 +18,7 @@ use ferritor_server::config::{
 };
 use ferritor_server::crl::StaleWatch;
 use ferritor_server::destroy::Destroy;
+use ferritor_server::dynamic::{Dynamic, Revoker, Roles};
 use ferritor_server::generate::Profiles;
 use ferritor_server::health::Readiness;
 use ferritor_server::identity::Identity;
@@ -220,6 +221,7 @@ struct Reloaded {
     schedule: Arc<Schedule>,
     profiles: Arc<Profiles>,
     quotas: Arc<Quotas>,
+    roles: Arc<Roles>,
 }
 
 /// How often the settings file and the files it names are looked at.
@@ -263,6 +265,7 @@ async fn keep_reloading(
         schedule,
         profiles,
         quotas,
+        roles,
     } = reloaded;
     let Watching {
         files: mut watched,
@@ -739,6 +742,29 @@ async fn keep_reloading(
         if policy_first {
             commit_rest(&mut tls_plan);
         }
+        // After the [[policy]] they came with, and never without it: a role
+        // given another group may lean on a grant taken away.
+        let dynamic_in = match settings.dynamic() {
+            Ok(definitions) if policy_in => {
+                tracing::info!(roles = ?definitions.role_paths(), "reloaded the dynamic roles");
+                roles.reload(definitions);
+                true
+            }
+            Ok(_) => {
+                tracing::error!(
+                    "DYNAMIC ROLES NOT RELOADED: they wait for the [[policy]], which didn't go \
+                     in; still running the previous ones"
+                );
+                false
+            }
+            Err(error) => {
+                tracing::error!(
+                    %error,
+                    "DYNAMIC ROLES NOT RELOADED: still running the previous ones"
+                );
+                false
+            }
+        };
         if table_in && let Some(plan) = &tls_plan {
             tls_in_force = plan.table.clone();
         }
@@ -774,6 +800,9 @@ async fn keep_reloading(
         }
         if !quotas_in {
             running.keep("quota", &file_in_force);
+        }
+        if !dynamic_in {
+            running.keep("dynamic", &file_in_force);
         }
         // Unless that doesn't load (a mode change refused, say, its other
         // settings in with the old [tls] and [[policy]]): then the previous
@@ -1470,8 +1499,10 @@ async fn main() -> anyhow::Result<()> {
         // No colour codes in a file or the journal.
         .with_ansi(std::io::stderr().is_terminal())
         .with_env_filter(
-            // sqlx logs routine migration notices at INFO.
-            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info,sqlx=warn")),
+            // sqlx logs routine migration notices at INFO, tokio-postgres a
+            // target's.
+            EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| EnvFilter::new("info,sqlx=warn,tokio_postgres=warn")),
         )
         .init();
     let serving = Arc::new(AtomicBool::new(false));
@@ -1654,6 +1685,13 @@ async fn main() -> anyhow::Result<()> {
         "generate profiles (reloaded with the settings)"
     );
     let profiles = Arc::new(Profiles::new(loaded));
+    // Dynamic credentials' targets and roles, swapped on SIGHUP.
+    let definitions = settings.dynamic().map_err(anyhow::Error::msg)?;
+    tracing::info!(
+        roles = ?definitions.role_paths(),
+        "dynamic roles (reloaded with the settings)"
+    );
+    let roles = Arc::new(Roles::new(definitions));
     // The quotas per namespace, swapped on SIGHUP.
     let limits_per_namespace: PathLimits = settings.quotas().map_err(anyhow::Error::msg)?;
     log_quotas(&settings, "quotas (reloaded with the settings)");
@@ -1768,6 +1806,7 @@ async fn main() -> anyhow::Result<()> {
             schedule: Arc::clone(&schedule),
             profiles: Arc::clone(&profiles),
             quotas: Arc::clone(&quotas),
+            roles: Arc::clone(&roles),
         },
     ));
     if settings.keyring_refresh_secs > 0 {
@@ -1835,6 +1874,20 @@ async fn main() -> anyhow::Result<()> {
             .with_profiles(profiles)
             .with_quotas(quotas),
     );
+    let dynamic = Arc::new(
+        Dynamic::new(
+            Arc::clone(&secrets),
+            datastore.clone(),
+            Arc::clone(&gate),
+            roles,
+        )
+        .map_err(anyhow::Error::msg)?,
+    );
+    // Drops the logins of leases that ended, until the drain starts.
+    let revoker = Revoker::new(Arc::clone(&dynamic));
+    let _lease_gauges = metrics::observe_leases(revoker.gauges());
+    let revoker_ended = tokio::spawn(revoker.keep_running(scheduler_stop.clone()));
+    let revoker_stopped = scheduler_stop.clone();
     // The stored policies decide what the config rules don't (secret
     // actions only), once unsealed and verified.
     gate.use_stored_policies(Arc::clone(&seal) as Arc<dyn StoredPolicies>);
@@ -1881,6 +1934,7 @@ async fn main() -> anyhow::Result<()> {
         Arc::clone(&secrets),
         Arc::clone(&readiness),
         Arc::clone(&policies),
+        Arc::clone(&dynamic),
     ))
     .add_service(readiness.grpc().await)
     .add_service(SystemServiceServer::new(
@@ -1888,7 +1942,8 @@ async fn main() -> anyhow::Result<()> {
             .with_rotation(rotation),
     ))
     .add_service(grpc::secrets_service(secrets))
-    .add_service(grpc::policy_service(policies));
+    .add_service(grpc::policy_service(policies))
+    .add_service(grpc::dynamic_service(dynamic));
     tracing::info!(addr = %settings.listen_addr, mode, "serving gRPC and the JSON API; sealed");
     let shutdown_delay = Duration::from_secs(settings.shutdown_delay_secs);
     if shutdown_delay + DRAIN_LIMIT + AUDIT_DRAIN_LIMIT > KUBERNETES_GRACE {
@@ -1983,6 +2038,17 @@ async fn main() -> anyhow::Result<()> {
     // the deadline below never starts), from when it's told to stop, never
     // before: it runs for as long as the server serves.
     let scheduler_stopped = stop_scheduler.clone();
+    let revoker_ended = async {
+        revoker_stopped.cancelled().await;
+        match tokio::time::timeout(DRAIN_LIMIT, revoker_ended).await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => tracing::error!(error = %e, "revoking leases stopped abnormally"),
+            Err(_) => tracing::warn!(
+                "leases still being revoked after {DRAIN_LIMIT:?}: no longer waiting; another \
+                 server, or this one's next start, tries them again"
+            ),
+        }
+    };
     let scheduler_ended = async {
         let mut scheduler_ended = scheduler_ended;
         tokio::select! {
@@ -2004,14 +2070,15 @@ async fn main() -> anyhow::Result<()> {
         }
     };
     tokio::select! {
-        (served, ()) = async {
+        (served, (), ()) = async {
             tokio::join!(
                 async {
                     let served = tokio::try_join!(served, exchange_served);
                     stop_scheduler.cancel();
                     served
                 },
-                scheduler_ended
+                scheduler_ended,
+                revoker_ended
             )
         } => {
             served.context("serving")?;

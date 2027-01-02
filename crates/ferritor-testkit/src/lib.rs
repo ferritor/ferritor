@@ -8,6 +8,7 @@
 pub mod data;
 pub mod jwt;
 pub mod pki;
+pub mod target;
 
 use std::io::{self, Write};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -15,7 +16,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use sqlx::migrate::Migrator;
-use sqlx::postgres::PgConnectOptions;
+use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use sqlx::{AssertSqlSafe, PgPool};
 
 /// Helpers return errors instead of unwrapping: `allow-unwrap-in-tests` only
@@ -87,7 +88,13 @@ impl TestDatabase {
         dotenvy::dotenv().ok();
         let url = std::env::var(url_var)
             .map_err(|_| format!("{url_var} must be set (copy .env.example to .env)"))?;
-        let admin = PgPool::connect(&url).await?;
+        // Closed after each use: kept idle, one per database of every test
+        // running, they'd use up the server's connections.
+        let admin = PgPoolOptions::new()
+            .max_connections(1)
+            .after_release(|_, _| Box::pin(async { Ok(false) }))
+            .connect(&url)
+            .await?;
         let name = format!(
             "{prefix}_{}_{}",
             std::process::id(),
@@ -100,6 +107,10 @@ impl TestDatabase {
         let pool = PgPool::connect_with(options).await?;
         migrator.run(&pool).await?;
         Ok(Self { admin, pool, name })
+    }
+
+    pub fn name(&self) -> &str {
+        &self.name
     }
 
     pub fn pool(&self) -> &PgPool {

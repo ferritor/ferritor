@@ -13,6 +13,7 @@ use ferritor_keystore::Keystore;
 use ferritor_server::audit::{AuditLog, Gate};
 use ferritor_server::authz::{Action, AllowAll, Authorizer, Caller, StoredPolicies, Target};
 use ferritor_server::destroy::Destroy;
+use ferritor_server::dynamic::{Definitions, Dynamic, Roles};
 use ferritor_server::health::Readiness;
 use ferritor_server::identity::exchange::Exchange;
 use ferritor_server::identity::mapping::{Mapping, Template};
@@ -47,6 +48,8 @@ struct Server {
     secrets: Arc<Secrets>,
     namespaces: Arc<Namespaces>,
     gate: Arc<Gate>,
+    /// The dynamic roles, none until reloaded.
+    roles: Arc<Roles>,
     /// The token exchange's address, if started with one.
     exchange: Option<String>,
     /// Its signed audit log and its drain (which ends the chain), if
@@ -192,6 +195,13 @@ impl Server {
         ));
         gate.use_stored_policies(Arc::clone(&seal) as Arc<dyn StoredPolicies>);
         let policies = Arc::new(Policies::new(Arc::clone(&seal), Arc::clone(&gate)));
+        let roles = Arc::new(Roles::default());
+        let dynamic = Arc::new(Dynamic::new(
+            Arc::clone(&secrets),
+            Datastore::new(data.pool().clone()),
+            Arc::clone(&gate),
+            Arc::clone(&roles),
+        )?);
         let mut serving = Vec::new();
         let mut exchange_addr = None;
         if let (Some(mut identity), Some(tls_config)) = (identity, &tls_config) {
@@ -226,7 +236,8 @@ impl Server {
                 Arc::clone(&gate),
             )))
             .add_service(grpc::secrets_service(Arc::clone(&secrets)))
-            .add_service(grpc::policy_service(policies));
+            .add_service(grpc::policy_service(policies))
+            .add_service(grpc::dynamic_service(dynamic));
         serving.push(tokio::spawn(async move {
             tls::serve(
                 tls::server(age, age),
@@ -245,6 +256,7 @@ impl Server {
             secrets,
             namespaces,
             gate,
+            roles,
             exchange: exchange_addr,
             audit,
             serving,
@@ -2857,5 +2869,112 @@ async fn a_compliance_report_from_the_audit_log() {
             &serde_json::json!(false)
         )
     );
+    server.stop().await.unwrap();
+}
+
+/// `ferritor lease`: a login issued as text and as JSON, listed, renewed
+/// and revoked, and the hint for a role the server lacks a password for.
+#[tokio::test]
+async fn leases_from_issue_to_revoke() {
+    let server = Server::start().await.unwrap();
+    let init = server
+        .ferritor(&["init", "--shares", "3", "--threshold", "2"], b"")
+        .await
+        .unwrap();
+    for share in &shares(&init)[..2] {
+        server.ferritor(&["unseal"], &line(share)).await.unwrap();
+    }
+    server.create_namespaces().await.unwrap();
+    let target = ferritor_testkit::target::Target::new().await.unwrap();
+    let settings = target.settings("app/orders-admin", "app/db/web", "");
+    let settings = toml::from_str(&settings).unwrap();
+    server.roles.reload(Definitions::new(&settings).unwrap());
+
+    let issue = ["lease", "issue", "app/db/web"];
+    let run = server.ferritor(&issue, b"").await.unwrap();
+    assert!(!run.success);
+    assert!(run.stderr.contains("password_secret"), "{}", run.stderr);
+    let password = target.admin_password.as_bytes();
+    server
+        .ferritor(&["put", "app/orders-admin"], password)
+        .await
+        .unwrap();
+
+    let run = server.ferritor(&issue, b"").await.unwrap();
+    assert!(run.success, "{}", run.stderr);
+    let out = run.out();
+    let field = |name: &str| {
+        out.lines()
+            .find_map(|line| line.strip_prefix(&format!("{name}: ")))
+            .unwrap()
+            .to_owned()
+    };
+    target
+        .login(&field("username"), &field("password"))
+        .await
+        .unwrap();
+    let id = field("lease");
+    let run = server
+        .ferritor(&["lease", "issue", "app/db/web", "--format", "json"], b"")
+        .await
+        .unwrap();
+    let json: serde_json::Value = serde_json::from_slice(&run.stdout).unwrap();
+    let second = json["lease"]["id"].as_str().unwrap().to_owned();
+    let secret = json["database"]["password"].as_str().unwrap();
+    target
+        .login(json["database"]["username"].as_str().unwrap(), secret)
+        .await
+        .unwrap();
+
+    let run = server
+        .ferritor(&["lease", "list", "app"], b"")
+        .await
+        .unwrap();
+    let listed = run.out();
+    assert_eq!(listed.lines().count(), 2, "{listed}");
+    assert!(listed.starts_with(&format!("app/db/web\t{id}\t-\tcreated ")));
+    assert!(!listed.contains(secret));
+
+    let run = server
+        .ferritor(&["lease", "renew", "app/db/web", &id], b"")
+        .await
+        .unwrap();
+    assert!(
+        run.out()
+            .starts_with(&format!("app/db/web lease {id} expires ")),
+        "{}",
+        run.stderr
+    );
+    for id in [&id, &second] {
+        let run = server
+            .ferritor(&["lease", "revoke", "app/db/web", id], b"")
+            .await
+            .unwrap();
+        assert_eq!(run.out(), format!("revoked app/db/web lease {id}\n"));
+        assert_eq!(run.stderr, "");
+    }
+    assert!(target.logins().await.unwrap().is_empty());
+
+    // Its target taken out of the config: revoking can't drop the login,
+    // and only then can the lease be forgotten.
+    let run = server.ferritor(&issue, b"").await.unwrap();
+    let out = run.out();
+    let id = out.lines().find_map(|line| line.strip_prefix("lease: "));
+    let forget = ["lease", "forget", "app/db/web", id.unwrap()];
+    let run = server.ferritor(&forget, b"").await.unwrap();
+    assert!(!run.success);
+    assert!(run.stderr.contains("revoke --any"), "{}", run.stderr);
+    server.roles.reload(Definitions::default());
+    let revoke = ["lease", "revoke", "app/db/web", id.unwrap()];
+    let run = server.ferritor(&revoke, b"").await.unwrap();
+    assert!(run.stderr.contains("lease forget"), "{}", run.stderr);
+    let run = server.ferritor(&forget, b"").await.unwrap();
+    assert_eq!(
+        run.out(),
+        format!("forgot app/db/web lease {}\n", id.unwrap())
+    );
+    let left = target.logins().await.unwrap();
+    assert!(run.stderr.contains(&left[0]), "{}", run.stderr);
+    target.destroy().await.unwrap();
     server.stop().await.unwrap();
 }

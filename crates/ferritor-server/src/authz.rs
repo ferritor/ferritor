@@ -52,6 +52,11 @@ pub enum Action {
     List,
     /// Change a path's labels (custom metadata; reading them is `List`).
     Label,
+    /// Issue dynamic credentials from a role's path, and renew or revoke the
+    /// caller's own (see `dynamic`).
+    Issue,
+    /// See a dynamic role's leases, and revoke anyone's.
+    Revoke,
     /// Read the seal status.
     Status,
     Init,
@@ -78,6 +83,9 @@ pub enum Action {
     /// Pause and resume the scheduled tasks (see `schedule`), for every
     /// server.
     Schedule,
+    /// Forget a dynamic role's lease whose login no server can drop any more
+    /// (see `dynamic`).
+    ForgetLease,
 }
 
 impl Action {
@@ -89,6 +97,8 @@ impl Action {
             Self::Delete => "delete",
             Self::List => "list",
             Self::Label => "label",
+            Self::Issue => "issue",
+            Self::Revoke => "revoke",
             Self::Status => "status",
             Self::Init => "init",
             Self::Unseal => "unseal",
@@ -102,6 +112,7 @@ impl Action {
             Self::Policy => "policy",
             Self::Identity => "identity",
             Self::Schedule => "schedule",
+            Self::ForgetLease => "forget_lease",
         }
     }
 
@@ -119,6 +130,8 @@ impl Action {
             Self::Delete => Some(SecretAction::Delete),
             Self::List => Some(SecretAction::List),
             Self::Label => Some(SecretAction::Label),
+            Self::Issue => Some(SecretAction::Issue),
+            Self::Revoke => Some(SecretAction::Revoke),
             _ => None,
         }
     }
@@ -130,12 +143,14 @@ impl Action {
 }
 
 /// Every action.
-pub const ALL_ACTIONS: [Action; 18] = [
+pub const ALL_ACTIONS: [Action; 21] = [
     Action::Read,
     Action::Write,
     Action::Delete,
     Action::List,
     Action::Label,
+    Action::Issue,
+    Action::Revoke,
     Action::Status,
     Action::Init,
     Action::Unseal,
@@ -149,6 +164,7 @@ pub const ALL_ACTIONS: [Action; 18] = [
     Action::Policy,
     Action::Identity,
     Action::Schedule,
+    Action::ForgetLease,
 ];
 
 impl From<SecretAction> for Action {
@@ -159,6 +175,8 @@ impl From<SecretAction> for Action {
             SecretAction::Delete => Self::Delete,
             SecretAction::List => Self::List,
             SecretAction::Label => Self::Label,
+            SecretAction::Issue => Self::Issue,
+            SecretAction::Revoke => Self::Revoke,
         }
     }
 }
@@ -171,6 +189,8 @@ impl fmt::Display for Action {
             Self::Delete => "delete",
             Self::List => "list",
             Self::Label => "label",
+            Self::Issue => "issue credentials from",
+            Self::Revoke => "see or revoke the leases of",
             Self::Status => "read the status of",
             Self::Init => "initialize",
             Self::Unseal => "unseal",
@@ -184,6 +204,7 @@ impl fmt::Display for Action {
             Self::Policy => "manage the policies of",
             Self::Identity => "manage the workload-identity CA of",
             Self::Schedule => "pause the scheduled tasks of",
+            Self::ForgetLease => "forget the stranded leases of",
         })
     }
 }
@@ -191,11 +212,12 @@ impl fmt::Display for Action {
 /// The secrets an action applies to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Target<'a> {
-    /// One path (read, write, delete; list for its history).
+    /// One path (read, write, delete, issue; list for its history;
+    /// revoke for the leases of the roles there and below).
     Path(&'a SecretPath),
     /// Everything strictly below a path (list with a prefix).
     Below(&'a SecretPath),
-    /// Every secret (list without a prefix).
+    /// Every secret (list and revoke without a prefix).
     All,
     /// The server itself: admin operations.
     System,

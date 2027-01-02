@@ -54,6 +54,7 @@ accordingly.
 | Holders of `policy` | the stored policies | any secret action for **any identity, their own included**: in effect, reading every secret (never an admin action) |
 | Holders of `destroy_kek` (with `namespace`) | destroying a retired KEK; deleting an empty namespace | every backup of the rows a destroyed KEK or deleted namespace covered becomes unreadable, for good; live data is never touched (the KEK must be unused, the namespace empty) ([key management](/operations/key-management)) |
 | Holders of `purge` | removing deleted versions past `purge_deleted_after_days` | losing those versions for good: once purged, a deleted secret can't be restored |
+| Holders of `forget_lease` | clearing dynamic secrets' leases whose database the config no longer has, or has at another address | a login still on that old database is no longer tracked: nobody is told it's there but by the audit log. Never a lease a server can still drop |
 | Holders of `seal` | the emergency stop | stopping service on that server until a threshold unseals it; sealing everything means sealing each server |
 | Applications | their client certificate | their stored policies' grants, nothing more |
 | Client hosts (where the CLI or an application runs) | the values they read, the shares typed into them, their certificate's key | what that identity may do, and the shares entered there |
@@ -163,6 +164,17 @@ preflight the server never grants) nor read an answer
 ([HTTP API](/reference/http-api#browsers)). Dev mode, plaintext and allowing
 everything, answers only requests addressed to loopback, against DNS
 rebinding.
+
+**A leaked database login**, issued as a [dynamic
+secret](/guides/dynamic-secrets). It has its group's privileges and no more, stops
+working at its lease's end (with password authentication the database
+refuses it a new session by itself, whatever ferritor's state; another
+method in `pg_hba.conf` doesn't check the expiry), and its name leads to the caller it was issued to in the
+audit log. ferritor stores no copy: the password is in the issue's answer
+only, and the database gets a SCRAM verifier, so its statement log holds
+nothing to log in with. What can be issued is the server's config: neither
+a policy nor a stored secret can point ferritor at another database or
+give a login another group.
 
 **Another process of the server's user, and crashes.** The server marks
 itself undumpable first thing at startup (`PR_SET_DUMPABLE` 0), before it
@@ -437,6 +449,13 @@ their cap (or one whose cap was raised) to fill a server; then no one else
 can watch (`WATCH_FULL`), and the agents and providers fall back to reading
 on their intervals, at the cost the watch was saving.
 
+**A dynamic secrets' target.** ferritor's role there (`ferritor_admin`) can
+create logins and put them in every group it has the admin option on, so
+whoever has its password can use those groups' privileges: whoever may read
+`password_secret`, or controls the host. Give that path no other reader,
+use a role per database server, and never a superuser. Someone who may
+write it can stop ferritor connecting, not redirect it.
+
 **Denial of service** by anyone who controls a database, the network path
 or the host: ferritor fails closed (`UNAVAILABLE`, `SEALED`), it doesn't fail
 open.
@@ -497,6 +516,31 @@ None of these is fixed yet.
    Closing it would take the CRLs and the rules in one snapshot, pinned by
    the request.
 
+6. **Dynamic secrets' logins that outlive what allowed them.**
+   - Taking a caller's `issue` grant away, or revoking its certificate,
+     doesn't end the logins it has: revoke its leases too.
+   - Sessions already open outlive the lease until a server closes them,
+     which none does while all are sealed or the database can't be
+     reached. A login revoked early also keeps working until then, at most
+     to its expiry. Sealing doesn't cut a database's users off.
+   - A reload whose `[dynamic]` doesn't load keeps the previous roles, but
+     its `[[policy]]` still goes in, so a revocation never waits. If the
+     same edit gives a role another group and someone `issue` on it, they
+     get logins in the previous group until `[dynamic]` is fixed (the log
+     says it wasn't reloaded). A reload that does load has the same gap for
+     the moment between the two going in.
+   - The `leases` rows aren't authenticated. Whoever can write the data
+     database can delete one (its login is never dropped, and open sessions
+     never closed, though no new one opens past the expiry), or move
+     `max_expires_at`, letting the lease's holder renew past the role's
+     limit. They can't make ferritor create a login, or drop a role it
+     didn't make.
+
+   Closing the last of these would take a MAC over each row, as for the stored
+   policies. For the rest, a short `ttl_minutes` limits how long new
+   sessions can be opened, and an alert on overdue leases shows the ones
+   still open; neither closes them.
+
 ## Checklist
 
 What a deployment must get right for the above to hold
@@ -520,6 +564,8 @@ What a deployment must get right for the above to hold
 - metrics on loopback, or over TLS with `client_ca` when the scrapers'
   network is shared: they show the sealed state and request and denial
   rates;
+- with dynamic secrets: a target role that isn't a superuser, its password
+  readable by nobody else, short leases, and an alert on overdue ones;
 - shares with different people, never on the server host; a rekey when one
   may be exposed;
 - both databases with synchronous replication, backed up in the right

@@ -530,7 +530,7 @@ pub fn action(task: Task) -> Action {
 }
 
 /// A number in [0, 1), for jitter: not for anything secret.
-fn rand_unit() -> f64 {
+pub(crate) fn rand_unit() -> f64 {
     let mut bytes = [0u8; 8];
     if getrandom::fill(&mut bytes).is_err() {
         return 0.5;

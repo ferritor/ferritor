@@ -182,6 +182,10 @@ pub struct Settings {
     /// Quotas per namespace (see `quota`); absent, none. Reloaded.
     #[serde(default)]
     pub quota: crate::quota::QuotaSettings,
+    /// Dynamic credentials' targets and roles (see `dynamic`); absent, none.
+    /// Reloaded.
+    #[serde(default)]
+    pub dynamic: crate::dynamic::DynamicSettings,
     /// Workload identity (see [`IdentitySettings`]); absent, off.
     pub identity: Option<IdentitySettings>,
     /// How the root key is opened at start ([`SealSettings`]); absent, the
@@ -892,6 +896,7 @@ impl Settings {
         settings
             .generate_profiles()
             .map_err(config::ConfigError::Message)?;
+        settings.dynamic().map_err(config::ConfigError::Message)?;
         settings.metrics().map_err(config::ConfigError::Message)?;
         if let Some(otlp) = &settings.audit_otlp {
             audit_otlp_endpoint(otlp).map_err(config::ConfigError::Message)?;
@@ -1022,6 +1027,11 @@ impl Settings {
     /// The path limits per namespace, checked (see [`crate::quota`]).
     pub fn quotas(&self) -> Result<crate::quota::PathLimits, String> {
         crate::quota::PathLimits::new(&self.quota)
+    }
+
+    /// The dynamic credentials' roles, checked (see [`crate::dynamic`]).
+    pub fn dynamic(&self) -> Result<crate::dynamic::Definitions, String> {
+        crate::dynamic::Definitions::new(&self.dynamic)
     }
 
     /// The generated secrets' profiles, checked, `default` included (see
@@ -1566,6 +1576,7 @@ pub const KNOWN_KEYS: &[&str] = &[
     "policy",
     "rate_limit",
     "quota",
+    "dynamic",
     "identity",
     "seal",
     "metrics",
@@ -3462,6 +3473,7 @@ mod tests {
             Action::Policy,
             Action::Identity,
             Action::Schedule,
+            Action::ForgetLease,
         ] {
             assert!(action.is_admin());
             assert!(
@@ -3508,6 +3520,7 @@ mod tests {
                 "rotation_class",
                 "rate_limit",
                 "quota",
+                "dynamic",
                 "identity",
                 "seal",
                 "metrics",
@@ -3527,6 +3540,12 @@ mod tests {
         assert!(secured.audit_otlp.is_some());
         assert!(EXAMPLE.contains("#[audit_syslog]"));
         assert!(secured.audit_syslog.is_some());
+        let role = ferritor_core::path::SecretPath::parse("orders/db/app").unwrap();
+        let dynamic = secured.dynamic().unwrap();
+        let role = dynamic.role(&role).unwrap();
+        assert_eq!(role.ttl, Duration::from_secs(3600));
+        assert_eq!(role.max_ttl, Duration::from_secs(86_400));
+        assert_eq!((role.max_leases, role.connection.address.port), (100, 5432));
         assert!(EXAMPLE.contains("#[quota]") && EXAMPLE.contains("max_paths_per_namespace = "));
         let quotas = secured.quotas().unwrap();
         let namespace = |name| ferritor_core::path::Namespace::parse(name).unwrap();
@@ -3577,6 +3596,8 @@ mod tests {
              [rotation_class]\npci = 30\nsox = 90\n\
              [audit_syslog]\nendpoint = \"tls://syslog:6514\"\nca = \"ca.pem\"\ncert = \"c.pem\"\nkey = \"k.pem\"\nfacility = \"local0\"\n\
              [[generate_profile]]\nname = \"pin\"\nlength = 30\ncharsets = [{{ chars = \"0123456789\", min = 0 }}]\n\
+             [[dynamic.postgres]]\nname = \"o\"\nhost = \"db\"\ndatabase = \"o\"\nusername = \"f\"\npassword_secret = \"o/admin\"\n\
+             [[dynamic.postgres.role]]\npath = \"o/app\"\nmember_of = \"o_app\"\n\
              [[generate_profile]]\nname = \"key\"\nbytes = 32\nencoding = \"base64url\"\n"
         );
         let all = parse(&all).unwrap();
@@ -3587,8 +3608,9 @@ mod tests {
         assert_eq!(parse("").unwrap().policy_refresh_secs, 5);
         assert_eq!(all.shutdown_delay_secs, 5);
         assert_eq!(parse("").unwrap().shutdown_delay_secs, 0);
-        assert_eq!(KNOWN_KEYS.len(), 34);
+        assert_eq!(KNOWN_KEYS.len(), 35);
         assert_eq!(all.quota.namespace.len(), 1);
+        assert_eq!(all.dynamic().unwrap().role_paths(), ["o/app"]);
         assert!(all.audit_syslog.is_some());
         assert_eq!(all.schedule(), crate::schedule::Intervals::new(720, 30));
         let profiles = all.generate_profiles().unwrap();

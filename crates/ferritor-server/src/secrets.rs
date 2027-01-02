@@ -669,12 +669,17 @@ impl Secrets {
         }
     }
 
-    fn path(path: &str) -> Result<SecretPath> {
+    pub(crate) fn path(path: &str) -> Result<SecretPath> {
         SecretPath::parse(path).map_err(SecretsError::InvalidPath)
     }
 
     /// Authorized and audited (see `audit`).
-    async fn authorize(&self, caller: &Caller, action: Action, target: Target<'_>) -> Result<()> {
+    pub(crate) async fn authorize(
+        &self,
+        caller: &Caller,
+        action: Action,
+        target: Target<'_>,
+    ) -> Result<()> {
         self.gate
             .check(caller, action, target)
             .await
@@ -690,13 +695,13 @@ impl Secrets {
 
     /// The seal epoch if unsealed, else [`SecretsError::Sealed`]. Recorded
     /// when an operation starts; see [`Secrets::keyring_at`].
-    fn unsealed_epoch(&self) -> Result<u64> {
+    pub(crate) fn unsealed_epoch(&self) -> Result<u64> {
         self.seal.unsealed_epoch().map_err(|_| SecretsError::Sealed)
     }
 
     /// [`SecretsError::Sealed`] if a seal happened since `epoch`. For the
     /// steps that need no keys: before committing, or before answering.
-    fn unsealed_since(&self, epoch: u64) -> Result<()> {
+    pub(crate) fn unsealed_since(&self, epoch: u64) -> Result<()> {
         self.seal
             .ensure_unsealed_since(epoch)
             .map_err(|_| SecretsError::Sealed)
@@ -720,6 +725,23 @@ impl Secrets {
         self.authorize(caller, Action::Read, Target::Path(&path))
             .await?;
         let epoch = self.unsealed_epoch()?;
+        self.decrypted(path, version, epoch).await
+    }
+
+    /// The latest version of `path` for the server's own use, no caller
+    /// asking (the password it connects to a dynamic target with: its config
+    /// names the path). Nothing of it, nor its path, may reach a caller.
+    pub(crate) async fn for_the_server(&self, path: &SecretPath, epoch: u64) -> Result<Secret> {
+        self.decrypted(path.clone(), None, epoch).await
+    }
+
+    /// `version` of `path`, or its latest, authorized already.
+    async fn decrypted(
+        &self,
+        path: SecretPath,
+        version: Option<u32>,
+        epoch: u64,
+    ) -> Result<Secret> {
         let stored = self.store.get(&path, version).await?;
         // After the await, before anything else (even "not found"): a seal
         // while the database was slow wins.
@@ -1536,7 +1558,7 @@ pub struct Page {
 /// page is authorized again for its prefix. A token must lie below the
 /// listing's prefix, so it only resumes a listing of that same prefix (the
 /// query keeps the prefix's range as well, so it couldn't widen it anyway).
-mod page_token {
+pub(crate) mod page_token {
     use ferritor_core::path::SecretPath;
 
     use super::{Result, SecretsError};

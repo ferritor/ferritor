@@ -88,6 +88,9 @@ to 10 s.
 | `ferritor.tls.handshake.failures` | `ferritor_tls_handshake_failures_total` | counter | `listener` (api, exchange, metrics: a scraper without the right certificate counts here, not as an API client), `reason` (failed, timed_out) |
 | `ferritor.rate_limit.refused` | `ferritor_rate_limit_refused_total` | counter | `limit` (rate, in_flight, denied, unauthenticated; exchanges: a token exchange refused, too many for its identity; exchange_refused: a refused exchange's audit entry left out; server: no slot under the server-wide cap in time) |
 | `ferritor.quota.refused` | `ferritor_quota_refused_total` | counter | `limit` (paths: a write that would have made one more path live in a namespace at its limit, [`[quota]`](/reference/configuration#quotas); never the namespace) |
+| `ferritor.dynamic.operations` | `ferritor_dynamic_operations_total` | counter | [dynamic secrets](/guides/dynamic-secrets): `operation` (issue, renew, revoke, list, forget; expire: a server dropping a login whose lease ended), `result` (ok, or the kind of error: target_unavailable, target_refused, admin_password, too_many_leases, not_stranded, not_found, …) |
+| `ferritor.dynamic.leases` | `ferritor_dynamic_leases` | gauge | leases, on every target; every server reports the same |
+| `ferritor.dynamic.leases.overdue` | `ferritor_dynamic_leases_overdue` | gauge | leases that ended over a minute ago, their login not known to be gone; 0 normally |
 | `ferritor.identity.exchanges` | `ferritor_identity_exchanges_total` | counter | `issuer` (a configured issuer's name, or unknown), `result` (issued, refused, unavailable, rate_limited) |
 | `ferritor.rate_limit.waited` | `ferritor_rate_limit_waited_seconds` | histogram (s) | the wait for a slot under the server-wide cap |
 | `ferritor.reloads` | `ferritor_reloads_total` | counter | `kind` (policy, certificate, crl, keyring, policy_store, identity, audit_log: the file's reopen at SIGHUP), `result` (policy_store: changed, unchanged, failed, integrity, rollback, recovered; counted on every attempt, while a failure is logged and audited only when it starts, changes or ends) |
@@ -164,6 +167,13 @@ secret's due date.
   started, or any `ferritor_schedule_runs_total` with a `result` but `ok`
   that keeps rising. And `max(ferritor_schedule_paused) > 0` held for
   longer than an incident should take: a pause someone forgot.
+- `max(ferritor_dynamic_leases_overdue) > 0` for more than a few minutes:
+  database logins whose lease ended aren't being dropped. New sessions are
+  refused past the expiry, but open ones go on, and a login revoked early
+  works until then. Every server is sealed, the database can't be reached,
+  or its target was taken out of the config or pointed at another server
+  ([dynamic secrets](/guides/dynamic-secrets#changing-the-configuration)); the
+  logs say which.
 - `ferritor_audit_queue_depth` rising (the audit log's file stalling, before requests are
   refused), any `ferritor_audit_failures_total`, and
   `ferritor_reloads_total{kind="audit_log",result="failed"}` (a reopen that

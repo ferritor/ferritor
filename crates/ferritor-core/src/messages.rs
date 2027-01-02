@@ -122,6 +122,27 @@ pub mod reason {
     /// go on. Delete paths, or raise the limit (on every server). The
     /// `ErrorInfo` metadata carries `limit` (`paths`) and `max`.
     pub const QUOTA_EXCEEDED: &str = "QUOTA_EXCEEDED";
+    /// An issue refused (`FAILED_PRECONDITION`): the dynamic role has as
+    /// many leases as its `max_leases` allows, those whose login is still
+    /// being dropped included. Nothing was issued. The `ErrorInfo` metadata
+    /// carries `max`.
+    pub const TOO_MANY_LEASES: &str = "TOO_MANY_LEASES";
+    /// ForgetLease on a lease that's still live, or whose target the
+    /// server's config has: revoking it drops its login.
+    pub const LEASE_NOT_STRANDED: &str = "LEASE_NOT_STRANDED";
+    /// The database a dynamic role issues on couldn't be reached, or didn't
+    /// answer in time (`UNAVAILABLE`): retry later. An issue then handed
+    /// out nothing; a login it may still have made is dropped by the server.
+    pub const TARGET_UNAVAILABLE: &str = "TARGET_UNAVAILABLE";
+    /// The database a dynamic role issues on refused what ferritor asked
+    /// (`FAILED_PRECONDITION`): a right its role there lacks, or a group
+    /// that doesn't exist. An operator's to fix; the server's log says what
+    /// the database answered.
+    pub const TARGET_REFUSED: &str = "TARGET_REFUSED";
+    /// The server couldn't read the secret it connects to that database
+    /// with (`FAILED_PRECONDITION`): not stored, or deleted. An operator's
+    /// to fix; the server's log names it.
+    pub const TARGET_PASSWORD: &str = "TARGET_PASSWORD";
 }
 
 /// The message for [`reason::SEALED`].

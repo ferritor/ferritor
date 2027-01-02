@@ -11,7 +11,7 @@ seo:
 |---|---|
 | `ferritor-core` | Shared library: the generated gRPC bindings (`ferritor_core::proto::v1`), crypto (`crypto`: `RootKey`, `Kek`, `Dek`, AES-256-GCM with purpose-labelled AAD, Shamir shares via `vsss-rs`), canonical secret paths (`path::SecretPath`), the audit log's hash chain (`audit_chain`), and the machine-readable error reasons (`messages`). |
 | `ferritor-keystore` | Owns the **keys** database (seal configuration, the KEK keyring, the workload-identity issuing keys): its migrations and every query against it. |
-| `ferritor-datastore` | Owns the **data** database (ciphertexts, wrapped DEKs, the KEK floor, the change feed's query): its migrations and every query against it. |
+| `ferritor-datastore` | Owns the **data** database (ciphertexts, wrapped DEKs, the KEK floor, the change feed's query, the dynamic secrets' leases): its migrations and every query against it. |
 | `ferritor-server` | The server: a library (so tests can drive it) and a thin binary. |
 | `ferritor-client` | Talking to a server over gRPC, for every client ferritor ships: the channel with its TLS preflight, the rate-limit retry, the server's errors and reasons, the token exchange (`exchange`). |
 | `ferritor-cli` | The `ferritor` CLI: operators and clients, over gRPC only, through `ferritor-client`. |
@@ -21,7 +21,8 @@ seo:
 
 The gRPC contract is `proto/ferritor/v1/ferritor.proto`: `SystemService` for the
 seal lifecycle and key management (operators), `SecretsService` for secrets,
-`PolicyService` for the stored policies, and `IdentityService` for the token
+`PolicyService` for the stored policies, `DynamicService` for [dynamic
+secrets](/guides/dynamic-secrets), and `IdentityService` for the token
 exchange, served on its own listener ([workload identity](/guides/workload-identity)).
 
 ## Key hierarchy
@@ -56,6 +57,31 @@ DEK       encrypts the secret value                    -> data DB  (secret_versi
   it binds the exact bytes, paths must be canonical: everything goes through
   `SecretPath`, which rejects (never normalizes) anything else, and the
   crypto API only accepts a `&SecretPath`.
+
+## Dynamic secrets
+
+A [dynamic secret](/guides/dynamic-secrets) is made on another database, so
+two systems must agree without a transaction across them. The data
+database's `leases` table says what should exist: one row per login, never
+its password.
+
+- **Issue**: the row first, then the login, then a look that the row still
+  stands and the server is still unsealed, and only then the answer.
+- **Renew**: the row's expiry first, then the login's.
+- **Revoke**: the row marked ended, then the login dropped, then the row
+  deleted.
+
+So a server that stops half way leaves a row behind, never a login nothing
+knows of, and any other server finishes the job: every few seconds each one
+claims rows past their expiry and drops their logins. The one exception
+takes two things at once: a lease revoked while its login is still being
+made, and the server making it killed before its last look. That login has no
+row, but nobody was given its password, and it can't log in past its first
+expiry. The login's name is
+derived from the lease id, never stored, so a changed row can't make
+ferritor drop a role it didn't make. A login that isn't found is taken for
+gone only where it was made: the row keeps the target's address, and stays
+if the config names another by then.
 
 ## Two databases
 
@@ -166,6 +192,11 @@ attaches a `google.rpc.ErrorInfo` with domain `ferritor` and a reason from
 | `UNKNOWN_PROFILE` | a generate refused: the server reached has no `[[generate_profile]]` of that name (profiles are each server's config, `default` built in); `ErrorInfo` metadata `profile`. Keep the profiles alike on every server |
 | `UNKNOWN_ROTATION_CLASS` | a write (put, generate, label change) refused: its `ferritor.rotation` names a rotation class the server reached doesn't have (`[rotation_class]`, each server's config); `ErrorInfo` metadata `class`. Nothing was written. HTTP 409 `unknown_rotation_class` |
 | `QUOTA_EXCEEDED` | a write (put, generate, restore) refused: it would make one more path live in a namespace at its limit (`[quota]`, each server's config); `ErrorInfo` metadata `limit` (`paths`) and `max`. Nothing was stored; writes to paths already live go on. HTTP 409 `quota_exceeded` |
+| `LEASE_NOT_STRANDED` | a lease not forgotten (`ForgetLease`): it hasn't ended, or the server's config still has its target where the login was made, so revoking it drops the login |
+| `TOO_MANY_LEASES` | an issue refused: the dynamic role has `max_leases` leases, those whose login is still being dropped included; `ErrorInfo` metadata `max`. Nothing was issued. HTTP 409 `too_many_leases` |
+| `TARGET_UNAVAILABLE` | a dynamic role's database couldn't be reached, or didn't answer in time: retry later. An issue handed out nothing. HTTP 503 `target_unavailable` |
+| `TARGET_REFUSED` | a dynamic role's database refused what ferritor asked (a missing right, a wrong password, no such group); the server's log has its answer. HTTP 503 `target_refused` |
+| `TARGET_PASSWORD` | the server couldn't read the secret it connects to a dynamic role's database with (`password_secret`); its log names it. HTTP 503 `target_password` |
 | `POLICY_UNVERIFIED` | the stored policies don't verify (changed in the keys database, rolled back, their key cleared): a request only they would allow, a policy put or delete, or a rekey is refused; re-apply them with `ferritor policy apply --prune`. HTTP 503 `policy_unverified` |
 
 Programs match on the reason, never the message. The JSON API's error

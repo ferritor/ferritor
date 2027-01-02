@@ -12,14 +12,15 @@ use ferritor_core::audit_chain;
 use ferritor_core::crypto::Share;
 use ferritor_core::messages::reason;
 use ferritor_core::proto::v1 as pb;
+use ferritor_core::proto::v1::dynamic_service_client::DynamicServiceClient;
 use ferritor_core::proto::v1::secrets_service_client::SecretsServiceClient;
 use ferritor_core::proto::v1::system_service_client::SystemServiceClient;
 use tonic::Code;
 use zeroize::Zeroizing;
 
 use crate::cli::{
-    Audit, Cli, Command, IdentityCommand, Metadata, NamespaceCommand, PolicyCommand, Rekey,
-    ScheduleCommand,
+    Audit, Cli, Command, IdentityCommand, IssueFormat, LeaseCommand, Metadata, NamespaceCommand,
+    PolicyCommand, Rekey, ScheduleCommand,
 };
 use crate::input::{self, hex, unhex};
 
@@ -391,6 +392,7 @@ fn rekey_guidance(s: &pb::SealStatus) -> Option<String> {
 
 pub(crate) type SystemClient = SystemServiceClient<Transport>;
 pub(crate) type SecretsClient = SecretsServiceClient<Transport>;
+type DynamicClient = DynamicServiceClient<Transport>;
 
 async fn system_client(addr: &Server) -> anyhow::Result<SystemClient> {
     Ok(SystemServiceClient::new(channel(addr).await?))
@@ -398,6 +400,10 @@ async fn system_client(addr: &Server) -> anyhow::Result<SystemClient> {
 
 async fn secrets_client(addr: &Server) -> anyhow::Result<SecretsClient> {
     Ok(SecretsServiceClient::new(channel(addr).await?))
+}
+
+async fn dynamic_client(addr: &Server) -> anyhow::Result<DynamicClient> {
+    Ok(DynamicServiceClient::new(channel(addr).await?))
 }
 
 pub async fn run(cli: &Cli) -> anyhow::Result<()> {
@@ -589,6 +595,9 @@ pub async fn run(cli: &Cli) -> anyhow::Result<()> {
                 out,
             )
             .await
+        }
+        Command::Lease(command) => {
+            lease_command(dynamic_client(&addr().await?).await?, command, out).await
         }
         Command::Metadata(Metadata::Get { path }) => {
             metadata(secrets_client(&addr().await?).await?, path, out).await
@@ -1376,6 +1385,202 @@ async fn restore(
     Ok(())
 }
 
+async fn lease_command(
+    mut client: DynamicClient,
+    command: &LeaseCommand,
+    out: &mut impl Write,
+) -> anyhow::Result<()> {
+    match command {
+        LeaseCommand::Issue { path, format } => {
+            let reply = answer(
+                client
+                    .issue_credentials(pb::IssueCredentialsRequest { path: path.clone() })
+                    .await,
+            )?;
+            let lease = reply.lease.unwrap_or_default();
+            // A newer server's kind of credentials: this CLI can't show it.
+            let Some(pb::issue_credentials_response::Credentials::Database(database)) =
+                reply.credentials
+            else {
+                anyhow::bail!(
+                    "lease {} was issued, but this CLI doesn't know its kind of credentials: \
+                     it's older than the server. `ferritor lease revoke {path} {}` ends it",
+                    lease.id,
+                    lease.id
+                );
+            };
+            deliver_login(out, &lease, &database, *format)
+        }
+        LeaseCommand::Renew { path, lease } => {
+            let reply = answer(
+                client
+                    .renew_lease(pb::RenewLeaseRequest {
+                        path: path.clone(),
+                        lease_id: lease.clone(),
+                    })
+                    .await,
+            )?;
+            let renewed = reply.lease.unwrap_or_default();
+            writeln!(
+                out,
+                "{path} lease {lease} expires {}",
+                utc(renewed.expires_at_unix)
+            )?;
+            if renewed.expires_at_unix >= renewed.max_expires_at_unix {
+                eprintln!("That's the lease's longest life: issue a new one before then.");
+            }
+            Ok(())
+        }
+        LeaseCommand::Revoke { path, lease, any } => {
+            let reply = answer(
+                client
+                    .revoke_lease(pb::RevokeLeaseRequest {
+                        path: path.clone(),
+                        lease_id: lease.clone(),
+                        any: *any,
+                    })
+                    .await,
+            )?;
+            writeln!(out, "revoked {path} lease {lease}")?;
+            if reply.pending {
+                eprintln!(
+                    "Its login isn't gone yet: the server couldn't drop it on the database (its \
+                     log says why). The servers keep trying; until then the login may work, \
+                     and its sessions stay open. If its target was removed from the servers' \
+                     config, or moved to another address, they can't drop it: an operator \
+                     has to (`ferritor lease forget` then clears the lease)."
+                );
+            }
+            Ok(())
+        }
+        LeaseCommand::Forget { path, lease } => {
+            let reply = answer(
+                client
+                    .forget_lease(pb::ForgetLeaseRequest {
+                        path: path.clone(),
+                        lease_id: lease.clone(),
+                    })
+                    .await,
+            )?;
+            writeln!(out, "forgot {path} lease {lease}")?;
+            if reply.dropped {
+                eprintln!("Its login was found at the target's new address, and dropped.");
+            } else {
+                eprintln!(
+                    "Nothing drops its login any more. If {}:{} (database {}) still runs, end \
+                     {} there yourself.",
+                    reply.host, reply.port, reply.database, reply.username
+                );
+            }
+            Ok(())
+        }
+        LeaseCommand::List { path } => leases(client, path, out).await,
+    }
+}
+
+/// The login just made. Its password is nowhere else, so an output that
+/// fails says which lease to give up.
+fn deliver_login(
+    out: &mut impl Write,
+    lease: &pb::Lease,
+    database: &pb::DatabaseCredentials,
+    format: IssueFormat,
+) -> anyhow::Result<()> {
+    let shown = Zeroizing::new(match format {
+        IssueFormat::Text => format!(
+            "username: {}\npassword: {}\nhost: {}\nport: {}\ndatabase: {}\nengine: {}\n\
+             lease: {}\nexpires: {}\n",
+            database.username,
+            database.password,
+            database.host,
+            database.port,
+            database.database,
+            database.engine,
+            lease.id,
+            utc(lease.expires_at_unix),
+        ),
+        // As the JSON API answers.
+        IssueFormat::Json => format!(
+            "{}\n",
+            serde_json::json!({
+                "lease": {
+                    "id": lease.id,
+                    "path": lease.path,
+                    "identity": (!lease.identity.is_empty()).then_some(&lease.identity),
+                    "created_at": utc(lease.created_at_unix),
+                    "expires_at": utc(lease.expires_at_unix),
+                    "max_expires_at": utc(lease.max_expires_at_unix),
+                    "revoking": lease.revoking,
+                },
+                "database": {
+                    "engine": database.engine,
+                    "host": database.host,
+                    "port": database.port,
+                    "database": database.database,
+                    "username": database.username,
+                    "password": database.password,
+                },
+            })
+        ),
+    });
+    out.write_all(shown.as_bytes())
+        .and_then(|()| out.flush())
+        .with_context(|| {
+            format!(
+                "the login was made but couldn't be printed: `ferritor lease revoke {} {}` \
+                 drops it, or it expires on its own",
+                lease.path, lease.id
+            )
+        })
+}
+
+/// One line per lease; every page first, like `list`.
+async fn leases(mut client: DynamicClient, path: &str, out: &mut impl Write) -> anyhow::Result<()> {
+    let mut leases = Vec::new();
+    let mut page_token = String::new();
+    loop {
+        let reply = answer(
+            client
+                .list_leases(pb::ListLeasesRequest {
+                    path: path.to_owned(),
+                    page_size: 0,
+                    page_token: page_token.clone(),
+                })
+                .await,
+        )?;
+        leases.extend(reply.leases);
+        if reply.next_page_token.is_empty() {
+            break;
+        }
+        anyhow::ensure!(
+            reply.next_page_token != page_token,
+            "the server returned the same page token twice"
+        );
+        page_token = reply.next_page_token;
+    }
+    for lease in leases {
+        let holder = if lease.identity.is_empty() {
+            "-"
+        } else {
+            &lease.identity
+        };
+        writeln!(
+            out,
+            "{}\t{}\t{holder}\tcreated {}\t{} {}",
+            lease.path,
+            lease.id,
+            utc(lease.created_at_unix),
+            if lease.revoking {
+                "revoking since"
+            } else {
+                "expires"
+            },
+            utc(lease.expires_at_unix),
+        )?;
+    }
+    Ok(())
+}
+
 /// `ferritor generate`: the version made, never the value.
 async fn generate(
     mut client: SecretsClient,
@@ -1805,6 +2010,15 @@ pub fn hint(command: &Command, error: &anyhow::Error) -> Option<&'static str> {
             "nothing was stored: the server is older than this CLI and can't generate a value. \
              Upgrade it, or `ferritor put` a value you made.",
         ),
+        (Code::Unimplemented, Command::Lease(_)) => Some(
+            "nothing was done: the server is older than this CLI and has no dynamic \
+             credentials. Upgrade every server.",
+        ),
+        _ if reason == Some(reason::TARGET_UNAVAILABLE) => Some(
+            "the server couldn't reach the role's database, or it didn't answer in time (the \
+             server's log says which): retry later. Nothing was handed out; a login it may have \
+             made is dropped by the servers.",
+        ),
         // Refused before anything happened.
         (Code::PermissionDenied, Command::Seal) => Some(
             "this did NOT seal the server: you aren't allowed to. If it must be sealed now, \
@@ -1903,6 +2117,22 @@ pub fn hint(command: &Command, error: &anyhow::Error) -> Option<&'static str> {
             "the rotation may or may not have happened, and it isn't safe to repeat: each one \
              adds a key. Check `ferritor identity status` before rotating again.",
         ),
+        (_, Command::Lease(LeaseCommand::Issue { .. })) if unclear => Some(
+            "a login may have been made, whose password never arrived: it's dropped when its \
+             lease ends. Someone with the revoke permission can end it now (`ferritor lease \
+             list`, then `revoke --any`). Issuing again makes another.",
+        ),
+        (
+            _,
+            Command::Lease(
+                LeaseCommand::Renew { .. }
+                | LeaseCommand::Revoke { .. }
+                | LeaseCommand::Forget { .. },
+            ),
+        ) if unclear => Some(
+            "it may or may not have happened. Retrying is safe (a lease already revoked or \
+             forgotten is \"not found\").",
+        ),
         (_, Command::Rewrap { .. }) if unclear => Some(
             "rewrapping is safe to repeat or interrupt: run `ferritor rewrap` again to carry on.",
         ),
@@ -1987,6 +2217,28 @@ pub fn hint(command: &Command, error: &anyhow::Error) -> Option<&'static str> {
              already there go on. Delete paths it no longer needs (`ferritor list`, `ferritor \
              delete`), or have its operator raise the limit on every server and reload them \
              (SIGHUP).",
+        ),
+        _ if reason == Some(reason::LEASE_NOT_STRANDED) => Some(
+            "end it with `ferritor lease revoke --any`: the servers drop its login while their \
+             config has its target.",
+        ),
+        _ if reason == Some(reason::TOO_MANY_LEASES) => Some(
+            "nothing was issued. Revoke your leases no longer used, wait until some expire, or \
+             have someone with the revoke permission end them (`ferritor lease list` shows them \
+             who has the role's leases), or have its operator raise max_leases ([dynamic] in \
+             ferritor.toml) on every server and reload them (SIGHUP). A client that issues at \
+             every start should revoke when it stops.",
+        ),
+        _ if reason == Some(reason::TARGET_REFUSED) => Some(
+            "the database refused what ferritor asked, so this is its operator's to fix: the \
+             server's log has its answer (most likely ferritor's role there lacks CREATEROLE, or \
+             the admin option on member_of). See \
+             https://ferritor.dev/guides/dynamic-secrets/postgresql.",
+        ),
+        _ if reason == Some(reason::TARGET_PASSWORD) => Some(
+            "the server couldn't read the password it connects to the database with \
+             (password_secret in ferritor.toml): its operator must store it. The server's log \
+             names it.",
         ),
         _ if reason == Some(reason::NAMESPACE_NOT_EMPTY) => Some(
             "nothing was deleted: a namespace goes only once it has no secret at all, deleted \

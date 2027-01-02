@@ -34,6 +34,8 @@ operators.
 - **Versioned secrets.** Every write is a new version; check-and-set, soft
   delete, restore, history, a per-path version limit and purging after a
   retention period.
+- **Dynamic secrets.** PostgreSQL logins made for one caller on request,
+  with a lease: renewed while they're used, dropped when it ends.
 - **Rate limits.** Calls in flight and requests per second per identity, a
   budget of denied requests, and a server-wide cap, so one application
   can't take the server from the others; operators are never limited.

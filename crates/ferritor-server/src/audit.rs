@@ -1846,6 +1846,18 @@ impl Gate {
         self.record_outcome(Some(SCHEDULER), action, Target::System, task, outcome);
     }
 
+    /// Records what a server did on its own about `target` (a lease it
+    /// revoked at its expiry), as [`SCHEDULER`]. Queued, like any outcome.
+    pub fn own_outcome(
+        &self,
+        action: Action,
+        target: Target<'_>,
+        operation: &'static str,
+        outcome: Outcome,
+    ) {
+        self.record_outcome(Some(SCHEDULER), action, target, operation, outcome);
+    }
+
     fn record_outcome(
         &self,
         caller: Option<&str>,

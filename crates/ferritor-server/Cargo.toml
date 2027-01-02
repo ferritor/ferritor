@@ -70,6 +70,10 @@ http-body-util.workspace = true
 hyper.workspace = true
 hyper-util.workspace = true
 webpki-roots.workspace = true
+# Dynamic credentials' PostgreSQL targets.
+postgres-protocol.workspace = true
+tokio-postgres.workspace = true
+tokio-postgres-rustls.workspace = true
 
 # Linux, the server's platform; on other Unix only for other crates' tests.
 [target.'cfg(unix)'.dependencies]
