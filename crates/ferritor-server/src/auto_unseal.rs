@@ -393,4 +393,20 @@ impl ProviderConfig {
             Self::GcpKms(_) => GCP_KMS,
         }
     }
+
+    /// Refused when this build has no support for the provider.
+    pub fn ensure_built(&self) -> Result<(), String> {
+        let (built, feature) = match self {
+            Self::AwsKms(_) => (cfg!(feature = "aws-kms"), "aws-kms"),
+            Self::GcpKms(_) => (cfg!(feature = "gcp-kms"), "gcp-kms"),
+        };
+        if built {
+            return Ok(());
+        }
+        Err(format!(
+            "seal.provider = \"{}\", but this build has no support for it (built without its \
+             feature, `{feature}`)",
+            self.provider()
+        ))
+    }
 }

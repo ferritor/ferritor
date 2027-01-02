@@ -31,6 +31,7 @@ pub use ferritor_metrics::prometheus;
 pub mod purge;
 pub mod quota;
 pub mod ratelimit;
+pub mod reload;
 pub mod rewrap;
 pub mod root_ledger;
 pub mod rotation;

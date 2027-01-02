@@ -347,8 +347,9 @@ Things worth knowing:
 
 An edit to the file reloads the config rules without a restart, within
 seconds; so does SIGHUP, which reloads the stored policies too. Each check uses the rules in force; a call already authorized
-finishes under the old. An invalid new config is refused and the running
-one stays. The audit log names what's in force at startup and on every
+finishes under the old. If anything in the file
+is wrong, none of it goes in and the rules in force stay
+([reloading](/reference/configuration#reloading-without-a-restart)). The audit log names what's in force at startup and on every
 change (`policy_loaded`, `policy_reload` with `source`: `config`,
 `database` with the stored set's revision, or `seal` when a seal takes the
 stored set out of force), so every decision falls between entries naming

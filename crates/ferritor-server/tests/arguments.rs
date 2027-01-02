@@ -1,4 +1,5 @@
-//! The server binary's arguments: `--version` and `--help`, nothing else
+//! The server binary's arguments: `--version`, `--help` and `--check-config`
+//! (`tests/reload.rs`), nothing else
 //! (it's configured by `ferritor.toml` and `FERRITOR_*` only).
 
 use std::process::{Command, Output, Stdio};

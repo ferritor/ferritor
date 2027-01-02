@@ -1486,6 +1486,15 @@
           "expr": "sum by (kind, result) (increase(ferritor_reloads_total{pod=~\"$pod\"}[$__rate_interval]))",
           "legendFormat": "{{kind}} {{result}}",
           "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "max by (pod) (ferritor_config_refused{pod=~\"$pod\"})",
+          "legendFormat": "config refused {{pod}}",
+          "refId": "B"
         }
       ],
       "title": "Reloads",

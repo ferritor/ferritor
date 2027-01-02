@@ -464,6 +464,12 @@ fn prepare_keys(
     Ok(PreparedKeys { all, kept })
 }
 
+/// Checks `identity`'s JWKS files as a startup would read them, fetching
+/// nothing.
+pub fn check_files(identity: &Identity, files: &mut WatchedFiles) -> Result<(), String> {
+    prepare_keys(identity, None, files).map(drop)
+}
+
 /// Fetches the URL issuers' keys into `keys` (`identity`'s, in order); one
 /// that fails keeps what [`prepare_keys`] started it with.
 async fn fetch_urls(identity: &Identity, keys: &[Arc<IssuerKeys>]) {
@@ -596,30 +602,6 @@ impl Exchange {
         };
         let keys = prepare_keys(&identity, Some(&self.state()), files)?;
         Ok(Prepared(Some((identity, keys))))
-    }
-
-    /// The `[identity]` in force (its issuers emptied if the section was
-    /// removed).
-    pub fn identity_in_force(&self) -> Identity {
-        self.state().identity.clone()
-    }
-
-    /// Reads the JWKS files of the issuers in force again (through
-    /// `files`), each issuer's keys replaced in place, kept if its file
-    /// doesn't load; the URL issuers' caches, fetches in flight included,
-    /// as they are. For a reload whose own `[identity]` didn't go in: a
-    /// rotation in a file in force still lands. Each failure, by issuer.
-    pub fn reread_files(&self, files: &mut WatchedFiles) -> Vec<String> {
-        let state = self.state();
-        let mut failed = Vec::new();
-        for (issuer, keys) in state.identity.issuers.iter().zip(&state.keys) {
-            if let JwksSource::File(path) = &keys.source
-                && let Err(error) = keys.load_file(path, files)
-            {
-                failed.push(format!("identity.issuer {:?}: {error}", issuer.name));
-            }
-        }
-        failed
     }
 
     /// Puts a prepared `[identity]` in force for the exchange: issuers,

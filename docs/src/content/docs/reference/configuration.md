@@ -9,8 +9,9 @@ The server reads an optional `ferritor.toml` in its working directory,
 overridden by `FERRITOR_*` environment variables (nested keys with `__`, e.g.
 `FERRITOR_TLS__CERT`), setting by setting, at startup and at every reload:
 a variable wins over the file, the file over the default. Policies can only
-come from `ferritor.toml`. It takes no arguments: `--version` and `--help`
-print and exit, and any other is refused (exit code 2) before anything is
+come from `ferritor.toml`. No setting is an argument: `--version` and
+`--help` print and exit, [`--check-config`](#checking-a-config) checks the
+config and exits, and any other is refused (exit code 2) before anything is
 read, rather than ignored (a command line is any local user's to read, and
 the database URLs carry passwords). In a pod, put what takes a restart (the
 listeners, the databases, `[metrics]`) in its environment and what reloads
@@ -459,131 +460,37 @@ Each must be a regular file (or a link to one, as a mounted Secret's are):
 anything else, a named pipe say, is refused rather than waited on (a
 settings file name is passed over instead, as above). A read that takes
 over 5 seconds (a network file system that stopped answering) is given up
-on, a `jwks_ca`'s too (unreadable, as if it were missing), and the file counts as unreadable until a read of it ends: so a file
-that hangs delays the check and a reload by those seconds at most, and
-then not at all, and an edit elsewhere (one taking grants away, say)
-still reloads. A reload whose settings file hangs that way fails and
-leaves everything as it was, never the environment alone in its place.
-After a `SIGHUP` whose look for the settings file didn't load (a new
+on, and the file counts as unreadable until a read of it ends: so a file
+that hangs delays a reload by those seconds at most, then refuses it
+(below). A settings file that can't be read while the server runs refuses
+the reload too, never the environment alone in its place.
+After a `SIGHUP` whose look for the settings file didn't go in (a new
 `ferritor.toml` that doesn't parse, say), the reloads on a change keep
-looking, so fixing that file brings it in, until one loads. Every name
+looking, so fixing that file brings it in, until one goes in. Every name
 looked at is watched meanwhile, so the file disappearing and coming back
 is a change too.
 
-A mistake in one setting holds up no other. If the file doesn't load
-whole, each top-level setting that changed (a table like `[rate_limit]`,
-or a key like `max_versions`) goes in on its own if the settings still load
-with it, `[[policy]]`, `[tls]` and `[identity]` first, and the others stay
-as they were, each logged (`` `max_versions` NOT RELOADED ``): a value of
-the wrong type, a misspelled key, a value a check refuses, an unknown
-setting. A setting taken out of such a file stays too, until the file
-loads whole: it may be there misspelled (`[qouta]` for `[quota]`), and
-taking it away would put back its default (no quotas). A setting refused
-next to another's old value is tried again once that one's new value is
-in: a `[rotation_class]` age refused next to the old `rotation_warn_days`
-goes in after the new one. Settings valid only together, each refused
-alone (two listeners swapping addresses), aren't tried together: they
-wait for the file to load whole. The one exception is `[[policy]]` and
-`[tls]`: a `[[policy]]` refused alone is tried again with the file's
-`[tls]`. So a revocation, a renewed certificate
-or new CRLs go in beside a typo elsewhere. A `[[policy]]` that didn't load
-is audited as a failed policy reload, and `[identity]` waits for it, as
-ever.
+**A reload goes in whole or not at all.** If anything is wrong, nothing of
+it goes in and the server keeps running on the config it has: a typo, an
+unknown setting, a value a check refuses, a switch between dev and secured
+mode, a file that doesn't load (a certificate that isn't its key's or isn't
+valid now, a CRL from another CA, a JWKS file that doesn't parse). It logs
+`CONFIG NOT RELOADED` with what's wrong, audits the failed reload, sets the
+`ferritor_config_refused` gauge to 1 ([monitoring](/operations/monitoring)),
+and tries again when a file changes.
 
-A change to the `[tls]` table waits for the `[[policy]]` it came with to
-go in, not just to load: one that didn't load, was taken out of the file,
-or was held back (it allows something new and `[identity]` couldn't go in
-with it) keeps the `[tls]` in force too (`` [tls] NOT RELOADED ``).
-Dropping `crl` may lean on rules taking the revoked identities' grants
-away, so the CRLs in force stay until those rules are. A new `[tls]` whose
-files don't load (a `crl` naming a file not there yet) leaves the one in
-force too. Either way the files of the `[tls]` in force are read again
-where they are and stay watched, so a renewed certificate or a revocation
-published there still goes in (but for CRLs that also let certificates in
-while the `[[policy]]` waits, below), and each reload tries the new table
-again.
-A certificate or CRL file rewritten in place isn't a change to `[tls]`:
-it's reloaded whatever the policy does, but for CRLs that let in what they
-refuse now while a reload's `[[policy]]` waits (below).
+- **A restart is no way around it**: startup refuses the same mistakes, and
+  the server would stay down. Only a switch between dev and secured mode is
+  refused here and takes a restart. If in doubt, ask `--check-config`
+  (below) before anything restarts the server.
+- **A mistake holds up everything beside it**, a revocation too: a
+  `[[policy]]` taking grants away, or a new CRL, waits while anything else
+  is wrong. Check before you save, and look for the audit log's
+  `policy_reload` or `revocation_reload` with result `succeeded` after
+  taking access away.
+- **An identity provider that can't be reached is no mistake**: a
+  `jwks_url` is fetched after the reload is in, on its own.
 
-A table's certificate and CRLs are read and checked first, then put in
-force. A new table goes in whole, its certificate first, so one expiring
-as it goes in leaves the table in force, CRLs included, its files read
-again (a revocation published in a CRL file both tables name still goes
-in): one whose
-certificate or CRL file doesn't load (a CRL from another CA, a key that
-isn't the certificate's) leaves the one in force too, each logged and
-audited. Of the table in force, each part goes in on its own, the CRLs
-first: a renewed certificate never
-waits for a broken CRL file, nor a revocation for a broken certificate
-file. Every file is read before anything is checked, and the certificate's
-validity checked again as it goes in, so one that expires during a reload
-is refused, never presented.
-
-A `[[policy]]` giving new grants never runs without the CRLs it came with:
-if this reload's CRLs didn't load, or its `[tls]` didn't go in, it waits
-(`` POLICY NOT RELOADED ``), and its `[identity]` with it. One that only
-takes grants away still goes in at once. The CRLs and a new `[[policy]]` go
-in in the order that never lets in what neither the old pair nor the new
-allows: CRLs that only refuse more (or a `[[policy]]` that only gives
-grants) first, CRLs that only refuse less after the `[[policy]]`. Dropping
-the `crl` setting refuses less: without CRLs a certificate whose status is
-unknown is let in. A `[[policy]]` that both gives and takes grants away,
-with CRLs that both refuse more and refuse less, has no such order: it
-waits, and so does a new `[tls]` table it came with. Change them in two
-reloads, narrowing first: a `[[policy]]` with only the grants both the old
-and the new give, and CRLs refusing every certificate either the old or the
-new refuses; then the new `[[policy]]` and CRLs, which from there only widen,
-so neither order lets in what the new pair refuses. Leave the first in force
-longer than a request takes before the second: a request is checked against
-the CRLs when it arrives and decided by the rules a moment later, so one in
-flight across both could pair the old CRLs with the new rules
-([known gaps](/concepts/security#known-gaps)). While a reload's `[[policy]]` doesn't go in, its CRLs go
-in only if they let in nothing they refuse now: the grants it took away may
-be what made that safe. A `[[policy]]` that only gives grants took none, so
-its CRLs go in either way; one that didn't load at all counts as taking
-some. A CRL that adds revocations and drops expired entries in one update
-refuses more and less at once (an entry is only a serial: an expired
-certificate's can't be told from a live one's), so while that reload's
-`[[policy]]` doesn't go in (unless it only gives grants), the whole
-update waits: keep every
-entry of the CRL in force while it waits, and prune in an update of its
-own once that `[[policy]]` is in force (a revocation added to a pruned
-file waits with it). A request arriving while such a reload lands may
-still be checked against one and decided by the other
-([known gaps](/concepts/security#known-gaps)).
-
-This order is the server's own: until a rolling upgrade has replaced every
-server, an older one may put a `[[policy]]` in before the CRLs it came
-with. The same two reloads are safe there too, each in force on every
-server (and for longer than a request takes) before the next: in either order, while the first lands nothing is
-let in that the pair before it refused, and while the second lands nothing
-that the new pair refuses, so nothing that both the old and the new pair
-refuse.
-
-What the server refused (a `[[policy]]` or `[identity]` held back, a
-`[tls]` left as it was, a `[quota]` that didn't check out) stays as it was
-in the settings a later reload falls back to, so it's never taken for in
-force: a CRL's removal held back never comes in with the next edit. If
-what's left doesn't load (a switch to dev mode refused, its other settings
-in with the old `[tls]`), the settings a later reload falls back to move
-toward it setting by setting, as far as they load: a setting that went in
-(a quota, say) is in them, the refused mode change isn't. While a new
-`[tls]` or `[identity]` waits, the files of the one in force are read again
-at each reload and stay watched, so a renewed certificate, a rotated JWKS
-file or a revocation there still goes in (a revocation, but for CRLs that
-also let certificates in, as above). Each `[tls]` held back is audited, as
-a failed certificate and CRL reload, before the reload of the files of the
-one in force.
-
-A file that doesn't parse at all (a
-TOML syntax error) reloads nothing, and nor does a settings file in force
-that can no longer be read (its permissions changed, say): never the
-environment alone in its place. At a `SIGHUP`'s look, one that can't be
-read counts as no settings file, as above, and a load from the environment
-alone takes nothing out either unless it loads whole. Only a file that loads whole
-ends a `SIGHUP`'s look for the settings file. At startup, any mistake
-refuses to start.
 `SIGHUP` reloads too, and is the only way to reopen the audit log's file
 or refresh the keyring and the stored policies at once. Either reloads, while serving:
 
@@ -607,46 +514,68 @@ or refresh the keyring and the stored policies at once. Either reloads, while se
 - the generate profiles (`[[generate_profile]]`), for every generate from
   then on;
 - the dynamic secrets' targets and roles (`[[dynamic.postgres]]`), for every
-  issue, renewal and revocation from then on, once this reload's
-  `[[policy]]` is in: if that isn't reloaded, neither are they. If
-  `[dynamic]` doesn't load, a new `[[policy]]` that gives someone `issue`
-  waits with it, so nobody gets a login by the previous roles that was
-  meant for the new ones. Any other `[[policy]]` change goes in, taking
-  grants away included;
+  issue, renewal and revocation from then on;
 - the rate limits but `server_max_in_flight` (a change to it warns, and
   waits for a restart). Counters carry over: a reload doesn't refill
   anyone's burst;
 - the quotas (`[quota]`), for every write that starts after it: one in
   flight finishes under the limit it read, so a namespace can end a few
   paths over a limit just added or lowered (as over any limit lowered below
-  its use). A `[quota]` that doesn't check (a bad name, a limit too high)
-  keeps the previous quotas, and the rest of the reload goes in;
+  its use);
 - `[identity]` but `listen_addr` and `lifetime_secs`: issuers, their keys,
   mappings and cutoffs, applied to open connections too. Removing the
   section refuses every certificate it issued; adding it needs a restart.
-  It goes in with the `[[policy]]` or neither does: if a JWKS file doesn't
-  load (or the section was added), the previous `[[policy]]` stays too, so a
-  rule written for the new issuers is never in force with the old ones,
-  unless the new `[[policy]]` only takes grants away (every action it allows,
-  on every path, to every identity, a rule in force allowed already): that
-  goes in first, before `[identity]`'s files are read, so revoking access
-  never waits for `[identity]`. A request
-  is admitted and authorized by one reload or the other, never half of
-  each. A `jwks_url` is fetched
-  after both are in, on its own, so a slow issuer holds up neither the
-  policy change nor the next reload.
+  It goes in with the `[[policy]]`: a request is admitted and authorized by
+  one reload or the other, never half of each.
 
 ```sh
 kill -HUP "$(pidof ferritor-server)"
 ```
 
-Everything else, the client CA included, needs a restart. Whatever fails to
-reload (the settings no longer load, an invalid policy, a mismatched key, a
-certificate not valid now, a switch between dev and secured mode) keeps
-running as it was and logs loudly. Every attempt is audited, with the
-fingerprints of what's now in force.
+Everything else, the client CA included, needs a restart. Every reload is
+audited, with the fingerprints of what's now in force or why it was refused.
 
-The audit log's file is the exception: if its path can't be opened at a
+### Checking a config
+
+```sh
+ferritor-server --check-config
+```
+
+Checks the config as startup would and exits: 0 and `ferritor.toml is
+valid`, or 1 with what's wrong. It reads the settings, then the files they
+name (certificates, keys, CRLs, JWKS files, the audit signing key, the
+metrics exporter's `OTEL_*` variables and theirs), and
+lists every one of those that's broken. It opens no database and no
+listener, asks no identity provider or key service, and doesn't look at
+what's in the databases (a dynamic target's password, say). Run it where
+the server runs: in its working directory, as its user, with its
+environment, which goes over the file. A running
+server picks up an edit within seconds, so check a copy before it replaces
+the file: as `ferritor.toml` in a directory of its own, run from there (the
+files it names by a relative path are looked for there too). In a container,
+use the server's image with the same mounts and `--check-config` as the
+argument.
+
+### Rolling out a change
+
+With more than one server, each with a config file of its own:
+
+1. Check it (`--check-config`).
+2. Change one server. The others keep serving.
+3. Look at it: `ferritor_config_refused` is 0, its audit log has the
+   reload, clients still get what they should. This also catches what no
+   check can, a config that's valid but wrong. If it is, put the old file
+   back.
+4. Change the rest.
+
+Servers sharing one file (a ConfigMap, a Secret) all reload it within a
+minute or so, so there's no first one: on Kubernetes, give each change [a
+Secret of its own](/getting-started/kubernetes#changing-the-config-one-pod-at-a-time).
+To take access away, don't wait for a rollout: change every server at once.
+
+### The audit log's file and the certificate
+
+The audit log's file isn't part of this: if its path can't be opened at a
 reopen (the directory gone, the permissions changed), it doesn't stay on
 the old file. Every request that needs an audit entry is refused until the
 path can be opened, tried again at every entry, and the server logs `AUDIT

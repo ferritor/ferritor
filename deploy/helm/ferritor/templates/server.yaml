@@ -1,5 +1,9 @@
 {{- if .Values.server.enabled }}
 {{- $s := .Values.server }}
+{{- $rolling := $s.rollingUpdate }}
+{{- if and $rolling.enabled (not $rolling.probeSecret) }}
+{{- fail "server.rollingUpdate.enabled needs server.rollingUpdate.probeSecret: without a readiness probe that fails while sealed, a rollout replaces every unsealed pod by a sealed one" }}
+{{- end }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -9,7 +13,14 @@ metadata:
     app.kubernetes.io/name: ferritor
 spec:
   replicas: {{ $s.replicas }}
+  {{- if $rolling.enabled }}
+  # One new pod at a time, an old one stopped only once it's ready: unsealed,
+  # as the `ready` container below finds.
+  strategy: {type: RollingUpdate, rollingUpdate: {maxSurge: 1, maxUnavailable: 0}}
+  minReadySeconds: {{ $rolling.minReadySeconds }}
+  {{- else }}
   strategy: {type: Recreate}   # each new server starts sealed
+  {{- end }}
   selector:
     matchLabels:
       app.kubernetes.io/instance: {{ .Release.Name | quote }}
@@ -56,6 +67,45 @@ spec:
           volumeMounts:
             - {name: config, mountPath: /etc/ferritor, readOnly: true}
             - {name: audit, mountPath: /var/log/ferritor}
+        {{- if $rolling.enabled }}
+        # Ready while the server is: unsealed and not shutting down. It only
+        # waits; its probe asks the server, with a client certificate (the
+        # server answers nothing without one, and its image has no client).
+        # A pod is ready once every container of it is.
+        - name: ready
+          image: {{ $rolling.image }}
+          command: [sh, -c, 'trap "exit 0" TERM; while :; do sleep 3600 & wait $!; done']
+          readinessProbe:
+            periodSeconds: 5
+            timeoutSeconds: 5
+            exec:
+              command:
+                - curl
+                - --silent
+                - --show-error
+                - --fail
+                - --output
+                - /dev/null
+                - --max-time
+                - "4"
+                - --cacert
+                - /probe/ca.pem
+                - --cert
+                - /probe/tls.crt
+                - --key
+                - /probe/tls.key
+                - --connect-to
+                - "::127.0.0.1:{{ $s.ports.api }}"
+                - https://{{ include "ferritor.server" . }}.{{ .Release.Namespace }}.svc:{{ $s.ports.api }}/v1/health
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 10001
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: ["ALL"]}
+          volumeMounts:
+            - {name: probe, mountPath: /probe, readOnly: true}
+        {{- end }}
         {{- if $s.auditSidecar.enabled }}
         # The audit log's file on this container's stdout; tail's notices
         # and errors on its stderr. Ship stdout alone, verify from the file.
@@ -81,6 +131,10 @@ spec:
           secret: {secretName: {{ $s.existingSecret | quote }}, defaultMode: 0440}
         - name: audit
           emptyDir: {}
+        {{- if $rolling.enabled }}
+        - name: probe
+          secret: {secretName: {{ $rolling.probeSecret | quote }}, defaultMode: 0440}
+        {{- end }}
       {{- with $s.nodeSelector }}
       nodeSelector:
         {{- toYaml . | nindent 8 }}

@@ -560,23 +560,6 @@ async fn prepared_certificates_and_crls_go_in_only_when_committed() {
     assert_eq!(env.tls.crls(), crls);
     assert!(env.status(Some(&alice)).await.unwrap().is_err());
 
-    // How the next CRLs would change revocation, from Alice's alone.
-    let change = |revoked: &[&ferritor_testkit::pki::Pem]| {
-        let crl = env.ca.crl(revoked, tomorrow()).unwrap();
-        env.tls
-            .prepare_crls(Some(crl.as_bytes()))
-            .unwrap()
-            .change_from(&env.tls)
-    };
-    assert_eq!(change(&[&alice]), tls::CrlChange::Tightens);
-    assert_eq!(change(&[&alice, &bob]), tls::CrlChange::Tightens);
-    assert_eq!(change(&[]), tls::CrlChange::Relaxes);
-    // No CRL at all lets in what an empty one refuses: an unknown status.
-    assert_eq!(change(&[&bob]), tls::CrlChange::Both);
-    assert_eq!(
-        env.tls.prepare_crls(None).unwrap().change_from(&env.tls),
-        tls::CrlChange::Relaxes
-    );
     env.destroy().await.unwrap();
 }
 

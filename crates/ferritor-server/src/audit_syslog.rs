@@ -497,7 +497,7 @@ fn timestamp(time: Timestamp) -> String {
 
 /// TLS to the collector: the public roots and the configured CA, the
 /// client certificate if any; aws-lc-rs, as all of ferritor's TLS.
-fn client_config(tls: &SyslogTls) -> io::Result<ClientConfig> {
+pub(crate) fn client_config(tls: &SyslogTls) -> io::Result<ClientConfig> {
     let mut roots = RootCertStore::empty();
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
     if let Some(ca) = &tls.ca_pem {
